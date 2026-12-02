@@ -247,10 +247,9 @@ the DonSeTch `SYNC_PAT` secret (Settings -> Secrets and variables -> Actions ->
 `hermes/deploy/copy-profile-env.sh`. If `SYNC_PAT` is skipped, the next sync run
 fails at "Require SYNC_PAT secret" or at checkout/push with an authentication
 error. The full step-by-step procedure, including how to verify with a dry run,
-is in [agent-stack PR #143](https://github.com/BennyG93/agent-stack/pull/143),
-file [`docs/credential-rotation.md`](https://github.com/BennyG93/agent-stack/blob/fix/t_49000f72/docs/credential-rotation.md#rotation-procedure-engineer-token-github_token)
-(the link targets the PR #143 branch until that PR is merged; after merge use
-`docs/credential-rotation.md` on `main`).
+is in the agent-stack rotation doc,
+[`docs/credential-rotation.md`](https://github.com/BennyG93/agent-stack/blob/main/docs/credential-rotation.md#rotation-procedure-engineer-token-github_token)
+(section "Rotation procedure (engineer token, `GITHUB_TOKEN`)").
 
 When a dedicated fine-grained token replaces the shared one, update this
 section and the agent-stack rotation doc together.
