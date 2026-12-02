@@ -83,6 +83,7 @@ pub fn extract(body: &[u8], url: &str, opts: &ExtractOptions) -> Option<Extracte
         (ContentKind::Article, 1)
     };
     Some(Extracted {
+        page: None,
         tokens_est: slice.len() / 4,
         markdown: slice,
         title: title_of(&v, url),
@@ -96,7 +97,9 @@ pub fn extract(body: &[u8], url: &str, opts: &ExtractOptions) -> Option<Extracte
         focus_omitted: false,
         thin: false,
         content_kind: kind,
-        lang: "en".to_string(),
+        lang: "unknown".to_string(),
+        lang_source: None,
+        script: None,
         quality: 0.95,
         pdf_pages: None,
         images: Vec::new(),

@@ -38,7 +38,44 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
     // after the capture on the caller's result.
     let mut out_path: Option<String> = None;
     let mut out_seen = false;
-    let args_ref: &[String] = if cmd == "screenshot" {
+    // `crawl plan <url>` and `crawl explain <url>` are the CLI's verbs;
+    // rewrite them onto the shared `--mode plan` surface before clap.
+    let mut crawl_verb: Option<Vec<String>> = None;
+    if cmd == "crawl"
+        && let Some(verb) = args.first().map(String::as_str)
+    {
+        match verb {
+            "plan" | "explain" => {
+                let mut rewritten = args[1..].to_vec();
+                rewritten.push("--mode".to_string());
+                rewritten.push("plan".to_string());
+                if verb == "explain" {
+                    rewritten.push("--explain".to_string());
+                }
+                crawl_verb = Some(rewritten);
+            }
+            "run" => {
+                let mut rewritten = args[1..].to_vec();
+                rewritten.push("--mode".to_string());
+                rewritten.push("run".to_string());
+                crawl_verb = Some(rewritten);
+            }
+            "resume" => {
+                let mut rewritten = vec!["--mode".to_string(), "run".to_string()];
+                rewritten.push("--resume".to_string());
+                rewritten.extend_from_slice(&args[1..]);
+                crawl_verb = Some(rewritten);
+            }
+            "get" | "diff" | "sites" | "forget" => {
+                let mut rewritten = args[1..].to_vec();
+                rewritten.push("--mode".to_string());
+                rewritten.push(verb.to_string());
+                crawl_verb = Some(rewritten);
+            }
+            _ => {}
+        }
+    }
+    let args_ref: &[String] = if matches!(cmd, "screenshot" | "search" | "fetch") {
         let mut clean: Vec<String> = Vec::with_capacity(args.len());
         let mut skip = false;
         for (i, a) in args.iter().enumerate() {
@@ -52,9 +89,16 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
                 out_path = args.get(i + 1).cloned();
                 continue;
             }
+            if let Some(p) = a.strip_prefix("--out=") {
+                out_seen = true;
+                out_path = (!p.is_empty()).then(|| p.to_string());
+                continue;
+            }
             clean.push(a.clone());
         }
         Box::leak(clean.into_boxed_slice())
+    } else if let Some(rewritten) = &crawl_verb {
+        rewritten
     } else {
         args
     };
@@ -83,6 +127,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // A CLI invocation exits after this call; S-handles cannot be
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
+            d.background_harvest = false;
             Arc::new(d)
         }
         Err(e) => {
@@ -92,7 +137,14 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
     };
 
     // Build the JSON args from parsed matches.
-    let base_args = spec::matches_to_json(tool, &matches);
+    let mut base_args = spec::matches_to_json(tool, &matches);
+    if cmd == "search"
+        && out_seen
+        && base_args.get("intent").and_then(Value::as_str) == Some("image")
+        && let Some(obj) = base_args.as_object_mut()
+    {
+        obj.insert("contact_sheet".into(), json!(true));
+    }
 
     if tool.cli_cmd == "fetch" {
         let urls: Vec<String> = matches
@@ -100,18 +152,33 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             .map(|u| u.cloned().collect())
             .unwrap_or_default();
         if urls.len() > 1 {
-            let code = run_bulk_fetch(&daemon, tool, &base_args, &urls, json_mode, quiet).await;
-            crate::fetch::shadow::drain_pending().await;
+            let spin = (!quiet && !json_mode).then(|| {
+                crate::cli::Spinner::new_tty_only(&format!("Fetching {} URLs\u{2026}", urls.len()))
+            });
+            let code =
+                run_bulk_fetch(&daemon, tool, &base_args, &urls, json_mode, quiet, spin).await;
             daemon.shutdown().await;
             return code;
         }
     }
 
-    // Single call.
+    // Single call with interactive TTY progress (silent on pipes, --json, or -q).
+    let spin = (!quiet && !json_mode).then(|| {
+        let label = tool_activity_label(cmd, &base_args);
+        crate::cli::Spinner::new_tty_only(&label)
+    });
     let params = json!({"name": tool.name, "arguments": base_args});
     let result = match server::call_tool(&daemon, &params).await {
-        Ok(v) => v,
+        Ok(v) => {
+            if let Some(s) = spin {
+                s.stop();
+            }
+            v
+        }
         Err((code, msg)) => {
+            if let Some(s) = spin {
+                s.stop();
+            }
             crate::diag!("[{cmd}] error (code {code}): {msg}");
             daemon.shutdown().await;
             return EXIT_PERMANENT;
@@ -121,9 +188,10 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
     // CLI-only: `screenshot --out PATH` writes the PNG alongside the
     // receipt. Failures stay honest: stderr + a real exit code, never
     // a silent no-save.
-    if cmd == "screenshot" && out_seen {
+    if matches!(cmd, "screenshot" | "search" | "fetch") && out_seen {
         let Some(path) = out_path else {
-            crate::diag!("[screenshot] error: --out given without a path; nothing saved");
+            crate::diag!("[{cmd}] error: --out given without a path; nothing saved");
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         let img = result
@@ -142,26 +210,32 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
                     .and_then(|b| b.get("data").and_then(|d| d.as_str()))
             });
         let Some(data) = img else {
-            crate::diag!("[screenshot] error: capture returned no image to save");
+            if cmd == "search" && base_args.get("intent").and_then(Value::as_str) != Some("image") {
+                crate::diag!(
+                    "[search] error: --out saves an image contact sheet and requires --intent image"
+                );
+            } else {
+                crate::diag!("[{cmd}] error: response returned no image to save");
+            }
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         let Ok(bytes) = BASE64_STANDARD
             .decode(data)
-            .map_err(|er| crate::diag!("[screenshot] error: bad image payload: {er}"))
+            .map_err(|er| crate::diag!("[{cmd}] error: bad image payload: {er}"))
         else {
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         match std::fs::write(&path, &bytes) {
-            Ok(()) => crate::diag!("[screenshot] saved {} bytes to {}", bytes.len(), path),
+            Ok(()) => crate::diag!("[{cmd}] saved {} bytes to {}", bytes.len(), path),
             Err(er) => {
-                crate::diag!("[screenshot] error: could not write {path}: {er}");
+                crate::diag!("[{cmd}] error: could not write {path}: {er}");
+                daemon.shutdown().await;
                 return EXIT_PERMANENT;
             }
         }
     }
-    // Let page-load realism finish (v4 phase 1.3): the shadow burst
-    // runs in the background; a one-shot CLI would kill it on exit.
-    crate::fetch::shadow::drain_pending().await;
     daemon.shutdown().await;
     code
 }
@@ -174,6 +248,7 @@ async fn run_bulk_fetch(
     urls: &[String],
     json_mode: bool,
     quiet: bool,
+    spin: Option<crate::cli::Spinner>,
 ) -> u8 {
     let futures: Vec<_> = urls
         .iter()
@@ -189,6 +264,9 @@ async fn run_bulk_fetch(
         .collect();
 
     let results = futures_util::future::join_all(futures).await;
+    if let Some(s) = spin {
+        s.stop();
+    }
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
@@ -221,7 +299,7 @@ async fn run_bulk_fetch(
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(*code as u8, &mut worst);
+                    rank(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -320,10 +398,96 @@ fn render_result(result: &Value, json_mode: bool, quiet: bool, cmd: &str) -> u8 
     }
 
     if !quiet && !is_error {
-        crate::diag!("{}", stats_line(cmd, result, content.len()));
+        let plain = stats_line(cmd, result, content.len());
+        crate::diag!("{}", style_stats_err(&plain));
     }
 
     exit
+}
+
+fn short_host_or_text(raw: &str, max_chars: usize) -> String {
+    if let Ok(u) = url::Url::parse(raw)
+        && let Some(host) = u.host_str()
+    {
+        let path = u.path();
+        let combined = if path == "/" || path.is_empty() {
+            host.to_string()
+        } else {
+            format!("{host}{path}")
+        };
+        if combined.chars().count() <= max_chars {
+            return combined;
+        }
+        let head: String = combined.chars().take(max_chars.saturating_sub(1)).collect();
+        return format!("{head}\u{2026}");
+    }
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let head: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}\u{2026}")
+}
+
+fn tool_activity_label(cmd: &str, args: &Value) -> String {
+    match cmd {
+        "fetch" => {
+            let target = args
+                .get("url")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                })
+                .unwrap_or("target");
+            format!("Fetching {}\u{2026}", short_host_or_text(target, 42))
+        }
+        "search" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+            if q.is_empty() {
+                "Searching sources\u{2026}".to_string()
+            } else {
+                format!("Searching \"{}\"\u{2026}", short_host_or_text(q, 38))
+            }
+        }
+        "crawl" => {
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("full");
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.is_empty() {
+                format!("Running crawl ({mode})\u{2026}")
+            } else {
+                format!("Crawling {} ({mode})\u{2026}", short_host_or_text(url, 36))
+            }
+        }
+        "screenshot" => {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("page");
+            format!(
+                "Capturing screenshot · {}\u{2026}",
+                short_host_or_text(url, 36)
+            )
+        }
+        _ => format!("Running {cmd}\u{2026}"),
+    }
+}
+
+fn style_stats_err(plain: &str) -> String {
+    if !crate::cli::colours_err() {
+        return plain.to_string();
+    }
+    if let Some((head, tail)) = plain.split_once(" \u{00B7} ") {
+        let styled_head = if head.ends_with("] ok") {
+            crate::cli::green_err(head)
+        } else if head.contains("thin:") {
+            crate::cli::yellow_err(head)
+        } else {
+            crate::cli::cyan_err(head)
+        };
+        format!(
+            "{styled_head} {} {}",
+            crate::cli::dim_err("\u{00B7}"),
+            crate::cli::dim_err(tail)
+        )
+    } else {
+        crate::cli::dim_err(plain)
+    }
 }
 
 /// Read a field from model state first, then from the client-only
@@ -351,10 +515,26 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
         .unwrap_or_default();
     match cmd {
         "fetch" => {
+            if sc.get("read_status").and_then(|v| v.as_str()) == Some("image") {
+                let mime = sc
+                    .get("mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image");
+                let bytes = sc.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut parts = vec![mime.to_string()];
+                if let (Some(w), Some(h)) = (
+                    sc.get("width").and_then(|v| v.as_u64()),
+                    sc.get("height").and_then(|v| v.as_u64()),
+                ) {
+                    parts.push(format!("{w}x{h}"));
+                }
+                parts.push(format!("{bytes} bytes"));
+                return format!("[{cmd}] ok · {}", parts.join(" · "));
+            }
             let tokens_est = pick(&sc, &dbg, "tokens_est")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let tier = pick(&sc, &dbg, "tier")
+            let fetch = pick(&sc, &dbg, "fetch")
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
             let verdict = pick(&sc, &dbg, "verdict")
@@ -363,7 +543,7 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
             let mut parts = vec![
                 format!("{content_len} chars"),
                 format!("~{tokens_est} tokens"),
-                format!("tier {tier}"),
+                format!("fetch: {fetch}"),
                 verdict.to_string(),
             ];
             if let Some(off) = sc.get("next_offset").and_then(|v| v.as_u64())
@@ -371,8 +551,13 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
             {
                 parts.push(format!("next_offset {off}"));
             }
+            // A page the fetch read but found (almost) nothing on is not "ok":
+            // the headline says what the meta says (`content_ok: false`).
             if sc.get("thin").and_then(|v| v.as_bool()).unwrap_or(false) {
-                parts.push("thin".into());
+                return format!(
+                    "[{cmd}] thin: little or no readable content · {}",
+                    parts.join(" · ")
+                );
             }
             format!("[{cmd}] ok · {}", parts.join(" · "))
         }
@@ -393,31 +578,57 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 format!("{:.1}s", ms as f64 / 1000.0),
                 format!("provider {provider}"),
             ];
-            if sc.get("weak").and_then(|v| v.as_bool()).unwrap_or(false) {
-                parts.push("weak consensus".into());
+            if sc.get("intent").and_then(|v| v.as_str()) == Some("image")
+                && let (Some(tiles), Some(attempted)) = (
+                    sc.get("sheet_tiles").and_then(|v| v.as_u64()),
+                    sc.get("sheet_attempted").and_then(|v| v.as_u64()),
+                )
+                && attempted > 0
+            {
+                parts.push(format!("sheet {tiles}/{attempted}"));
             }
-            // Surface degraded engine health in plain mode so agents
-            // can tell coverage dropped without parsing --json.
+            // Surface retrieval state in plain mode: the sources that did not
+            // answer, and what they said. `ok` and `thin` answered; an
+            // `off-query` answer is named too, because a 200 full of unrelated
+            // items is a fact about retrieval, not a success.
             if let Some(engines) = pick(&sc, &dbg, "engines").and_then(|e| e.as_array()) {
-                let degraded: Vec<String> = engines
-                    .iter()
-                    .filter_map(|e| {
-                        let status = e.get("status").and_then(|s| s.as_str())?;
-                        let name = e.get("engine").and_then(|n| n.as_str())?;
-                        if status == "ok" {
-                            return None;
-                        }
-                        // Shorten status for compactness.
-                        let short = if status.starts_with("blocked:") {
-                            format!("{name} blocked")
+                // One line per source, not per attempt: a lane can appear twice
+                // in a report (a retry, a second ask), and the footer used to
+                // say "yahoo not-asked, yahoo not-asked".
+                let mut worst: std::collections::BTreeMap<&str, &str> =
+                    std::collections::BTreeMap::new();
+                for e in engines {
+                    let Some(status) = e.get("status").and_then(|s| s.as_str()) else {
+                        continue;
+                    };
+                    let Some(name) = e.get("engine").and_then(|n| n.as_str()) else {
+                        continue;
+                    };
+                    if matches!(status, "ok" | "thin" | "cached") {
+                        continue;
+                    }
+                    let slot = worst.entry(name).or_insert(status);
+                    // Keep the more informative of the two: a wall beats a
+                    // scheduling outcome.
+                    if crate::search::rank_state(slot) < crate::search::rank_state(status) {
+                        *slot = status;
+                    }
+                }
+                let degraded: Vec<String> = worst
+                    .into_iter()
+                    .map(|(name, status)| {
+                        let short = if let Some(code) = status.strip_prefix("blocked:") {
+                            code.to_string()
+                        } else if let Some(rest) = status.strip_prefix("rate-limited:") {
+                            format!("rate-limited {rest}")
                         } else {
-                            format!("{name} {status}")
+                            status.to_string()
                         };
-                        Some(short)
+                        format!("{name} {short}")
                     })
                     .collect();
                 if !degraded.is_empty() {
-                    parts.push(format!("degraded: {}", degraded.join(", ")));
+                    parts.push(format!("unanswered: {}", degraded.join(", ")));
                 }
             }
             format!("[{cmd}] ok · {}", parts.join(" · "))
@@ -558,7 +769,6 @@ fn render_json_envelope(result: &Value, url: &str) -> Value {
 fn machine_meta(result: &Value, sc: &Value) -> Value {
     const SEARCH_MACHINE_FIELDS: &[&str] = &[
         "intent",
-        "weak",
         "cached",
         "elapsed_ms",
         "provider",
@@ -588,53 +798,146 @@ fn machine_meta(result: &Value, sc: &Value) -> Value {
 
 /// Print top-level help (when no subcommand given or --help).
 pub fn print_top_help() {
-    println!("{DISPLAY_NAME} · web research for AI agents: fetch, search, crawl");
+    use crate::cli;
+    cli::init();
+    cli::print_header(
+        &format!("{DISPLAY_NAME} v{}", env!("CARGO_PKG_VERSION")),
+        "web tools for AI agents · search, fetch, crawl, screenshot",
+    );
     println!();
-    println!("USAGE: donsetch <command> [args]");
-    println!();
-    println!("AGENT TOOLS:");
-    for tool in spec::TOOLS {
-        println!("  {:10} {}", tool.cli_cmd, tool.summary);
+    println!(
+        "  {} {}",
+        cli::dim("Usage:"),
+        cli::bold("donsetch <command> [options]")
+    );
+
+    cli::print_section("Quick Start");
+    for (cmd_ex, note) in [
+        (
+            "donsetch setup",
+            "# connect your AI agent (interactive setup UI)",
+        ),
+        (
+            "donsetch search \"rust async\" --intent code",
+            "# ranked web sources",
+        ),
+        (
+            "donsetch fetch https://example.com --focus \"api\"",
+            "# focused passages",
+        ),
+        (
+            "donsetch crawl https://docs.python.org/3/ --topic io",
+            "# planned digest + handles",
+        ),
+    ] {
+        let padded = format!("{:<54}", cmd_ex);
+        println!("    {}  {}", cli::cyan(&padded), cli::dim(note));
     }
+
+    cli::print_section("Agent Tools");
+    for tool in spec::TOOLS {
+        let padded = format!("{:<14}", tool.cli_cmd);
+        println!("    {} {}", cli::cyan(&padded), tool.summary);
+    }
+
+    cli::print_section("Discovery & Diagnostics");
+    let disc: &[(&str, &str)] = &[
+        (
+            "status",
+            "Fast overview of version, keys, proxies, cache, and memory",
+        ),
+        (
+            "doctor",
+            "Full health suite with live probes (--deep) and repairs (--fix)",
+        ),
+        (
+            "tools",
+            "Print MCP tool schemas as JSON (same as tools/list)",
+        ),
+        (
+            "search --doctor",
+            "Verify search sources (--sources, --doctor, --explain <query>)",
+        ),
+    ];
+    for (name, summary) in disc {
+        let padded = format!("{:<16}", name);
+        println!("    {} {}", cli::cyan(&padded), summary);
+    }
+
+    cli::print_section("Configuration & Upkeep");
+    let mgmt: &[(&str, &str)] = &[
+        (
+            "settings",
+            "Interactive Control Center TUI & editor (`settings [tab]`: browser, search, keys, proxies, rules)",
+        ),
+        (
+            "setup",
+            "Connect AI agents safely (interactive UI, connect, remove, status, snippet, test)",
+        ),
+        (
+            "mcp",
+            "Start the MCP server daemon (stdio, --supervised, or --http)",
+        ),
+        (
+            "config",
+            "Inspect layered settings (config show [--markdown])",
+        ),
+        (
+            "proxy",
+            "Manage SOCKS5/HTTP proxy pool (add, list, check, fetch, crawl)",
+        ),
+        (
+            "keys",
+            "Manage optional BYOK search & unlocker keys and plugins",
+        ),
+        (
+            "rules",
+            "Trace local per-host policy rules offline (rules test <url>)",
+        ),
+        (
+            "adapters",
+            "Inspect built-in URL rewrite adapters and user plugins",
+        ),
+        (
+            "browser",
+            "Tier 2: owned browser for walled pages (manage, status, on, off, harvest, install, warm, reset)",
+        ),
+        (
+            "stop",
+            "Terminate orphaned browser processes and sweep stale locks",
+        ),
+        (
+            "update",
+            "Self-update over 8-lane parallel HTTP (-u, --check, --force)",
+        ),
+        (
+            "rollback",
+            "Atomically swap back to previous version (--check)",
+        ),
+        (
+            "version",
+            "Show build target, wire profile, and release status (-V)",
+        ),
+    ];
+    for (name, summary) in mgmt {
+        let padded = format!("{:<16}", name);
+        println!("    {} {}", cli::cyan(&padded), summary);
+    }
+
     println!();
-    println!("DISCOVERY:");
+    cli::print_footer();
     println!(
-        "  {:10} Print tool schemas as JSON (same as MCP tools/list)",
-        "tools"
-    );
-    println!();
-    println!("MANAGEMENT:");
-    println!("  {:10} Start MCP server (JSON-RPC on stdio)", "mcp");
-    println!("  {:10} Manage BYOK search provider keys", "keys");
-    println!(
-        "  {:10} Sign into a site: later fetches replay your session",
-        "login"
-    );
-    println!("  {:10} Manage proxy configuration", "proxy");
-    println!(
-        "  {:10} Explain what the local rules do with a URL (rules test <url>)",
-        "rules"
-    );
-    println!("  {:10} Quick status overview", "status");
-    println!(
-        "  {:10} Show the adapter registry + user plugins",
-        "adapters"
+        "  {} {}  \u{00B7}  {}  \u{00B7}  {}",
+        cli::dim("Help:"),
+        cli::cyan("donsetch <command> --help"),
+        cli::cyan("donsetch help <command>"),
+        cli::cyan("donsetch -V")
     );
     println!(
-        "  {:10} Kill orphaned Chrome instances + clean stale locks",
-        "stop"
-    );
-    println!("  {:10} Health check with auto-fix", "doctor");
-    println!("  {:10} Self-update from GitHub Releases", "update");
-    println!("  {:10} Revert to previous version", "rollback");
-    println!("  {:10} Show version and build info", "version");
-    println!();
-    println!("Run `donsetch <command> --help` for parameters.");
-    println!("Run `donsetch help <command>` for detailed help on a command.");
-    println!("Run `donsetch -V` for the version block.");
-    println!();
-    println!(
-        "Exit codes: 0 success · 1 permanent error · 2 transient (retry) · 3 walled (try different source)"
+        "  {}",
+        cli::dim(
+            "Exit codes: 0 success · 1 permanent error · 2 transient (retry) · 3 walled (try different source)"
+        )
     );
 }
 
@@ -771,7 +1074,7 @@ mod tests {
             "_meta": {
                 "com.donsetch/fetch-debug": {
                     "tokens_est": 4000,
-                    "tier": "1",
+                    "fetch": "local",
                     "verdict": "ContentOk"
                 }
             }
@@ -779,40 +1082,51 @@ mod tests {
         let s = stats_line("fetch", &v, 15853);
         assert!(s.contains("15853 chars"));
         assert!(s.contains("~4000 tokens"));
-        assert!(s.contains("tier 1"));
+        assert!(s.contains("fetch: local"));
         assert!(s.contains("ContentOk"));
         assert!(s.contains("next_offset 15923"));
+    }
+
+    #[test]
+    fn a_thin_fetch_does_not_say_ok() {
+        let v = json!({
+            "structuredContent": {"content_ok": false, "read_status": "thin", "thin": true},
+            "_meta": {"com.donsetch/fetch-debug": {"tokens_est": 85, "fetch": "local", "verdict": "ContentOk"}}
+        });
+        let s = stats_line("fetch", &v, 339);
+        assert!(s.starts_with("[fetch] thin:"), "{s}");
+        assert!(!s.contains("] ok"), "{s}");
     }
 
     #[test]
     fn stats_line_fetch_prefers_model_state() {
         // Field present in both surfaces: model state wins over debug.
         let v = json!({
-            "structuredContent": { "tier": "2(ghost)", "verdict": "ContentOk" },
-            "_meta": { "com.donsetch/fetch-debug": { "tier": "1", "verdict": "Blocked" } }
+            "structuredContent": { "fetch": "unlocker", "verdict": "ContentOk" },
+            "_meta": { "com.donsetch/fetch-debug": { "fetch": "local", "verdict": "Blocked" } }
         });
         let s = stats_line("fetch", &v, 0);
-        assert!(s.contains("tier 2(ghost)"));
+        assert!(s.contains("fetch: unlocker"));
         assert!(s.contains("ContentOk"));
     }
 
     #[test]
     fn stats_line_search() {
         let v = json!({
-            "structuredContent": {"results": [{"rank": 1}, {"rank": 2}], "weak": true},
+            "structuredContent": {"results": [{"rank": 1}, {"rank": 2}]},
             "_meta": {
                 "com.donsetch/search-debug": {"elapsed_ms": 2100, "provider": null}
             }
         });
         let s = stats_line("search", &v, 0);
         assert!(s.contains("2 results"));
-        assert!(s.contains("weak consensus"));
+        assert!(!s.contains("weak"));
     }
 
     #[test]
     fn stats_line_search_degraded_engines() {
         let v = json!({
-            "structuredContent": {"results": [{"rank": 1}], "weak": false},
+            "structuredContent": {"results": [{"rank": 1}]},
             "_meta": {
                 "com.donsetch/search-debug": {
                     "elapsed_ms": 5000,
@@ -826,8 +1140,8 @@ mod tests {
             }
         });
         let s = stats_line("search", &v, 0);
-        assert!(s.contains("degraded"));
-        assert!(s.contains("mojeek blocked"));
+        assert!(s.contains("unanswered"));
+        assert!(s.contains("mojeek 429"));
         assert!(s.contains("brave timeout"));
         assert!(!s.contains("bing")); // healthy engine not mentioned
     }
@@ -838,14 +1152,13 @@ mod tests {
             "results": [{"title": "a"}],
             "elapsed_ms": 2000,
             "provider": null,
-            "weak": false,
             "engines": [
                 {"engine": "bing", "status": "ok", "hits": 5, "ms": 800},
                 {"engine": "ddg", "status": "ok", "hits": 3, "ms": 600}
             ]
         });
         let s = stats_line("search", &sc, 0);
-        assert!(!s.contains("degraded"));
+        assert!(!s.contains("unanswered"));
     }
 
     #[test]

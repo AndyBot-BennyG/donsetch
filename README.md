@@ -1,231 +1,104 @@
-<div align="center">
+<p align="center">
+  <img src="assets/readme/masthead.webp" alt="DonSeTch — The web. On your terms. A pipe-smoking don against a red and black city skyline." width="100%">
+</p>
 
-# DonSeTch
+<h1 align="center">DonSeTch</h1>
 
-**The web, for AI agents.**
-**V5 on works (Update stalled for 3-5 days): major change incoming**
-<div align="center">
-<a href="https://trendshift.io/repositories/163922?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-163922" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/163922/daily?language=Rust" alt="dondai44423%2Fdonsetch | Trendshift" width="250" height="55"/></a>
-</div>
+<p align="center">
+  <strong>The web tools your agent needs.</strong><br>
+  Search, fetch, crawl, and screenshot. One local Rust binary. No required API keys or accounts.
+</p>
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/G5Y624N5RE)
+<p align="center">
+  <a href="https://github.com/dondai44423/donsetch/releases"><img src="https://img.shields.io/github/v/release/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/dondai44423/donsetch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dondai44423/donsetch/ci.yml?branch=master&amp;style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=build" alt="CI status"></a>
+  <a href="https://www.npmjs.com/package/donsetch"><img src="https://img.shields.io/npm/dm/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=npm" alt="Monthly npm downloads"></a>
+  <a href="https://github.com/dondai44423/donsetch/stargazers"><img src="https://img.shields.io/github/stars/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=stars" alt="GitHub stars"></a>
+</p>
 
-[![Become a sponsor](https://img.shields.io/badge/sponsor-become%20a%20sponsor-ea4aaa?logo=githubsponsors&logoColor=white)](#-sponsor-this-project)
-[![Rust](https://img.shields.io/badge/Rust-edition%202024-ce422b?logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![MCP](https://img.shields.io/badge/MCP-server-7c3aed?logo=modelcontextprotocol&logoColor=white)](https://modelcontextprotocol.io)
-[![License](https://img.shields.io/badge/license-AGPL%203.0-2563eb)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-1%2C300%2B%20passing-00d4aa)](.github/workflows/ci.yml)
-[![npm](https://img.shields.io/badge/npm-donsetch-cb3837?logo=npm)](https://www.npmjs.com/package/donsetch)
-[![npm downloads](https://img.shields.io/npm/dm/donsetch?color=cb3837&logo=npm&label=downloads)](https://www.npmjs.com/package/donsetch)
-[![GitHub stars](https://img.shields.io/github/stars/dondai44423/donsetch?style=flat&logo=github&color=e3b341)](https://github.com/dondai44423/donsetch/stargazers)
+<p align="center">
+  <a href="#sponsorship"><img src="https://img.shields.io/badge/Sponsor%20DonSeTch-e52b31?style=for-the-badge&amp;logo=githubsponsors&amp;logoColor=white" alt="Sponsor DonSeTch — see tiers and payment details"></a>
+</p>
 
-[Why](#-why-its-different) · [Demo](#-demo) · [Sponsors](#-our-sponsors) · [Install](#-install) · [Quickstart](#-quickstart) · [The 4 tools](#-the-4-tools) · [Fetch](#-fetch) · [Search](#-keyless-search) · [PDF](#-pdf--ocr) · [Stealth](#-stealth-chrome-tls-not-chrome-like) · [Compare](#-how-it-compares) · [Limits](#-gotchas--honest-limits) · [CLI](#-cli)
+<p align="center">
+  <a href="#see-it-in-action">Demo</a> ·
+  <a href="#start-here">Install</a> ·
+  <a href="#four-tools-one-process">Tools</a> ·
+  <a href="#configuration-and-upkeep">Settings</a> ·
+  <a href="#under-the-hood">Design</a> ·
+  <a href="#donsetch-vs-firecrawl-cloud">Comparison</a> ·
+  <a href="#proxies-without-the-guesswork">Proxies</a> ·
+  <a href="#know-the-limits">Limits</a> ·
+  <a href="#documentation">Docs</a> ·
+  <strong><a href="#sponsorship">Sponsor</a></strong>
+</p>
 
-</div>
+Find a source, read the useful part, follow a link, check a claim. DonSeTch gives agents that web loop over MCP or from your terminal, with about 2,000 tokens of tool schemas.
 
----
+**Page reads launch no browser by default.** Real client profiles, learned routes, and embedded V8 handle the fetch, and search never needs a model download or a browser. When a site answers the local engine with nothing but a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page once and the result is judged exactly like any other read — a rendered challenge page is still a wall. `donsetch browser off` keeps the local engine as the whole system.
 
-<img src="assets/herobanner.png" alt="DonSeTch, the web, for AI agents" width="100%">
+## See it in action
 
-DonSeTch gives any AI agent full web research from a single local process: fetch, search, crawl, screenshot. Four tools, zero API keys, zero accounts, Rust, one binary. The transport is built from scratch (no hyper, no Playwright, no Selenium), so the fetch tier is fast *and* stealthy, and the tool surface stays small enough to fit an agent's context.
+A 54-second demo of an agent searching the web and reading sources with DonSeTch in OpenCode.
 
-Works with every MCP client (Claude Code, Cursor, OpenCode, Pi, Hermes) and as a standalone CLI.
+https://github.com/user-attachments/assets/8762aaec-8553-4ebb-8a2a-0eb56bc3adf4
 
-> **🤝 Use Bright Data? Support DonSeTch.** Their proxy, SERP and Web Unlocker
-> products come through this partner link and part of it comes back to keep
-> DonSeTch free. You pay nothing extra:
-> **https://get.brightdata.com/ivqwoicrrlbr**
-> Bright Data plugs into the tool itself: the `bd` SERP provider, the Web
-> Unlocker tier-3 bypass and the `unlocker` key type.
-> [Bright Data setup guide](docs/brightdata.md): zones, API token, HTML/JSON and troubleshooting.
+## Start here
 
-## ✨ Why it's different
-
-| | What it does |
-|---|---|
-| 🛡️ **Real Chrome TLS** | Drives Chrome's own BoringSSL natively. Your ClientHello IS Chrome's ClientHello, ML-DSA signature algorithms included. Emergent from the real engine, not a faked table that rots. |
-| ⏱️ **Temporal stealth** | TLS session resumption, conditional revalidation (304), persistent cookies, connection pooling, TCP Fast Open. The loudest remaining bot tell, and nobody else fakes it. |
-| 👻 **Solve-and-bounce** | The browser solves the challenge and hands cookies back to tier 1, which then fetches at full speed. The browser almost never fetches content. |
-| 🧠 **Self-improving fetch** | Learns from every fetch: cookie lifetimes adapt, walls that beat a real browser twice go into cooldown, searches pre-solve known walls. Receipts in `status` and `doctor --improve`. |
-| 🔑 **Keyless search** | 10+ backends in parallel, fused by cross-engine consensus plus local semantic reranking. No keys, $0 forever. BYOK optional. |
-| 📄 **Pixel-fusion PDF** | Glyphs and rendered pixels come from the same content stream and are fused deterministically, with a per-region trust audit. Scanned PDFs auto-OCR. |
-| 🧬 **Built from scratch** | Own HTTP/2 (HPACK, flow control, priority), own extraction engine, own PDF parser, own search aggregator, own crawl engine. |
-| 🔗 **Token control** | MCP results use compact, unguessable link and search handles; one-shot CLI search prints reusable URLs. `focus`, `toc`, `section`, `must_contain` and `since_last` each cut a page down to what the agent actually needs. |
-| 🪶 **~2.4k tool schema** | All four tools: 2,369 tokens (`o200k_base`, compact `tools/list` JSON). |
-| 🩺 **`doctor`** | One command sweeps config, search health, egress, TLS, browser, DNS, captive portal, secret-store permissions, and fixes what is mechanically fixable. |
-
-## 🎬 Demo
-
-<div align="center">
-
-<video src="https://github.com/user-attachments/assets/32bc0899-87bf-417b-8ca8-c0a4a51ee167" controls muted width="640"></video>
-
-</div>
-
-*(30-second walkthrough: search, bot-wall bypass, crawl)*
-
-<div align="center">
-
-<video src="https://github.com/user-attachments/assets/f164b31e-96ef-4294-b2dd-6777642098dc" controls muted width="640"></video>
-
-</div>
-
-*(Pi agent session: live research with DonSeTch as a native extension)*
-
-## 💛 Our Sponsors
-
-<div align="center">
-
-<a href="https://fluxionai.space/register?source=github&campaign=github-sidrune-donsetch&promo=SDRDONSETCH"><img src="assets/sponsors/sidrune-ai-partner-banner.png" alt="Sidrune AI: one API for GPT, Claude, and other leading AI models. Sign up and get $3 in API credit through the DonSeTch partner link." width="100%"></a>
-
-**Sidrune AI**: one API for GPT, Claude, and other leading AI models. Sign up and get $3 in API credit through [this link](https://fluxionai.space/register?source=github&campaign=github-sidrune-donsetch&promo=SDRDONSETCH).
-
-<a href="https://proxy-seller.com/"><img src="assets/sponsors/proxy-seller-banner.png" alt="Proxy-Seller: private residential, mobile, ISP and datacenter proxies with HTTP(S) and SOCKS5 support. Promo code DON15 for 15% off." width="100%"></a>
-
-**[Proxy-Seller](https://proxy-seller.com/)**: private residential, mobile (4G/5G/LTE), ISP, and datacenter IPv4/IPv6 proxies with HTTP(S) and SOCKS5 support, 47M+ residential IPs in 220+ locations, precise country/city/ISP targeting, 99.7% uptime, and 24/7 support. Promo code **DON15** takes 15% off.
-
-**Want your name or logo here?** [Sponsorship tiers](#-sponsor-this-project).
-
-</div>
-
-## 🤝 Sponsor this project
-
-DonSeTch is free and open source, and stays that way. Sponsorship pays for the time it takes to keep shipping.
-
-| Tier | Price | What you get |
-|---|---|---|
-| 🥉 Bronze | $10/mo | Name + link in Our Sponsors |
-| 🥈 Silver | $25/mo | Small logo + link in Our Sponsors |
-| 🥇 Gold | $49/mo | Large logo + link, pinned at the top of Our Sponsors |
-
-If your product is part of this space (proxy platforms, search infrastructure, BYO providers, anything a DonSeTch user would plug in), Gold goes one step further: fit natively inside DonSeTch and you get the placement plus an official integration shipped in the binary itself.
-
-**How to sponsor.** Email **bhandaribishesh879@gmail.com**, or use the ♥ **Sponsor** button on this repo. GitHub Sponsors payouts aren't available in my region yet, so email is the reliable route: write me, I'll share my PayPal, and we go through the steps. One-time sponsorships are welcome at any amount.
-
-**Prepay to lock your rate.** You can pay for any number of months in one go at today's price, and that rate is fixed for the whole term, so 6 months of Gold at today's $49/mo is $294, and a later increase (even to $150/mo) never touches it. Price changes only ever apply to sponsorships started after them.
-
-## 📦 Install
-
-**npm, any platform (recommended):**
+### 1. Install
 
 ```bash
 npm install -g donsetch
+donsetch setup
 ```
 
-Downloads the prebuilt binary for your platform from GitHub Releases with SHA256 verification. No build tools needed.
+The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
 
-**Homebrew (macOS/Linux):**
+| Platform / Agent | Install or connect |
+|---|---|
+| **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` *(or `donsetch settings server`)* |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
+| **Claude Code (CLI)** *(`~/.claude.json`)* | `donsetch setup connect claude-code` |
+| **Claude Desktop (App)** *(macOS / Windows incl. Store MSIX / Linux)* | `donsetch setup connect claude-desktop` |
+| **Codex (CLI & Desktop App)** *(`~/.codex/config.toml`)* | `donsetch setup connect codex` |
+| **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
+| **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
+| **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
+
+Pi and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
+
+### 2. Connect your agent
+
+#### Automatic setup *(recommended)*
+
+Run **`donsetch setup`** in your terminal to open the interactive setup UI: pick your AI agent with arrow keys and press `Enter` to review and confirm changes before anything is written (`Space` does nothing, customized entries show an old/new diff and what would be lost, identical entries are a no-op, and every existing file is backed up to `<name>.donsetch-backup-<timestamp>` first), or press `t` to run a live MCP handshake self-test.
+
+Or connect in a single non-interactive command (works on Linux, macOS, and Windows):
 
 ```bash
-brew tap dondai44423/donsetch && brew install donsetch
+donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
+donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
+donsetch setup connect pi              # Pi (native extension)
+donsetch setup connect claude-code     # Claude Code CLI (~/.claude.json)
+donsetch setup connect claude-desktop  # Claude Desktop app (incl. Windows Store MSIX)
+donsetch setup connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
+donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
+donsetch setup connect all             # Auto-connect every detected agent on this machine
 ```
 
-**Pi agent (native extension):**
+Useful flags: `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
 
-```bash
-pi install npm:donsetch
-```
+*(`donsetch mcp` always starts the MCP server daemon — never the config editor. When started directly in a terminal, it prints a one-line hint pointing to `donsetch setup` on stderr and keeps serving on stdio.)*
 
-Registers the tools as native pi tools, spawns the binary at session start, self-updates with `pi update --extensions`.
+#### Manual setup *(any MCP client)*
 
-**DeepSeek Harness (`dsh`, first-class plugin):**
+Prefer to edit your config by hand or using another MCP host? Run **`donsetch setup snippet [agent]`** to print a ready-to-paste block with your binary's exact path, or paste one of the blocks below and restart your client:
 
-```bash
-dsh plugin --profile web add github:dondai44423/donsetch-dsh
-```
-
-One line and every dsh agent gets fetch, search and crawl as native `donsetch_*` tools, no `mcp__` names and no manual MCP config: the plugin downloads the verified binary for your platform, registers the tools in-process, auto-updates with DonSeTch releases, and picks up `donsetch keys add` changes live. See the [donsetch-dsh repo](https://github.com/dondai44423/donsetch-dsh) for the config reference.
-
-Homebrew and dsh auto-track published releases.
-
-**Verify the install:**
-
-```bash
-donsetch doctor          # grouped health checks, including a real browser launch
-donsetch doctor --deep   # adds live egress, provider and captive-portal probes
-donsetch doctor --fix    # repairs mechanical problems automatically
-donsetch doctor --json   # appends machine-readable check results
-donsetch doctor --mcp    # detects clients and prints absolute-path registration blocks
-```
-
-<details>
-<summary><b>Install notes and troubleshooting</b></summary>
-
-- **Linux prebuilts:** glibc >= 2.35 (Ubuntu 22.04 LTS and newer). The bundled ONNX lib keeps its own 2.27 floor, so OCR and rerank work on all of those.
-- **pnpm or bun:** approve the build script (`pnpm approve-builds`, or the bun equivalent), then reinstall. If scripts were blocked, `npx donsetch` invokes the self-healing shim.
-- **`--ignore-scripts`:** postinstall is intentionally skipped. Run `node node_modules/donsetch/install.js`, or `npx donsetch` to download the binary when network is available.
-- **System-wide npm installs:** a root-owned npm prefix (`/usr/local/lib/node_modules`) cannot receive the binary when you run as a normal user. donsetch falls back to an existing binary on `PATH` or in `~/.cargo/bin`; `DONSETCH_BINARY=/path/to/donsetch` points at one explicitly. Keep the package copy with `npm config set prefix ~/.npm-global && npm install -g donsetch`.
-- **Proxy:** set `HTTPS_PROXY` (or `https_proxy`, `HTTP_PROXY`, `http_proxy`) to an HTTP CONNECT proxy.
-- **Release mirror:** set `DONSETCH_RELEASES_BASE` to a mirror holding `<tag>/<asset>` paths.
-- **Windows:** the installer needs `tar`, included since Windows 10 1803.
-- **Windows ARM64:** the x64 build runs under emulation, no native asset needed.
-- **musl/Alpine:** published Linux binaries are glibc. Build from source on musl.
-- **First OCR/search run downloads models** (~24MB reranker, ~37MB OCR), cached forever. Pre-seed offline boxes by copying the `ocr`/`rerank` cache dirs.
-
-</details>
-
-<details>
-<summary><b>Build from source</b></summary>
-
-| Dependency | Why | Linux | macOS | Windows |
-|---|---|---|---|---|
-| **Rust** | toolchain | `rustup` | `rustup` | `rustup` |
-| **Go** | BoringSSL build | `apt install golang-go` | `brew install go` | `winget install GoLang.Go` |
-| **NASM** | BoringSSL asm | `apt install nasm` | `brew install nasm` | `choco install nasm` |
-| **CMake** | BoringSSL build | `apt install cmake` | `brew install cmake` | `winget install cmake` |
-| **Clang** | bindgen | `apt install clang libclang-dev` | bundled | `choco install llvm` |
-| **LLD** | PDFium link (aarch64) | `apt install lld` | not needed | not needed |
-
-```bash
-git clone https://github.com/dondai44423/donsetch.git
-cd donsetch
-cargo build --release --features ocr,rerank,http
-```
-
-First build compiles BoringSSL (~2 min), cached after. Chromium is optional (tier-2 escalation only): DonSeTch auto-discovers system Chromium, Playwright's cached builds, or Edge on Windows.
-
-On Ubuntu 22.04 and anything with bfd 2.38, link with lld: bfd cannot parse the `.crel` relocations rustc 1.86+ emits for aarch64, and the default link dies with "unknown architecture".
-
-```bash
-sudo apt-get install -y cmake build-essential pkg-config libclang-dev clang lld nasm golang-go
-RUSTFLAGS="-C link-arg=-fuse-ld=lld" cargo build --release
-```
-
-The same recipe covers the prebuilt baseline: every asset from v3.4.5+ is built on Ubuntu 22.04 and runs there directly.
-
-**Feature set:** default is `[]` (fetch, search, crawl, PDF). `ocr,rerank` pulls in ONNX Runtime, `http` enables the HTTP MCP transport. npm prebuilts ship all three on linux-x64, macOS-arm64, macOS-x64 and Windows-x64; linux-arm64 is core-only, because the aarch64 ONNX runtime deadlocks in its loader. On macOS, OCR and rerank need macOS 13.4 or newer (the minimum of the Microsoft-signed ONNX dylib that ships beside the binary). Linux ARM64 carries one more honest limit: fragile PDF (a loader hang in some paths, tracked in CI).
-
-</details>
-
-<details>
-<summary><b>Selectable browser backend</b></summary>
-
-Chromium is the default: headful on Xvfb/off-screen when a display exists, `--headless=new` only when none does. CloakBrowser is used only when explicitly selected, a bare `CLOAKBROWSER_BINARY_PATH` never switches it.
-
-```bash
-DONSETCH_BROWSER_BACKEND=chromium donsetch doctor             # default backend
-DONSETCH_BROWSER_BACKEND=headless donsetch doctor --deep      # forced headless
-DONSETCH_BROWSER_BACKEND=cloakbrowser \
-  CLOAKBROWSER_BINARY_PATH=/path/to/chrome donsetch doctor --deep
-```
-
-You do not have to install CloakBrowser yourself: with auto-download on, DonSeTch fetches the pinned release from GitHub the first time the cloak backend is needed (a tier-2 fetch or `doctor`), unpacks it into its cache and reuses it from then on.
-
-```toml
-[browser]
-backend = "cloak"
-cloak_auto_download = true
-```
-
-The same from the environment: `DONSETCH_BROWSER__BACKEND=cloak DONSETCH_BROWSER__CLOAK_AUTO_DOWNLOAD=true donsetch doctor`.
-
-Aliases: `original` for `chromium`, `original-headless` for `headless`. Public CloakBrowser downloads are opt-in (`DONSETCH_CLOAK_AUTO_DOWNLOAD=1`) and verified: Ed25519-signed `SHA256SUMS`, manifest bound to the requested Chromium version, archive SHA-256 checked, unsafe paths rejected. `CLOAKBROWSER_VERSION` pins a version. CloakBrowser binaries are never bundled in releases or images.
-
-</details>
-
-## 🚀 Quickstart
-
-**MCP server (for any agent).** Register and go:
+**Standard MCP JSON** *(Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Windsurf, `.mcp.json`)*:
 
 ```json
 {
@@ -238,520 +111,179 @@ Aliases: `original` for `chromium`, `original-headless` for `headless`. Public C
 }
 ```
 
-`--supervised` is the crash-only daemon: a panic is a blip, the daemon restarts itself, the session survives. Without a global install, use `"command": "npx", "args": ["donsetch", "mcp"]`.
+**Hermes Agent** (`~/.hermes/config.yaml`):
 
-HTTP transport instead of stdio: `donsetch mcp --http --port 8765`, clients connect to `http://localhost:8765/mcp`. Sessions, cancellation, `/health`, token auth via `DONSETCH_HTTP_TOKEN` and per-request timeouts are documented in `donsetch mcp --help`. A request that carries a browser `Origin` is refused unless the page is on loopback or CORS mode (`DONSETCH_HTTP_CORS`, which requires the token) is on, and a server bound to loopback answers only to loopback `Host` names on its own port, so a web page cannot drive it and a DNS-rebound name cannot read from it.
-
-**CLI (for humans and scripts).** Same engine, thin adapter:
-
-```bash
-donsetch fetch https://example.com --focus "pricing"
-donsetch search "rust async patterns" --intent code
-donsetch crawl https://docs.python.org --mode map --topic asyncio
+```yaml
+mcp_servers:
+  donsetch:
+    command: "donsetch"
+    args: ["mcp", "--supervised"]
 ```
 
-<details>
-<summary><b>MCP results and client bridges</b></summary>
-
-By default, every client receives evidence and actionable state together in
-`content`: a leading `[meta] {JSON}` line followed by source markdown. This
-also works for unknown wrappers and OpenCode's generic `cli` handshake.
-`structuredContent` is omitted so a bridge cannot select metadata and drop
-the document. PNG captures remain image content blocks; diagnostics stay in
-`_meta`. The same contract applies over stdio and HTTP.
-
-Raw MCP returns a result object with a `content` array. Some agent bridges
-flatten its text blocks into a string. Handle both at the integration boundary:
-
-```js
-const text = typeof result === "string"
-  ? result
-  : result.content.filter(block => block.type === "text")
-      .map(block => block.text).join("\n\n");
-const end = text.indexOf("\n");
-if (!text.startsWith("[meta] ") || end < 0) throw new Error("Missing result state");
-const state = JSON.parse(text.slice(7, end));
-const markdown = text.slice(end + 1).trimStart();
-// Inspect state.ok, content_ok, next_offset, resume or next_action.
-```
-
-For integrations that deliberately consume both surfaces, `[mcp] text_only =
-false` restores the split result for unrecognized clients. Known clients that
-drop one surface retain compatibility folding. From the environment, set
-`DONSETCH_MCP__TEXT_ONLY=false`. The default requires no client-specific
-configuration. `donsetch status --json` reports the configured mode and its
-source under `status.mcp`; `doctor` and human `status` show the same posture.
-The mode is the default for an unknown client: recognized clients can still
-require compatibility folding after their MCP handshake.
-
-</details>
-
-## 🎯 The 4 tools
-
-| Tool | What it does |
-|---|---|
-| 🌐 **`web_fetch`** | Any URL as clean markdown. HTTP first, escalates to a headless browser on bot walls. PDFs with OCR and per-page confidence, `focus` / `toc` / `section`, pagination, `actions` for in-page control, `must_contain` probes. |
-| 🔎 **`web_search`** | Keyless multi-engine search: 10+ backends, consensus plus semantic reranking, query-aware official-source placement. Ranked URLs and snippets, never a scraped article dump. |
-| 🕷️ **`web_crawl`** | Best-first same-domain crawl. Sitemap plus frontier, `focus` ranking, elastic pacing, resume tokens, honest stop reasons. |
-| 📸 **`web_screenshot`** | Rendered PNG of any URL through the same tier-2 browser. URL goes through the usual safety guards. CLI twin: `donsetch screenshot URL [--out PATH]`. |
-
-Tool schemas: `donsetch tools` (same JSON as MCP `tools/list`). Every failure is structured: a stable `code` (`wall.challenge`, `guard.ssrf`, `deadline.hit`, `network.dns`…), an `errorKind` (`permanent`, `transient`, `walled`), and a `next_action` line, so agents branch on codes instead of parsing prose. The model surface carries evidence and the state that changes the next action; transport telemetry (tier, quality, escalation trace, timings, engines) stays under `_meta`, for example `_meta["com.donsetch/fetch-debug"]`.
-
-## 🌐 Fetch
-
-Plain HTTP first, ~100-300ms. Wall or JS shell detected, auto-escalate to the ghost browser, solve, bounce the cookies back, refetch at full speed.
-
-**DonSift extraction**: HTML bytes in, agent-native markdown out. Typed blocks (heading, paragraph, list, table, code, quote, media) with heading breadcrumbs.
-
-- **`focus`**: BM25-relevant passages with heading context. Scores use each passage's own text; a repeated page title or common subject cannot make every paragraph relevant. Tables keep selected rows with their headers and complete cells; unordered lists keep selected items with their nested conditions. Omitted blocks, rows and items are counted. Lexical hits stay fast; no match or less than 20% saving returns full content with a notice. 12-language BM25: CJK unigrams and bigrams, stopword lists, stemming, accent folding.
-- **`selector`**: extract only matching HTML subtrees. A miss returns `selector.nomatch` with the inspected element count; invalid syntax returns `selector.invalid`. Non-HTML responses cannot satisfy a CSS scope.
-- **`toc` + `section`**: see the outline first, then target one section. Two cheap calls instead of one expensive one.
-- **Token policy**: links stripped by default (~30% off), link farms and wiki junk dropped, duplicates suppressed.
-- **Classification**: `Article` / `Listing` / `Forum` / `Docs` / `Table` / `Page`, a 0-1 quality score, and inline trust signals (focus-miss, JS-shell warning, empty content).
-- **Page memory**: every fetch is fingerprinted, so a re-fetch reports `changed` with section-level diffs, and `since_last=true` collapses a re-check to one line (~30 tokens).
-- **`must_contain`**: verifies a claim against the full page but returns MATCH/NO-MATCH plus up to 3 excerpts (~60 tokens instead of 4k).
-- **`stitch=true`**: collects up to six same-host parts within 1 MiB. Output obeys `max_chars`; `next_offset` resumes collected text and `next_part` identifies an unfinished part.
-- **Read budgets**: `mode=scan` / `read` / `deep` set 800 / 4000 / 16000 extracted bytes; explicit `max_chars` wins. The source title/URL header and structured metadata sit outside this body budget. `read_status` and `content_complete` distinguish partial output from a complete read. Reddit subsets expose `partial` and known item counts.
-- **`deadline_ms` everywhere**: real MCP cancellation, progress notifications, ms cost footer. Nothing can silently hang.
-- **API/JSON endpoints**: `.json` URLs and JSON responses are terminal at HTTP at any tier; for other API paths pin `tier:1` to keep the read on plain HTTP.
-- **Domain adapters**: Reddit, npm/PyPI/crates.io/Go/RubyGems, GitHub, Stack Overflow, Wikipedia and docs sites get restructured from each site's own keyless surfaces. Labeled `via=adapter:…`, kill-switchable.
-- **Anti-cloak check**: on decoy-prone domains, tier-1 responses are equivalence-checked against a headless render, so `decoy suspected` is stamped instead of silently passing as content.
-
-`read_status` describes the returned projection: `content` has no remaining
-rendered bytes, `partial` has withheld bytes or a source subset, `probe` is a
-MATCH/NO-MATCH answer, `unchanged` is a history comparison, and `thin` is a
-suspected shell. Failures use `walled`, `notfound`, or `error`. Always pair it
-with `content_complete`: a projection can be exhausted while the source is
-incomplete. `next_offset` is a byte offset into collected markdown, not a page
-number. `links` and `media` share the rendered markdown budget, including their
-markup; `budget_scope` makes that accounting explicit.
-
-For parallel reads, pass an array to `web_fetch`: successful siblings remain
-available beside individual error rows. Classified failures return normally
-with `ok:false`, `code`, and `next_action`; protocol errors remain JSON-RPC
-errors. Inspect each result before using its evidence.
-
-`shot` always returns a receipt (`requested`, `saved_to`, `reason`), including
-when no captcha capture was needed. `web_screenshot` returns the inline PNG
-and a private local `path` containing the same bytes; remote clients should
-use the inline image because the path belongs to the server host.
-
-**Wall time and freshness (observed).** Plain HTTP reads 0.3-2s; search
-0.7-2.9s; guards are instant (an SSRF block ~13ms, a solve-cooldown
-refusal ~33ms); auth-wall refusals 11-14s; a browser escalation 17-31s;
-an interactive-captcha give-up 41-42s (the suite worst case). Dead URLs return the live failure directly; automatic archive recovery has
-been removed. A readable URL path may supply a `suggested_query` for locating
-a moved copy; query parameters and fragments are excluded. Repeat calls
-are cache-backed: a repeated search returned in ~10ms against ~5.0s
-cold, a re-fetched page 1.5s against ~11.9s cold. `changed` and
-`since_last` verdicts compare stored history, not a live revalidation:
-fast and fresh are different axes.
-
-**A worked reading ladder** (approximate costs): search, then `toc`
-(~170 tokens for the outline), then `section` on the right part (~840
-tokens, a complete read), or `must_contain` for a yes/no (~70 tokens).
-`focus` is a convenience reducer; `toc` -> `section` is the guaranteed
-one. Truncated output resumes with `next_offset` (same URL, offset
-verbatim); a stopped crawl resumes with `resume` alone.
-
-Stack Overflow question reads use the public question API with answers and
-comments. Empty, failed or incompatible API responses retain the website
-fallback; service-declared backoff is honored. Deleted/private questions and
-login-only dashboards require their own access. Fetch keeps its direct-IP
-default even with a configured proxy pool; search and crawl retain their pool
-routing.
-
-Crawl caps apply to each page's rendered markdown and the aggregate page
-content. Headers and inventory metadata are separate. A capped page carries
-`next_offset` and `content_complete: false`; it never becomes a full-content
-history baseline. Full crawl output summarizes the unfetched inventory;
-structured `map` retains the URLs. Map mode reports `mode: "map"`, `discovered`,
-and `InventoryComplete` when finished, without an empty content-page array.
-Map is sitemap-backed when the site has one; without a sitemap it falls
-back to the seed page's links.
-Continue a stopped crawl using `resume` alone; a new crawl requires `url`.
-
-Search reports `requested_results`, `returned_results`, and `underfilled`
-when engines cannot supply the requested count. `weak` considers lexical
-query coverage as well as engine agreement; it is a retrieval warning, not a
-fact-check. `source_type` identifies video, community, paper, reference,
-publisher, official, institutional, and general web sources from known hosts.
-It does not certify a page's claims or assign trust to lookalike domains.
-
-The diagnostic domain-profile route `cold` means ordinary HTTP without verified bot-wall clearance cookies. Repeated successful reads can stay on that route while reusing connections; it does not mean transport caching or learning failed.
-
-**Tier 3 bypass (opt-in).** When the ghost itself hits a hard wall, fetch falls back to Bright Data Web Unlocker if a key is configured (`donsetch keys add unlocker "<token>::<Web Unlocker zone>"`). It returns HTML into the normal extraction pipeline; a challenge or empty shell remains a failed fetch. Failures carry recovery guidance on the escalation trace. `donsetch doctor --deep` checks token access, zone name and product type for free; tokens without account-zone read permission report an unverified check. Successful responses are cached locally (URL and render-mode keyed, sliding 6h TTL, 200 entries); concurrent calls within one daemon share the cache. The daily cap counts every API attempt, including retries, and the whole operation shares one timeout. A timed-out paid request is not replayed automatically. Settings live in `[bypass]`: `donsetch config show`. See the [setup guide](docs/brightdata.md). DonSeTch works without it.
-
-<details>
-<summary><b>Anti-bot results (headless tier)</b></summary>
-
-| Site | Protection | Status |
-|---|---|---|
-| Cloudflare-protected sites | interstitial | ✅ 200 OK |
-| DataDome sites | DataDome | ✅ 200 OK |
-| Stack Overflow | Cloudflare | Public questions use the keyless API first; HTML remains a fallback |
-| Medium | Cloudflare | Challenge-dependent; unresolved walls are reported honestly |
-| Reddit | bot detection | ✅ 200 OK |
-| Interactive captchas | hCaptcha / reCAPTCHA / Turnstile | ⛔ honest block without a key (with an unlocker key: ✅) |
-
-</details>
-
-<div align="center">
-
-<img src="assets/fetch.png" alt="DonSeTch Fetch">
-
-</div>
-
-## 🕷️ Crawl
-
-Same-domain, best-first. Two phases: sitemap discovery (cheap URL inventory), then a Governor-paced frontier walk with extraction per page.
-
-- **Modes**: `full` (map + content), `map` (URL inventory only), `content` (BFS from the seed, no sitemap).
-- **Focus-ranked frontier**: `focus="query"` ranks pages by BM25 relevance over link text and URL path, and crawls only matches. No semantic matching before fetch: a link sharing no token with the query is never enqueued.
-- **Adaptive pacing**: the Governor paces per (host, lane). 429/503 back off on host signals, host-declared waits (`Retry-After`, robots `Crawl-delay`) are honored in full, and everything self-inferred caps at ~7s. Zero artificial dwell on the fetch path: stealth through truth, never time.
-- **Crawl-shape**: frontier pops get a seeded reader-like jitter so repeated crawls never replay one identical, score-eager order into server logs. Ordering only, payloads untouched. Kill switch: `DONSETCH_NO_CRAWL_SHAPE=1`.
-- **Resume tokens**: a stopped crawl resumes in one call, valid 30 minutes, survives restarts.
-- **Near-duplicate detection**: title plus first 200 chars, hashed.
-- **Budgets**: `per_page_max` and `max_total_chars` honor positive character limits down to 1, including concurrent workers. `deadline_s` accepts 1-600 seconds and bounds discovery, page reads, browser handoffs and extraction. A sliced page carries `next_offset`; use `web_fetch` with that offset to continue it.
-- **Inventory**: `map_limit` controls returned URLs (default 120, up to 50,000). `inventory.complete=false` discloses output caps, unavailable sitemaps and discovery safety bounds (100,000 URLs, 32 sitemap reads). A map derived from seed-page links cannot establish site-wide completeness. Narrow `focus`/`include_paths` for large sites.
-- **Change tracking**: `since_last=true` rechecks sources, then suppresses unchanged pages using per-URL fingerprints from earlier fetches or crawls. Pagination does not prevent recording a full-source fingerprint; partial output never becomes full baseline text.
-- **Focus receipts**: page state records whether passages were omitted and the block counts. Dataset JSON Lines use `dataset_version:2`, adding the per-row focus receipt.
-- **Honest stop reasons**: `FrontierEmpty`, `MaxPages`, `CharBudget`, `DepthLimit`, `Deadline`, `ThrottledOut`, `Cancelled`, `InventoryLimit`. A drained frontier is complete only when the requested evidence was obtained without failures or excluded pages.
-- **Cross-process politeness**: one host-pace store shared by every crawler on the box, so two runs against one site do not double the rate.
-
-<div align="center">
-
-<img src="assets/crawl.png" alt="DonSeTch Crawl">
-
-</div>
-
-## 🔎 Keyless search
-
-No API key, no account. Six keyless engines across four independent index families, plus eight official verticals, run in parallel on your machine, then merge, dedupe and rank.
-
-- **Backends**: Bing family (Bing, DuckDuckGo, Yahoo), Brave, Mojeek, Google, plus keyless verticals (GitHub, Wikipedia, HN, Semantic Scholar, arXiv, StackExchange, MDN, Google News).
-- **Native Google, browser-free**: HTTP through the legacy mobile endpoint on the existing Rust transport, with seven experimentally verified Nokia profiles (`6230-03.15` by default). A profile that succeeds stays preferred per egress, CAPTCHA advances the cursor circularly, rate limits do not. Retry, pacing and quarantine use the same policy as every other engine. Availability depends on Google and your network; see [configuration and limits](docs/google-wml.md).
-- **Ghost SERP cascade**: if the fan-out and its retry wave leave the merge thin (under 3 lanes or under 15 hits) and native Google failed, one headless render can recover Google's desktop SERP. It costs nothing when healthy, only fires under underdelivery, and reports itself honestly as `google_ghost`.
-- **Semantic reranking**: a local ONNX cross-encoder (`ms-marco-MiniLM-L-6-v2`, 23MB) reads query + title + snippet through full attention, blended 60/40 with RRF + BM25 + consensus. A post-enrichment top-up re-scores close calls using the destination page's real title and description instead of SERP fragments.
-- **Consensus**: a URL several independent indexes return gets a boost. Every result carries `score`, `consensus` (independent index families) and `engines`, and the compact surface shows `· N sources`.
-- **Learned engine health**: per-engine trust EWMAs and chronic-failure quarantine survive restarts, so dead engines get benched instead of burning fan-out slots on every query.
-- **Entity coverage**: anchor entities (B-tree, version numbers, years) are checked against results. Wrong entity, 0.3x.
-- **Honest reporting**: `weak=true` means low consensus, per-engine status is always visible, and there is no fake "no results".
-- **Warm handoff**: search pre-fetches the top results, so the next MCP fetch serves from cache in ~3ms. It also pre-solves: if the top result's domain is a known wall, a bounded background solve starts while the agent reads.
-- **Query compiler**: `site:`, `filetype:` and `intitle:` are sent only to engines that honor them, and SERP instant answers are extracted with their source URLs.
-
-Keyless quality, 110 questions across 11 niches with no keys: **95.5%** answer-in-snippet against Tavily's published 93.3% (LLM-graded). Reproduce with `python3 bench/search_quality.py --verbose`; methodology and per-niche numbers live in the script. Search-quality caching for the bench lives in `~/.cache/donsetch/bench-search/`, delete it when comparing binaries.
-
-### BYOK, optional and never required
-
-Paid providers add rate limits and premium sources on top of the keyless chain.
-
-```bash
-donsetch keys add tavily tvly-...       # Tavily
-donsetch keys add exa sk-exa-...        # Exa (stackable)
-donsetch keys add serper ...            # Serper.dev
-donsetch keys add serpapi ...           # SerpApi
-donsetch keys add serpbase sb-...       # SerpBase Google SERP (100 free searches)
-donsetch keys add bravesearch ...       # Brave Search API
-donsetch keys add tinyfish sk-...       # TinyFish (free tier)
-donsetch keys add parallel nKil3...     # Parallel AI (fast mode)
-donsetch keys add bd "<token>::<SERP zone>"           # Bright Data SERP
-donsetch keys add unlocker "<token>::<Unlocker zone>" # Bright Data Web Unlocker
-donsetch keys default local             # dispatch order: keyless first
-```
-
-- Stack keys per provider: two Exa keys are one 3,000-credit pool. `donsetch keys export/import` moves the store.
-- Automatic fallback to keyless when a provider errors or runs dry, per-key rate-limit cooldown and depletion tracking.
-- The native adapter list is deliberately short, only the biggest services get one. Everything else belongs in the plugin system below, wired by you, running in the same chain.
-- Bright Data SERP, Web Unlocker and the proxy/data products are available at [get.brightdata.com](https://get.brightdata.com/ivqwoicrrlbr) (affiliate link).
-
-<div align="center">
-
-<img src="assets/byok-keys.png" alt="DonSeTch keys list" width="640">
-
-</div>
-
-### Search plugins: any provider, no release needed
-
-Not natively supported is not the same as unsupported. Register any executable that answers a small stdin/stdout JSON contract and DonSeTch treats it like any other provider: default chain, fallback, attribution. Any language works.
-
-```bash
-donsetch keys add plugin searxng --cmd 'python3 ~/searxng-adapter.py' --test
-```
-
-Request on stdin, response on stdout:
-
-```json
-{"format":1,"query":"rust async","max_results":8,"intent":"web","deadline_ms":30000}
-{"format":1,"results":[{"title":"...","url":"https://...","snippet":"...","score":0.9}]}
-```
-
-Errors: exit non-zero with a message on stderr, or answer `{"format":1,"error":"...","retryable":true,"error_kind":"rate_limited"}`. `error_kind` is optional and says what actually went wrong: `invalid_key`, `credit_depleted`, `rate_limited`, `server_error`, `network_error`. Report one of the first three and the plugin is parked the way a native key in that state is parked, rate-limited for a 60s cooldown then retried, invalid or depleted until you re-register it with `keys add plugin`, and `keys list` shows which. Leave the field out and nothing changes: `retryable` alone still only picks between retrying this search elsewhere and reporting the failure. Constraints that keep it reliable: hard timeout (default 30s, `--timeout` to change), 8 MiB stdout cap, direct exec with no shell, killed on cancellation, and a malformed response degrades gracefully down the fallback chain. Keys belong in the adapter's own environment, never in DonSeTch config.
-
-<div align="center">
-
-<img src="assets/owlsearch.png" alt="DonSeTch Search">
-
-</div>
-
-## 📄 PDF + OCR
-
-PDFs are detected by Content-Type or `%PDF` magic and parsed through a custom PDFium FFI. No external PDF library, no Python subprocess.
-
-> **Glyphs and rendered pixels come from the same content stream, so they are already aligned.** Pixels tell the truth about structure, glyphs tell the truth about text, and the fusion is deterministic: no hallucination.
-
-| Mechanism | What it does |
-|---|---|
-| Pixel-fusion rule extraction | Tables and borders detected on the rendered bitmap. A rule line is a fact, not a hypothesis. |
-| Span detection by ink continuity | A cell spans a separator iff the separator has no ink under it. Deterministic colspan/rowspan. |
-| Trust audit + arbitration | The glyph stream is authoritative unless there are zero glyphs plus pixels (a scan) or 30%+ PUA garbage. Corrupt regions get OCR'd even when neighbors read fine. |
-| Orientation canonicalization | Vertical and rotated text run one pipeline, with coordinate frames rotated. |
-| Confidence honesty | Verbatim glyphs, or OCR with per-line confidence and `[uncertain: …]` markers below threshold. |
-| Forms as data | AcroForm widgets become name/type/value triples. |
-
-Tier B, lazy: OCR through the PP-OCR cascade (En → Zh → Deva) for scans and broken ToUnicode pages.
-
-<details>
-<summary><b>Battle test results</b></summary>
-
-40-document corpus, zero garbage output, 6-14x faster than the Python alternatives, 120/120 fuzz clean.
-
-| Document type | Result |
-|---|---|
-| Academic papers | ✅ clean text, math symbols recovered |
-| Scanned documents | ✅ OCR'd, confidence-scored |
-| Tax forms | ✅ forms as data |
-| Multi-column layouts | ✅ reading order preserved |
-| Encrypted or corrupt PDFs | ⛔ honest flag with the reason |
-| Nepali UDHR (broken ToUnicode) | ✅ 10,542 chars at 86% confidence (pymupdf: 28) |
-
-</details>
-
-## 🖱️ Browser actions: page control inside one fetch
-
-`web_fetch` takes an `actions` array, executed in the real browser before extraction:
+**OpenCode** (`~/.config/opencode/opencode.json`):
 
 ```json
 {
-  "url": "https://duckduckgo.com",
-  "actions": [
-    { "do": "type", "selector": "input[name=q]", "text": "rust async tokio" },
-    { "do": "press", "key": "Enter" },
-    { "do": "wait_text", "text": "tokio" }
-  ],
-  "focus": "tokio"
+  "mcp": {
+    "servers": {
+      "donsetch": {
+        "type": "local",
+        "command": ["donsetch", "mcp", "--supervised"]
+      }
+    }
+  }
 }
 ```
 
-Steps: `wait`, `wait_selector`, `wait_text`, `click`, `hover`, `type` (human cadence), `press`, `scroll`. Up to 16 steps, deterministic waits, per-step results in `structuredContent.actions`. Search flows, form submits, load-more buttons: one call, no separate browser tool.
-
-## 🛡️ Stealth: Chrome TLS, not Chrome-like
-
-Everyone else patches a foreign TLS stack to resemble Chrome and ships hardcoded fingerprint tables that rot. DonSeTch drives Chrome's own BoringSSL with Chrome's native behaviors on: GREASE, extension permutation, ECH-GREASE, ALPS, SCT, OCSP, cert compression. The ClientHello comes out of the same machinery Chrome uses.
-
-<details>
-<summary><b>Verified against live Chromium, including the browser installed on your machine</b></summary>
-
-A dev rig in the repo captures the real browser's raw stream, and the parity expectations are generated from those captures, never hand-edited. New browser version: re-run the rig, diff.
-
-| Signal | Match |
-|---|---|
-| **JA4** | cipher hash identical to Chrome |
-| **Akamai h2 fingerprint** | exact match |
-| **SETTINGS + WINDOW_UPDATE preface** | byte-identical, CI-asserted |
-| **Request HEADERS priority** | `[E=1 dep=0 weight=255]` plus the PRIORITY flag, exact |
-| **h2 header order** | `sec-ch-ua` → `sec-ch-ua-mobile` → `sec-ch-ua-platform`, exact |
-| **sec-ch-ua brands** | reflects the installed binary: Chromium first, greased `Not=A?Brand v=99`, Google Chrome brand only when the binary is branded |
-| **Extension set** | identical, contents differ only in random key material |
-
-</details>
-
-**Own HTTP/2 stack.** Off-the-shelf h2 does not expose pseudo-header order, the exact SETTINGS set, WINDOW_UPDATE values or HPACK indexing strategy, all of which are fingerprintable. So DonSeTch has its own: full HPACK (257 Huffman symbols, 61 static entries), frame engine (SETTINGS, DATA, WINDOW_UPDATE, PING, GOAWAY, RST_STREAM, CONTINUATION, PRIORITY), request HEADERS carrying Chromium's priority flag and block, flow control with replenishment, TLS 1.3 session resumption, connection pool. The h2 preface is asserted byte-identical to Chromium in CI, so a detectability regression is a build failure.
-
-**Temporal stealth.** The part that is not in the bytes:
-
-| Mechanism | Why it matters |
-|---|---|
-| TLS session resumption | Scrapers never resume. Chrome always does. |
-| TCP Fast Open (warm hosts, Linux) | Repeat navigations send data on the SYN, like Chrome. |
-| h2 connection pooling | A fresh connection per request is a bot signal. |
-| Conditional revalidation | 304 means serving from cache. Browsers do this. |
-| Happy Eyeballs | IPv6/IPv4 race with a 250ms stagger. |
-| Persistent cookie jar | No cookie memory is a bot. |
-
-**One identity per fetch.** Per-domain personas drive Accept-Language, the ghost viewport and `navigator.languages`, so tier 1 and the browser claim the same person. The profile is derived from the browser actually installed, and `donsetch --version` tells you which one it detected.
-
-## 👻 Solve-and-bounce
-
-> **The browser almost never fetches content.** It exists for the two things HTTP cannot do: pass a JS challenge and execute a JS-rendered page. Its output is cookies (handed to tier 1, which then fetches at full speed) or rendered HTML (handed to the extraction engine).
-
-| Step | What happens | Speed |
-|---|---|---|
-| 1. Tier 1 | Fast stealth HTTP | ~100-300ms |
-| 2. Wall detected | Cloudflare / DataDome / PerimeterX / Akamai | - |
-| 3. Ghost solves | Headless browser clears the challenge and harvests cookies | ~2-6s |
-| 4. Bounce | Cookies to tier 1, refetch at full speed, browser sleeps | ~100-300ms |
-| 5. After | Tier 1 with warm cookies, browser stays asleep | ~100-300ms |
-
-Raw CDP launch without automation flags, so `navigator.webdriver` is natively false. Nothing is injected before page scripts: a real window, real GPU, real locale, a real `PluginArray`, and the `window.chrome` object Chrome actually ships. Where a stealth plugin patches a property so it looks less automated, this leaves the real one alone, because a patched property is a fingerprint of its own.
-
-<details>
-<summary><b>Process lifecycle, the RAM-smart part</b></summary>
-
-The ghost is SIGSTOP'd (frozen) after 20s idle and reaped after 10 minutes frozen.
-
-| State | RAM | CPU | Wake time |
-|---|---|---|---|
-| Active | full | real | - |
-| Frozen | mapped but cold | 0 | ~50ms |
-| Reaped | freed | 0 | ~1-2s relaunch (the profile keeps its warmth) |
-
-Crash-transparent: a thaw that finds a dead browser silently relaunches. The persistent profile keeps cookies and clearance state across restarts.
-
-</details>
-
-## 🧠 Self-improving fetch
-
-Every fetch is an action and an observation. Pure deterministic state, no ML, and the loop converges: the more you use it, the less it escalates.
-
-| Visit | Route | What happens |
-|---|---|---|
-| 1, unknown | `Cold` | tier 1 → walled → solve → store cookies |
-| 2, fresh | `Warm` | tier 1 with cookies, browser asleep |
-| N, expired | `SkipToSolve` | straight to ghost, no doomed round-trip |
-| M, 24h later | `RecheckCold` | the wall may be gone, try tier 1 cold |
-| Wall beat the browser twice | `SolveCooldown` | honest sub-ms failure with exponential backoff (15m → 2h cap) instead of burning a 20-40s browser cycle per attempt |
-
-Cookie lifetime converges: `observed_lifetime = min(previous, now - last_solved)`. Only clearance cookies persist (`cf_clearance`, `datadome`, `_abck`); tracking cookies are filtered out.
-
-A wall that survives **two** real-browser solves is remembered, so future fetches answer honestly in milliseconds until the backoff lapses. A single failure never gates a domain, and any real solve or tier-1 cold success clears the memory. The daemon learns what its own environment cannot do.
-
-Per-intent engine trust, egress-class domain profiles (cookies never cross exits), domain quality priors and crawl governor ladders all feed the same loop, all local, with receipts in `donsetch status` and `donsetch doctor --improve`. Disable disk state with `DONSEEK_NO_DISK_STATE=1`.
-
-## 🏗️ Built from scratch
-
-Every layer in Rust, no dependency on existing OSS web tooling.
-
-| Component | What | Where |
-|---|---|---|
-| 🛡️ **DonShadow** | Tier-1 stealth HTTP, BoringSSL TLS, own h1 + h2, temporal stealth, cookie jar | `src/fetch/` `src/transport/` |
-| 👻 **DonGhost** | Tier-2 ghost browser, CDP without Runtime/Console/Debugger, solve-and-bounce, SIGSTOP lifecycle | `src/ghost/` |
-| 📝 **DonSift** | HTML → markdown, block model, 12-language BM25 focus, token policy | `src/extract/` |
-| 🔎 **DonSeek** | Keyless multi-engine search, RRF + BM25 + consensus + semantic reranking | `src/search/` |
-| 🕷️ **DonTread** | Crawl engine, sitemap, focus frontier, Governor pacing, resume tokens | `src/crawl/` |
-| 📄 **DonSheet** | PDF extraction, PDFium FFI, pixel-truth fusion, OCR cascade, forms | `src/pdf/` |
-| 🔌 **MCP daemon** | stdio + HTTP servers, JSON-RPC 2.0, four tools, crash-only supervisor | `src/mcp/` |
-
-1,300+ tests. Zero clippy warnings: `cargo clippy --all-targets --features ocr,rerank -- -Dwarnings` is the law, and CI runs the full matrix on Linux, macOS and Windows.
-
-## ⚙️ Configuration
-
-Every runtime knob lives in one typed config (`src/config.rs`), layered, later wins:
-
-1. **Compiled defaults.** A bare `donsetch mcp` stays the law: zero config needed.
-2. **Legacy env vars** (the pre-v4 names, `DONSETCH_NO_CRAWL_SHAPE` say). Honored exactly as before, reported as deprecated by `doctor`.
-3. **`donsetch.toml`** at `<config-dir>/donsetch/donsetch.toml`, or anywhere via `DONSETCH_CONFIG=/path/file.toml`. Unknown keys and bad values are hard errors naming the file. `DONSETCH_NO_CONFIG_FILE=1` skips the file layer (setting both is an error).
-4. **New env names**: `DONSETCH_<SECTION>__<KEY>`, so `DONSETCH_FETCH__PDF_MAX_MB=25`.
-
-Sections: `transport`, `mcp`, `paths`, `state`, `proxy`, `tls`, `persona`, `cli`, `fetch`, `bypass`, `search`, `browser`, `debug`, `rules`.
+**Codex CLI & Desktop App** (`~/.codex/config.toml`):
 
 ```toml
-[fetch]
-h3 = true               # opt into the h3 lane
-shadow_fetch = "never"  # or "auto" / "always"
-pdf_max_mb = 100
-dns_cache_ttl_secs = 30 # seconds a resolved name is reused in-process, 0 disables
-
-[bypass]
-max_daily = 100
+[mcp_servers.donsetch]
+command = "donsetch"
+args = ["mcp", "--supervised"]
 ```
 
-Booleans take `true`/`false`, enums take their listed spellings.
+`--supervised` restarts the stdio daemon automatically after a crash. On macOS/Windows desktop apps whose GUI `PATH` does not include npm/Homebrew bin folders, `donsetch setup` pins the binary's full path automatically (or pass `"command": "npx", "args": ["-y", "donsetch", "mcp", "--supervised"]`).
 
-- `donsetch config show` prints every knob with its value **and its origin** (default, legacy, file, env).
-- `donsetch config show --markdown` prints the full reference table, one row per knob.
-- `donsetch config show --legacy` maps every old env name to its config key.
-- `donsetch doctor` warns about the legacy vars active in your shell, mapped to their keys.
+Need an HTTP endpoint? Run `donsetch mcp --http --port 8765` and connect to `http://localhost:8765/mcp`. [HTTP setup and authentication →](docs/setup.md#http-transport)
 
-### Local rules: deny a site, or pin its tier
-
-Some sites treat any automated traffic as hostile, however well it is disguised. The block lands on your IP, sometimes on your whole network, outlasts the session that caused it, and also locks you out in your own browser. A note in the agent's instructions file ("never fetch site X") helps only if the model reads it and obeys it every time, and one forgotten turn is enough to get banned. Other sites need a particular tier every time, and the agent has no way to know that in advance. [Pick the right tool](#-pick-the-right-tool) covers which task shapes draw these blocks. Local rules enforce your answer inside DonSeTch, whatever the model decides.
-
-Per-host rules in `donsetch.toml` can refuse a URL before any request, handing the agent your own instructions in place of the page, or pin the fetch tier for a host. DonSeTch ships none; the table is empty until you write one.
-
-```toml
-[rules.url."example.org"]        # the host and every subdomain, http and https
-action  = "deny"
-reason  = "ip_ban"               # error code policy.denied.ip_ban
-message = "do not fetch this site with curl, scripts or another HTTP client: it bans our IP for automated access. Find file elsewhere, or ask the human operator to download it"
-```
-
-`web_fetch`, `web_crawl` and `web_screenshot` then refuse that site, redirects and cached copies included, and the agent reads `message` as its `Next action:`, so lead with what to do instead, and say why when the reason rules out workarounds. The most specific matching rule wins in full: a narrower rule that only sets `tier` also cancels a broader deny. `donsetch rules test <url>` shows which rule a URL gets and why, offline.
-
-Rules are a guardrail, not a security boundary: no MCP argument can switch them off, but an agent with a shell can run `donsetch fetch --ignore-rules`, set `DONSETCH_RULES__MODE=off`, or edit `donsetch.toml`. Pattern grammar, load errors, precedence, tier pins, what the agent sees and the known limits: [local rules](docs/rules.md).
-
-## 💻 CLI
-
-Thin adapter over the same engine the MCP server uses.
-
-| Command | What it does |
-|---|---|
-| `donsetch fetch <url>` | Fetch as clean markdown (`--focus`, `--max-chars`, `--json`) |
-| `donsetch search <query>` | Search, keyless + BYOK (`--intent`, `--max-results`) |
-| `donsetch crawl <url>` | Crawl (`--mode map\|full\|content`, `--topic`, `--max-pages`) |
-| `donsetch screenshot <url>` | Render to PNG (`--out`) |
-| `donsetch mcp` | MCP server (stdio, or `--http --port N`) |
-| `donsetch doctor` | Health check and auto-fix (`--deep`, `--json`, `--fix`) |
-| `donsetch status` | Version, keys, proxies, cache, health overview (`--json` for scripts and agents) |
-| `donsetch keys` | BYOK providers and plugins (`add`, `list`, `default`, `export`) |
-| `donsetch proxy` | Proxy management (`add`, `list`, `check`, `test`, `import`, `export`, `remove`, `clear`, `fetch on\|off`, `crawl on\|off`) |
-| `donsetch login` | Authenticated sessions for walled sites (`--list`, `--status`, `--logout`, `--import`) |
-| `donsetch config` | `show`, `--markdown`, `--legacy` |
-| `donsetch rules test <url>` | Explain what the local rules do with a URL, offline |
-| `donsetch tools` | Tool schemas as JSON, same as MCP `tools/list` |
-| `donsetch update` / `rollback` | Self-update from GitHub Releases, and revert |
-
-Every management command validates its flags: an unknown one is refused with the nearest known match and exits 1. A usage error is never a silent run. The `proxy` help and its empty-pool state carry one labelled sponsor line (Proxy-Seller); `DONSETCH_NO_SPONSOR=1` removes it, and it never appears in `--json`, `proxy export`, or any MCP result or tool definition.
-
-## 🔀 Proxies
-
-Adding a proxy is one command. Nothing else is required.
+### 3. Try it
 
 ```bash
-donsetch proxy add socks5://user:pass@1.2.3.4:1080   # validated, probed, then saved
-donsetch proxy list                                  # what is configured (credentials masked)
-donsetch proxy check                                 # live probe: latency + real exit IP
+# Find sources.
+donsetch search "rust async cancellation" --intent code
+
+# Read the passages that answer.
+donsetch fetch https://docs.python.org/3/library/asyncio-task.html \
+  --focus "cancel a task"
+
+# Map a documentation site.
+donsetch crawl https://docs.python.org/3/ --mode map --topic asyncio
+
+# Configure everything interactively (toggles, sliders, keys, proxies, rules).
+donsetch settings
 ```
 
-- **Formats**: `http://host:port` (HTTP CONNECT, credentials optional as `user:pass@`), `socks5://host:port` and its `socks5h://` alias (SOCKS5 sends the target as a name, so the proxy resolves DNS and your resolver never sees the host). A bare `host:port` is HTTP CONNECT. Anything else is refused with the reason.
-- **Many at once**: `donsetch proxy add url1 url2 url3`, or a whole file with `donsetch proxy import proxies.txt` (one URL per line, `#` comments) — `donsetch proxy export` writes that file back out. `--no-check` skips the probe when you are adding hundreds.
-- **Try before you add**: `donsetch proxy test <url>` probes one proxy without saving it.
-- **Where they live**: `donsetch proxy add` appends `<cache-dir>/proxies.txt` (mode 0600, credentials included). `DONSEEK_PROXIES="url1,url2"` in the environment and `[proxy] pool = ["url1", "url2"]` in `donsetch.toml` are the other two doors; all three merge, and an environment/config entry replaces a file entry with the same `host:port`. The pool is read at startup, so restart the MCP server to pick up a change.
-- **Removing**: `donsetch proxy remove 1` (the index `proxy list` prints, or `host:port`) and `donsetch proxy clear`.
-- **Checking is a tunnel, not a TCP handshake**: the probe connects through the proxy to `api.ipify.org` and prints the exit IP, so a proxy that accepts the connection and then cannot carry traffic is reported dead. `donsetch status` shows the count, `donsetch doctor` shows every lane and its health.
+The CLI and MCP tools use the same engine. No account setup sits between install and first use.
 
-### What uses the pool, and what does not
+**Worth keeping in your toolkit? [Star the repo](https://github.com/dondai44423/donsetch).** It helps other agent builders find it.
 
-A proxy you configure is a proxy that sees your traffic, so nothing uses one by accident.
+## Four tools. One process.
 
-| Tool | Default | Off switch |
+<img src="assets/readme/tools.webp" alt="Four noir illustrations: a retrieved document, a magnifying glass and globe, a connected street map, and a bellows camera." width="100%">
+
+| Tool | Use it for | Useful controls |
 |---|---|---|
-| `web_search` | always rotates the pool: one lane per engine, sticky per host, so a fan-out search does not hit nine engines from one IP | — |
-| `web_crawl` | each host starts on the direct lane; its later requests spread across the pool lanes as their pacing allows, and a host that blocks or throttles direct moves off it | `donsetch proxy crawl off` |
-| `web_fetch` | your own IP | `donsetch proxy fetch on` |
+| `web_fetch` | Pages, PDFs, YouTube videos, structured site records, or up to 12 URLs at once | `must_contain`, `focus`, `toc`, `section`, `transcript`, `since_last` |
+| `web_search` | Ranked sources and evidence snippets, keyless by default | `intent`, `lang`, `max_results`, `read` |
+| `web_crawl` | A site model, a plan, or a bounded crawl with a digest and resumable job | `mode`, `focus`, `max_pages`, `job`, `handle` |
+| `web_screenshot` | A rendered PNG through an installed Chromium-family browser | `full_page`, `wait_ms`, `deadline_ms` |
 
-`donsetch proxy fetch on` makes `web_fetch` (and its browser escalation) sticky to a pool lane per host, rotating on 429/407/dead/timeout. A one-shot read does not need a shared exit, which is why fetch is opt-in while search and crawl are not.
+Your agent chooses what to read next. DonSeTch supplies the tools.
 
-Crawl is where the first request decides things: a host that bans on contact has already seen your own IP before a lane can take over. When a site must never see your address at all, keep it off entirely with a **[local rule](#local-rules-deny-a-site-or-pin-its-tier)** rather than leaning on the pool.
+> [!NOTE]
+> **What to expect from keyless local search:** Public search engines rate-limit aggressively, so some engines will go into cooldown or fail temporarily after use and need time to recover. Don't expect every engine to work without issues on every run—that's normal. Because DonSeTch spreads queries across multiple engines and routes around cooled-down ones, local search still produces usable results most of the time, which is enough for nearly all day-to-day work. If you run heavy, continuous research sessions, every local engine can end up rate-limited or in cooldown at once; for that workload, configure an [optional search provider / self-hosted SearXNG](#optional-keys) or a [proxy pool](#proxies-without-the-guesswork) (both available in `donsetch settings`).
 
-### Riding your own proxy network
+### Read less. Keep the evidence.
 
-Set the environment and every fetch follows the curl convention:
+Every view works over the extracted source, including PDFs and site adapters. You choose what comes back:
 
-- `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (any case) route fetches through that proxy, and `NO_PROXY` exempts hosts (suffix match, `*`, `host:port`, CIDR). `DONSETCH_NO_ENV_PROXY=1` disables the convention entirely. `[proxy] http` / `https` / `all` in `donsetch.toml` do the same thing without environment variables.
-- A configured proxy is a promise: if it cannot be dialled the fetch fails and says so, instead of quietly leaving on your own IP. Same for a pool lane: a dead lane is benched, not replaced by a direct read of a host it was carrying.
-- In an intercepting network (a TLS-terminating middlebox), HTTP CONNECT gets an interception-safe handshake (no GREASE/ALPS/ECH/compress-cert, which some middleboxes reset on) and `SSL_CERT_FILE` / `SSL_CERT_DIR` load into the trust store, exactly like curl. SOCKS5 keeps the Chrome-true handshake with TLS end to end. `donsetch doctor` reports the whole posture and names the interception fix when a live check fails.
-- Authenticated lanes work in the browser tier too: Chrome cannot carry proxy credentials, so it is pointed at a local credential-free relay that authenticates upstream, instead of dying as `ERR_SOCKS_CONNECTION_FAILED`.
+| Question | Option | Response |
+|---|---|---|
+| “Does this page mention it?” | `must_contain` | Counts, sections, and excerpts for up to eight phrases or regexes. |
+| “Where is the answer?” | `focus` | Relevant passages, best first, with their section paths. |
+| “What's in this document?” | `toc` | Headings and section IDs, without the body. |
+| “Read that part.” | `section` | One section and its subsections. |
+| “What changed?” | `since_last` | Changes against your stored previous read, or `unchanged`. |
+| “Read the video transcript.” | `transcript` | Opt-in YouTube captions (`true` or lang code); off by default to save tokens, searchable by `focus` and `must_contain`. |
+| “Keep going.” | `offset` | Continue at the returned `next_offset`. |
+
+```bash
+donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
+  --must-contain with_capacity --must-contain amortized
+```
+
+Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes an absence check `unverified`; it does not become a false “not found.” Use `--links` when you need citation URLs.
+
+[Fetch views, search options, crawl budgets, and result formats →](docs/tools.md)
+
+## Under the hood
+
+<img src="assets/readme/fetch-route.svg" alt="Fetch flow: check cache, make a request with a coherent identity, classify the response, use a native interface or bounded V8 when needed, verify content, and remember successful routes. Mined requests replay over HTTP on later visits. Screenshots use a separate browser path." width="100%">
+
+[Open the route map at full size →](assets/readme/fetch-route.svg)
+
+When the local engine honestly cannot read a page — a challenge it cannot mint, a shell that never hydrates — tier 2 renders that one page in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser and feeds the resulting DOM through the same extractor, wall detector and content contract. The browser never gets the final word: a rendered challenge page is still a wall, and a short rendered page is content. The rendered page is then kept with its age, so the next read of that URL costs milliseconds instead of another browser; and what the render proves — the browser's cookie jar, the page's own request contract — is kept only where a local read proves it again, so a site that needed one render stops needing it. A host whose renders never carry content stops being escalated at all. Your agent sees one tool either way — the answer says which transport served it (`browser:lane0`, `browser:cache`) and carries the escalation trace.
+
+**The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
+
+**JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned.
+
+**Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
+
+**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked.
+
+[Architecture, cache behavior, local state, and source map →](docs/architecture.md)
+
+### Measured, with the conditions attached
+
+| Recorded fetch run · 15 Nov 2026 | Content | Median |
+|---|---:|---:|
+| Cold · 28 defended targets × 2 rounds · up to 3 attempts | **49/56** · curl **21/56** | **1.18 s** |
+| Learned state · same 28 targets × 3 rounds · no page cache · 3 s deadline | **69/84** | **0.98 s** |
+
+These are home-IP measurements, not a promise for every site or network. The cold run paired curl in the same window. The learned run is a different protocol, not a controlled speed comparison. Neither run used the new program/replay transport.
+
+[Method, failures, and the separate live-web field test →](docs/benchmarks.md)
+
+### DonSeTch vs. Firecrawl Cloud
+
+**DonSeTch came out ahead on fetching and focused crawling in this test. Firecrawl had better search relevance.** I asked an AI agent to use both MCP servers on real tasks on 16 November 2026, inspect the returned content, and write up what happened.
+
+The opponent was **Firecrawl's paid, hosted cloud service**, accessed with an API key. I tried its [free, open-source self-hosted version](https://github.com/firecrawl/firecrawl) internally first; DonSeTch was far ahead in those runs, so I chose cloud for a closer contest. I didn't publish the self-hosted results. The linked report covers the cloud session only.
+
+| Task | DonSeTch | Firecrawl Cloud | Result in this session |
+|---|---|---|---|
+| Fetch · 12 targets | **0.83 s** median on the 10 targets both read; faster on **9/10** | **2.00 s** on those same targets | DonSeTch gave faster reads, cleaner code on the tested Pydantic page, and structured PDF tables. Both returned content on **11/12** in the original core-tool test. |
+| Focused crawl · 4 runs | **9.49 s** median; **19 pages** selected around the requested topics | **19.60 s**; **26 pages**, including navigation and feeds | DonSeTch found the HTTPX async and uv Python-version material Firecrawl missed, with **7 fewer page fetches**. Firecrawl returned **6–22× as many characters** across the four runs. |
+| Search · 9 queries | **1.71 s** median over 8 timed pairs; faster on **8/8** | **3.19 s** over those pairs | The agent preferred Firecrawl's results on **6 queries**, DonSeTch's on **1**, with **2 ties**. |
+
+**Reading less is part of the design.** DonSeTch lets the agent choose an excerpt, section or full read, and expand when needed. Crawl digests give it relevant passages and `pN` handles for the stored pages. In these tasks, that meant less irrelevant reading and better page selection.
+
+**DonSeTch kinda got its ass beat on search relevance.** It surfaced a stale Intel CEO snippet and weaker exact-error/product results. You can use a search API alongside the local reading tools—[Tavily offers a free allowance](https://docs.tavily.com/documentation/api-credits); [setup is below](#optional-keys). BYOK search wasn't tested here.
+
+Specific issues remain: Firecrawl read G2 through a Cloudflare wall and was faster on IMDb; DonSeTch's crawl digest flattened code on two sites. This was a small, hand-picked session with uncontrolled caches and different output views. The comparison doc includes every rated case, the environment, tools and settings.
+
+**Reddit update:** Firecrawl Alexandria returned Reddit data in a follow-up, giving Firecrawl + Alexandria the practical-access edge in these checks. DonSeTch still read it in **one 1.2 s call**, versus **~6–8 s across six discovery/read calls**. [Follow-up and workflow details →](docs/firecrawl-comparison.md#reddit-follow-up-alexandria-works)
+
+[Full comparison: results, examples and methodology →](docs/firecrawl-comparison.md)
+
+## Proxies without the guesswork
+
+**You don't need one to start.** A proxy is useful when an engine rate-limits your IP or a site treats your network differently.
+
+```bash
+# Add one proxy. Use your own host and credentials.
+donsetch proxy add 'socks5://user:pass@proxy.example:1080'
+
+# Verify the tunnel, exit IP, and latency.
+donsetch proxy check
+donsetch proxy list
+```
+
+Restart the MCP server after changing the pool. The important part is what uses it:
+
+| Tool | Default with a configured pool | Change it |
+|---|---|---|
+| Search | Uses pool lanes for engine requests | Automatic |
+| Crawl | Starts direct; later reads can spread across pool lanes | `donsetch proxy crawl off` disables pool use |
+| Fetch | Uses your own IP | `donsetch proxy fetch on` enables the pool |
+
+“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still route that request. A failed configured proxy is reported; it does not silently fall back to your IP.
+
+**Crawl contacts the seed directly before pool lanes take over.** To keep a site entirely out of scope, use a [local deny rule](docs/rules.md).
+
+[HTTP/SOCKS5 formats, imports, credentials, environment proxies, and troubleshooting →](docs/proxies.md)
 
 ### Per-request proxy lanes (MCP)
 
@@ -766,7 +298,7 @@ DONSETCH_PROXY_LANE_RESIDENTIAL=http://<user>-session-{session}:<pass>@brd.super
 Then pass the lane name in the `web_fetch` call:
 
 ```json
-{"url": "https://example.com", "tier": "1", "proxy": "residential"}
+{"url": "https://example.com", "proxy": "residential"}
 ```
 
 Rules:
@@ -775,12 +307,12 @@ Rules:
 - **Absent `proxy`**: behavior unchanged — route follows the normal pool/direct path.
 - **Unknown lane**: tool error naming the lane and listing configured lane names. Never falls back silently.
 - **Misconfigured lane**: tool error without echoing the value.
-- **`tier=1` is required** with a proxy lane. The tool rejects `proxy` unless `tier` is exactly `"1"` — `tier=auto` or `tier=2` would escalate to a browser that cannot ride a named lane, and the request would fail with a `proxy.tier_required` error. Always pass `"tier": "1"` alongside `"proxy"` in your call.
+- **No browser on a lane.** A lane read stays on the local engine: a proxied read never escalates to the browser. `tier2="force"` together with `proxy` is rejected with a `proxy.tier_required` error, because the owned browser cannot ride a named lane.
 - Credentials stay on the server; they never appear in MCP calls, errors, traces, or receipts.
 
 **Bright Data residential (port 44445) and TLS:**
 
-Bright Data's residential proxy (port 44445) re-terminates TLS with its own CA. Tier-1 requests through it fail with a TLS certificate error unless the image trusts this CA. This is opt-in:
+Bright Data's residential proxy (port 44445) re-terminates TLS with its own CA. Local-engine requests through it fail with a TLS certificate error unless the image trusts this CA. This is opt-in:
 
 1. Download the public CA: <https://brightdata.com/static/brightdata_proxy_ca.zip>, extract `brightdata_root_ca_44445.crt` (CN "Bright Data Root CA", valid to 2046).
 2. Drop the `.crt` file in `certs/` next to the Dockerfile (gitignored; do not commit it).
@@ -788,110 +320,137 @@ Bright Data's residential proxy (port 44445) re-terminates TLS with its own CA. 
 
 > **Note:** Do not use port 33335 or 22225 — the legacy CA expired 2026-09-25. Only port 44445 with the new CA works. TLS verification is never disabled; the CA must be trusted explicitly.
 
-## 🔐 Logged-in sessions
+## Optional keys
 
-Pages behind a login (x.com, gated docs, internal tools) need a real session. `donsetch login` gives you one without ever seeing your credentials:
-
-```bash
-donsetch login x.com          # opens YOUR browser, you sign in, press Enter
-donsetch login --list         # stored sessions (names and counts only)
-donsetch login --status x.com # one domain, in detail
-donsetch login --logout x.com # forget a domain
-donsetch login --import cookies.txt x.com   # servers and CI, Netscape format
-```
-
-- Credentials never enter DonSeTch. It opens a real Chromium on your display in a dedicated profile, never the automation one. You type into the browser. No keystroke capture, no screenshots, no CDP attach until you press Enter.
-- Afterwards, cookies selected by your domain or explicit import are stored regardless of whether their names look like authentication tokens. Known analytics and clearance cookies, expired records and invalid values are excluded. Names and paths retain their identity, including opaque persistent names such as `c_user`, `xs` and `li_at`. Cookie values stay in the private vault; `Saved`/`Imported` lists names only. Tier-1 fetches and warm tier-2 browsers reload the session without a daemon restart. Login changes invalidate cached account documents; captures from older browsers cannot overwrite the replacement session.
-- A named-domain post-login probe checks reachability and reports login/access redirects as unverified. A public home-page HTTP 200 cannot prove authentication, so it never earns a verified checkmark. Multi-site saves avoid one probe per domain. Verify the actual protected page you need with `web_fetch`.
-- Failed writes and captures return an error instead of reporting success. EOF and Ctrl+C save nothing to the vault; `--fresh` waits for the exclusive profile lock before wiping it. The dedicated browser profile may retain its own cookies until cleared with `--fresh`.
-- The registry (`auth-state.json`) stores metadata only: names, counts, expiries, probe verdicts. Never values.
-- Multi-site: run bare `donsetch login`, sign into as many tabs as you like, press Enter once. New cookies and rotated values are captured, including opaque persistent cookies.
-
-## 🐳 Docker
+The default tools work without keys. Bring your own when you want an additional search provider or a paid fetch fallback.
 
 ```bash
-docker build -t donsetch-mcp .
-docker compose up -d                 # loopback-only by default
+donsetch keys add tavily 'YOUR_KEY'
+donsetch keys add exa 'YOUR_KEY'
+donsetch keys default local           # Keyless first; paid search as fallback.
 ```
 
-Multi-stage build, non-root user, optional Chrome, resource limits in the compose file. An opt-in `http` profile serves the HTTP transport with a healthcheck, and `docker compose stop` gives in-flight tier-2 fetches a 45s grace period.
+To use a provider for search first, run `donsetch keys default tavily` (or your chosen provider), then restart MCP. Search queries go to that service; fetch and crawl keep their local engine. An explicit search `lang` uses the keyless path instead. The comparison above tested keyless search only.
 
-## 🧭 Pick the right tool
+Native search providers: Tavily, Exa, Serper, SerpApi, SerpBase, Brave Search, TinyFish, Parallel, Bright Data, and direct HTTP self-hosted [SearXNG / Degoog](docs/tools.md#self-hosted-searxng--degoog) (`search.searxng_url` / `DONSETCH_SEARCH__SEARXNG_URL`). Other providers can use the [executable plugin interface](docs/tools.md#search-plugins).
 
-DonSeTch is a **rapid-fire research tool**: search, read, verify. A search, a fetch or two, a docs page, one PDF. Its speed is the point, and that speed is its stealth for one-shot reads.
+Bright Data uses separate zones for SERP search and Web Unlocker:
 
-It is NOT built for tasks where an agent "works through" a defended site the way a person would:
+```bash
+donsetch keys add bd 'YOUR_TOKEN::YOUR_SERP_ZONE'
+donsetch keys add unlocker 'YOUR_TOKEN::YOUR_UNLOCKER_ZONE'
+```
 
-- **Bulk document harvesting**: discovering and downloading many PDFs from one repository in a single run.
-- **Long sessions against one site**: page after page, at machine speed, same IP, no human pauses.
-- **Mass extraction**: mirroring a file library, collecting a dataset, systematic downloads.
+Unlocker runs after a local wall, only with a configured key. Attempts can cost money and are capped per day. [Zone setup, costs, and troubleshooting →](docs/brightdata.md)
 
-DonSeTch will *probably* work on those, and nothing stops it. But every request fires hundreds of times faster than a human, and a defended site reads that pattern itself as a bot, not just the fingerprint. The realistic risk is an IP-level block, sometimes on your whole network mid-run. When that happens it is the task shape, not a fetch-layer failure: the same page fetched once, as a research read, is fine.
+## Know the limits
 
-For that other shape of work, use **[Bladebro](https://github.com/dondai44423/bladebro)**: a real browser doing what a human does, page by page, download by download, at a human's pace. Slower than DonSeTch by design, because over a long session against a defended site, looking human beats being fast.
-
-**Rule of thumb: one-shot research = DonSeTch. Working a defended site like a person to collect things = Bladebro.**
-
-## ⚠️ Gotchas & honest limits
-
-| Surprise | Why |
+| Situation | What happens |
 |---|---|
-| First build ~2 min | BoringSSL compiles from source, cached after. Go is a build dependency too, BoringSSL's build system is Go-based. |
-| OCR and rerank are not in the default build | ONNX Runtime is heavy and optional: `--features ocr,rerank`. Prebuilts ship them on linux-x64, macOS-arm64, macOS-x64 and Windows-x64. |
-| First OCR/rerank use downloads models | ~24MB reranker, ~37MB OCR, cached forever. |
-| Captchas need an unlocker key | hCaptcha, reCAPTCHA and Turnstile cannot be solved locally, by design. With `donsetch keys add unlocker <key>[::zone]` they come through rendered; without one you get a clear honest error, never a hang. |
-| robots.txt is ON for crawl | `respect_robots=true` for crawl. `fetch` does not check robots. |
-| Keyless search rate-limits without a proxy | It hits engines from your IP. Set `DONSEEK_PROXIES` for heavy use. |
-| Rerank in a CPU-limited container | Auto-clamped to cgroup parallelism on Linux, `DONSEEK_RERANK_THREADS` to override. |
+| A page requires login | `wall.auth`. No sign-in, imported browser cookies, or stored login credentials. |
+| A page answers only a real browser | Tier 2 renders it once in the bundled native Bladebro browser (installed automatically with DonSeTch), judges the DOM like any other read, and keeps the page with its age so the next read is cheap. `donsetch browser off` disables it. |
+| A human challenge remains | A named wall. donsetch runs no local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver; the browser lane is a real browser and may clear a one-click check on its own, and a page that still shows a wall is reported as one. An optional Unlocker may help. |
+| Content needs layout or canvas | The fetch stays a declared shell if the program cannot produce readable content. Use a screenshot for pixels. |
+| A read hits its size or time limit | Partial content or a named failure, with continuation information when available. |
+| Local search engines rate-limit or cool down | Remaining healthy engines still cover most everyday queries; heavy research bursts can cool down every local engine at once, requiring an [optional search provider](#optional-keys) or [proxy pool](#proxies-without-the-guesswork). No invented results. |
+| You repeatedly harvest a defended site | Pacing helps; IP bans can still happen. This tool is for research, not bulk collection. |
 
-| It cannot | Why |
+For signed-in browsing or long, human-paced sessions, use a real browser driver such as [Bladebro](https://github.com/dondai44423/bladebro).
+
+Local processing still makes requests to the sites you ask for. Optional providers and proxies receive the traffic you route through them. [Security policy →](SECURITY.md)
+
+## Configuration and upkeep
+
+### Interactive Settings Control Center
+
+Run **`donsetch settings`** (alias `donsetch setting`, or jump straight to a tab with `donsetch settings browser`, `donsetch settings proxies`, etc.) to configure and manage every part of DonSeTch in an interactive terminal UI — no memorizing CLI flags or TOML keys:
+
+- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG, plus one-click **Reset Search Engine Health & Backoff**), **Fetch** (PDF, OCR threads/idle unload, DNS, plus **Clear Fetch Page Cache** keeping cookies), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe, and **Reset Burned Proxy & Direct Health**), **Browser** (live **Browser Controls & Lanes** — warm/stop lanes, install Bladebro, bulk resets — plus **Learned Hosts** showing per-host cookies, replay contracts, cached renders, and a 3-choice selective reset menu, alongside tier-2/Chromium/CDP/TLS knobs), **Server** (one-click MCP agent connect, HTTP, auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
+- Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions. Scriptable CLI equivalents remain available for agents and automation.
+
+```bash
+donsetch settings [tab]                       # Open the interactive terminal Settings TUI (e.g. `donsetch settings browser`).
+donsetch settings preset slow-network        # One-command slow-link preset (sequential + 15s timeout).
+donsetch settings set search.sequential true # Scriptable update for agents & automation.
+donsetch settings list --modified            # Inspect non-default settings (--json supported).
+donsetch browser manage                      # Open the interactive Browser TUI (lanes, learned hosts, cookies, selective reset).
+donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
+donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
+donsetch browser off                         # Never start a browser for a fetch (on by default).
+donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
+donsetch browser warm                        # Start a lane now, so the next escalation is fast.
+donsetch browser reset [host]                # Reset browser state (prompts safely on TTY; flags: --contracts, --keep-cookies, --yes, -i).
+donsetch config show                         # Values and where each layer came from.
+donsetch doctor --deep                       # Live network, browser, and provider checks.
+donsetch status                              # Version, keys, proxies, and cache.
+donsetch update                              # Update from GitHub Releases.
+donsetch rollback                            # Restore the previous version.
+```
+
+Settings live in `donsetch.toml`. Precedence: defaults → legacy environment → config file → `DONSETCH_<SECTION>__<KEY>`. Unknown keys and invalid values fail clearly.
+
+[Config paths, browser setup, Docker, HTTP transport, and troubleshooting →](docs/setup.md)
+
+## Documentation
+
+| Guide | What's inside |
 |---|---|
-| Solve interactive captchas locally | hCaptcha, reCAPTCHA, Turnstile: an honest dead end, no solving service by design. |
-| Send ML-DSA post-quantum signatures | BoringSSL 5.1 lacks them. Lands when BoringSSL has it. |
-| Search with every engine down | An error with per-engine status. Honest, never fake. |
-| Replace a human working a defended site | See "Pick the right tool" above. |
+| [Setup](docs/setup.md) | Install choices, platform matrix, MCP, HTTP, Docker, config, and repairs. |
+| [Tools](docs/tools.md) | Reading views, search, crawling, screenshots, BYOK plugins, and result contracts. |
+| [Proxies](docs/proxies.md) | Pool routing, environment proxies, credential formats, and diagnostics. |
+| [Architecture](docs/architecture.md) | Fetch, search, extraction, PDF, state, and the code behind them. |
+| [Measurements](docs/benchmarks.md) | Benchmark conditions and the live-web field report. |
+| [Firecrawl Cloud comparison](docs/firecrawl-comparison.md) | Fetch, crawl and search results, examples, environment, and methodology. |
+| [Local rules](docs/rules.md) | Refuse a host before fetching and give the agent your instructions. |
+| [Bright Data](docs/brightdata.md) | Optional SERP and Web Unlocker setup. |
+| [Contributing](CONTRIBUTING.md) | Development loop, tests, PRs, and releases. |
 
-## 🆚 How it compares
+## Support the project
 
-The honest summary: nothing else in this space combines a real Chrome TLS stack, browser-free keyless search, PDF pixel-fusion and local-only operation in one binary.
+<p align="center">
+  <img src="assets/readme/emblem.webp" alt="The DonSeTch don: top hat, pinstripe suit, pipe, and network smoke." width="128">
+  <br>
+  <strong>Good tools take work. Help keep this one independent.</strong>
+</p>
 
-| | **DonSeTch** | Hound | Crawl4AI | Jina Reader | Firecrawl |
-|---|---|---|---|---|---|
-| Language | **Rust, one binary** | Python | Python | Python (API) | TypeScript |
-| TLS fingerprint | **Chrome's own BoringSSL** | curl-impersonate | requests | their servers | their servers |
-| Own HTTP/2 + temporal stealth | **yes** | no | no | no | no |
-| Browser tier | **solve-and-bounce** | browser fetches all | browser fetches all | n/a | n/a |
-| Search | **keyless, 10+ engines, local rerank** | keyed | no | yes | no |
-| Crawl | **yes, resume tokens** | yes | yes | no | cloud only |
-| PDF + OCR | **pixel-fusion + PP-OCR** | yes | partial | yes | cloud, paid |
-| Self-improving routing | **yes, local state** | no | no | no | no |
-| Runs locally, no account | **yes** | yes | yes | no | self-host or paid |
-| MCP server | **first-class** | yes | community | yes | build it |
-| Tool schema | **~2.4k tokens** | ~2.7k | varies | n/a | varies |
-| License | AGPL v3 | MIT | Apache 2.0 | proprietary | MIT |
+If DonSeTch earns a place in your agent's toolkit, [give it a star](https://github.com/dondai44423/donsetch), share a useful example, or [report a reproducible bug](https://github.com/dondai44423/donsetch/issues). Code and documentation contributions are welcome.
 
-**Against Firecrawl, head to head, same tasks, live.** Firecrawl is a paid cloud API, DonSeTch is free, local and keyless:
+<p align="center">
+  <a href="https://ko-fi.com/G5Y624N5RE"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support DonSeTch on Ko-fi"></a>
+</p>
 
-- **Fetch**: Wikipedia comes back 16x smaller (16KB against 267KB). An arXiv PDF is 22x faster and 4.4x smaller (1.4s/16KB against 32.6s/71KB). Reddit: Firecrawl refuses the site, DonSeTch returns the real feed.
-- **Crawl**: 2.5x faster on the same docs target (18.7s against 47.6s), with `--topic` ranking the frontier instead of firehosing, and an honest small failure when the topic has no match instead of verbose unrelated content.
-- **Search**: Firecrawl is genuinely faster (1-2s against 5-7s) and leans mainstream authority. DonSeTch leans technical specificity, matched or beat it on exact GitHub issues, and costs far fewer tokens per query.
+### Sponsorship
 
-## 🤝 Contributing
+DonSeTch is free and open source. Sponsorship funds maintenance, testing, and releases. Top-of-README placement is capped at 5 active slots so every sponsor stays visible.
 
-PRs welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Before submitting: `just check`, `just t <scope>` for the area you touched, and `just lint` (clippy with `-Dwarnings`). CI runs the full matrix on three platforms. AGPL v3: all contributions land under the same license.
+| Option | Price | What's included |
+|---|---:|---|
+| **Sponsor** | **$99/month** | Linked banner and short description near the top of the README. |
+| **Integration Partner** | **$599 upfront**, then **$99/month** *(month 4+)* | Everything in Sponsor for your first 3 months, one scoped native BYOK integration (built, tested, `doctor`-checked, and documented with you), plus 1 optional contextual CLI mention where relevant. |
 
-## 📄 License
+Prepay to lock the current rate against future price rises: **6 months for $495** (1 month free) or **12 months for $990** (2 months free).
 
-Copyright (c) 2026 Bishesh Bhandari. AGPL-3.0, see [LICENSE](LICENSE).
+#### Policy & how native integrations work
+
+1. **Free scope check first:** email your product, API docs, and proposed integration before paying anything. Scope is agreed in writing first. If the integration is not a fit, you can still take a standard **$99/month** Sponsor slot.
+2. **Product boundaries:** every native integration is opt-in BYOK only and plugs into an existing DonSeTch slot (search provider, walled-fetch fallback, or proxy setup). Default keyless behavior never degrades, no sponsor is routed to by default, and no fifth tool is added.
+3. **Clean output & editorial independence:** sponsors never appear in MCP tool responses, `--json` output, or tool schemas. Any human-facing CLI mention is clearly labelled `Sponsor:`, dim, and removable with `DONSETCH_NO_SPONSOR=1`. Sponsorship buys visibility and agreed integration work — never biased benchmarks or exclusivity against other BYOK providers.
+4. **Delivery & active maintenance:** standard scoped integrations ship within an agreed window (typically 1–2 weeks after payment and sandbox/test credentials are provided); larger custom architectures are quoted separately. Sponsors provide a modest test API key so the integration stays verified across releases while sponsorship is active.
+5. **Fair lifecycle:** when a sponsorship ends, README banners and CLI mentions come down at the end of the paid term. Working integrations stay in DonSeTch for users; if an unsponsored integration later breaks due to upstream API changes or becomes a maintenance burden, it may be deprecated or removed after a heads-up.
+6. **Billing & refunds:** monthly or prepaid billing via PayPal (GitHub Sponsors payouts are not available in my region yet). The upfront Integration Partner fee is non-refundable once agreed implementation starts.
+
+#### How to sponsor
+
+Email [bhandaribishesh879@gmail.com](mailto:bhandaribishesh879@gmail.com) with your product URL, banner (if you have one), and whether you want a Sponsor slot or an Integration Partner scope check. I'll confirm slot availability and share PayPal details.
+
+One-time support is welcome at any amount through [Ko-fi](https://ko-fi.com/G5Y624N5RE). Using Bright Data? [This partner link](https://get.brightdata.com/ivqwoicrrlbr) supports DonSeTch at no extra cost to you.
 
 ---
 
-<div align="center">
-
-### If DonSeTch saves you time, ⭐ the repo
-
-[![Stars](https://img.shields.io/github/stars/dondai44423/donsetch?color=ff9f43&style=flat-square)](https://github.com/dondai44423/donsetch)
-
-**AGPL v3** · [Changelog](CHANGELOG.md) · [Issues](https://github.com/dondai44423/donsetch/issues) · [Releases](https://github.com/dondai44423/donsetch/releases)
-
-</div>
+<p align="center">
+  Built by <a href="https://github.com/dondai44423">Dondai</a> and <a href="https://github.com/dondai44423/donsetch/graphs/contributors">contributors</a>.<br>
+  <a href="LICENSE">AGPL-3.0-only</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="https://github.com/dondai44423/donsetch/issues">Issues</a>
+</p>

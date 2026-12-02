@@ -2,7 +2,7 @@
 //!
 //! When the user configures API keys for external search providers
 //! (Tavily, Exa, Serper.dev, SerpApi, Brave Search API, TinyFish,
-//! Parallel AI, Bright Data), the entire local 5-engine
+//! Parallel AI, Bright Data), the entire local keyless
 //! search system is bypassed. The provider handles everything:
 //! search, IP, rate limiting. DonSeTch just sends the query and
 //! normalizes the results.
@@ -19,6 +19,7 @@ mod brightdata;
 mod exa;
 mod parallel;
 pub mod plugin;
+pub mod searxng;
 mod serpapi;
 mod serpbase;
 mod serper;
@@ -49,6 +50,7 @@ pub(crate) struct SearchHit {
     url: String,
     snippet: String,
     score: f32,
+    published: Option<String>,
 }
 
 /// A successful provider result: hits, wall-clock ms, and the
@@ -107,6 +109,32 @@ impl KeyError {
             Self::UnknownError(format!("network: {}", e.without_url()))
         }
     }
+}
+
+/// Max bytes read from any single BYOK HTTP response so a misbehaving
+/// upstream or proxy cannot OOM the daemon.
+const MAX_BYOK_BODY: usize = 4 * 1024 * 1024;
+
+/// Stream a BYOK HTTP response body into UTF-8 text under `MAX_BYOK_BODY`.
+pub(super) async fn read_bounded_text(mut resp: reqwest::Response) -> Result<String, KeyError> {
+    if let Some(cl) = resp.content_length()
+        && cl as usize > MAX_BYOK_BODY
+    {
+        return Err(KeyError::UnknownError(
+            "provider response exceeded the 4 MiB body cap".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(KeyError::from_transport)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BYOK_BODY {
+            return Err(KeyError::UnknownError(
+                "provider response exceeded the 4 MiB body cap".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| KeyError::UnknownError("provider response is not valid UTF-8".into()))
 }
 
 /// Cap on how much of an upstream error body is echoed into a
@@ -257,11 +285,11 @@ impl std::fmt::Display for ProviderFailure {
 /// downed provider.
 const MAX_ATTEMPTS: usize = 20;
 
-/// BYOK searcher: holds the key store, plugin store and HTTP client.
+/// BYOK searcher: holds the key store, plugin store and route-cached HTTP clients.
 pub struct ByokSearcher {
     store: ByokStore,
     plugins: PluginStore,
-    client: reqwest::Client,
+    clients: std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
 }
 
 impl Default for ByokSearcher {
@@ -270,30 +298,98 @@ impl Default for ByokSearcher {
     }
 }
 
-impl ByokSearcher {
-    /// Load from disk. If no keys or plugins are configured,
-    /// search() returns Err("not configured") and the caller
-    /// falls back to local.
-    pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+enum PickedTarget {
+    Searxng(String),
+    Plugin(PluginDef),
+    Native,
+}
 
+fn endpoint_for(provider: &str) -> &'static str {
+    match provider {
+        "tavily" => "https://api.tavily.com/search",
+        "exa" => "https://api.exa.ai/search",
+        "serper" => "https://google.serper.dev/search",
+        "serpapi" => "https://serpapi.com/search",
+        "serpbase" => "https://api.serpbase.dev/google/search",
+        "bravesearch" => "https://api.search.brave.com/res/v1/web/search",
+        "tinyfish" => "https://api.search.tinyfish.ai/",
+        "parallel" => "https://api.parallel.ai/v1/search",
+        "brightdata" => "https://api.brightdata.com/request",
+        _ => "https://example.invalid/",
+    }
+}
+
+impl ByokSearcher {
+    /// Load from disk. If no keys, plugins, or `[search] searxng_url` are
+    /// configured, search() returns Err and the caller falls back to local.
+    pub fn new() -> Self {
         Self {
             store: ByokStore::new(),
             plugins: PluginStore::new(),
-            client,
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// True if at least one keyed provider or plugin exists.
+    fn client_for(&self, provider: &str) -> Result<reqwest::Client, KeyError> {
+        let endpoint = endpoint_for(provider);
+        let proxy = crate::egress::proxy::from_env_for(endpoint)
+            .map_err(|e| KeyError::UnknownError(format!("proxy config: {e}")))?;
+        let route_key = proxy
+            .as_ref()
+            .map(|p| p.connection_key())
+            .unwrap_or_else(|| "direct".into());
+        if let Some(existing) = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&route_key)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let mut builder = crate::egress::trust::with_trusted_roots(reqwest::Client::builder())
+            .timeout(crate::search::fanout_hard_mark().max(Duration::from_secs(30)))
+            .connect_timeout(crate::search::search_connect_timeout().max(Duration::from_secs(5)))
+            .pool_max_idle_per_host(2)
+            .no_proxy();
+        if let Some(proxy) = proxy {
+            if proxy.scheme == crate::egress::proxy::ProxyScheme::Socks5 {
+                return Err(KeyError::UnknownError(format!(
+                    "{provider}: SOCKS5 proxy is unsupported for BYOK HTTPS APIs; use an HTTP proxy or NO_PROXY"
+                )));
+            }
+            builder = builder.proxy(reqwest::Proxy::all(proxy.wire_url()).map_err(|_| {
+                KeyError::UnknownError("unsupported proxy configuration".to_string())
+            })?);
+        }
+        let built = builder.build().map_err(KeyError::from_transport)?;
+        let mut map = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(route_key, built.clone());
+        Ok(built)
+    }
+
+    /// True if `[search] searxng_url` is configured.
+    pub fn has_searxng(&self) -> bool {
+        searxng::configured_url().is_some()
+    }
+
+    /// True if at least one keyed provider, plugin, or SearXNG URL exists.
     pub fn is_configured(&self) -> bool {
         // Search-scoped: a store holding only fetch-side keys
         // (unlocker) is not a configured search (#284).
-        self.store.has_search_providers() || self.plugins.is_configured()
+        self.store.has_search_providers() || self.plugins.is_configured() || self.has_searxng()
+    }
+
+    /// True if a configured provider natively accepts explicit BCP-47 `lang`
+    /// tags (currently SearXNG / Degoog via `&language=`).
+    pub fn can_handle_explicit_lang(&self) -> bool {
+        self.has_searxng()
     }
 
     /// True if "local" is the default search method.
@@ -307,13 +403,27 @@ impl ByokSearcher {
         self.plugins.reload();
     }
 
-    /// Search via the provider chain. Falls back through keys
-    /// and providers. Returns Err if all keys/providers exhausted.
+    /// Search via the provider chain without an explicit language override.
+    #[cfg(test)]
     pub(crate) async fn search(
         &self,
         query: &str,
         max_results: usize,
         forced_intent: Option<Intent>,
+    ) -> Result<SearchOutcome, String> {
+        self.search_with_lang(query, max_results, forced_intent, None)
+            .await
+    }
+
+    /// Search via the provider chain. Falls back through keys and providers.
+    /// When `lang` is `Some`, only language-aware providers (`searxng`) are
+    /// queried so locale-unaware BYOK services never ignore explicit `lang`.
+    pub(crate) async fn search_with_lang(
+        &self,
+        query: &str,
+        max_results: usize,
+        forced_intent: Option<Intent>,
+        lang: Option<&crate::search::Lang>,
     ) -> Result<SearchOutcome, String> {
         // Reload to pick up any CLI key changes since daemon start.
         self.reload();
@@ -350,20 +460,11 @@ impl ByokSearcher {
                 ));
             }
 
-            // Pick the next usable (provider, key) pair,
-            // skipping any we've already tried this call.
-            // Plugins participate with a synthetic key equal to
-            // their name: one attempt per plugin per call, like
-            // every transient-failing provider.
-            let (provider, key, plugin_def) = match self.pick_any_skipping(&tried) {
+            // Pick the next usable provider target, skipping any already tried
+            // this call. When explicit `lang` is set, only SearXNG qualifies.
+            let (provider, key, target) = match self.pick_any_skipping(&tried, lang.is_some()) {
                 Some(pk) => pk,
                 None => {
-                    // Nothing was pickable on the first pass: every
-                    // key is invalid, depleted or cooling down and
-                    // every plugin is striking. `last_error` is still
-                    // empty here, and the bare prefix rendered as an
-                    // empty engine status ("byok: ") in the degraded
-                    // trail, the one case #285 exists for.
                     if last_error.is_empty() {
                         return Err(NO_USABLE_KEY.to_string());
                     }
@@ -371,47 +472,52 @@ impl ByokSearcher {
                 }
             };
             tried.insert((provider.clone(), key.clone()));
-            let is_plugin = plugin_def.is_some();
+            let is_plugin = matches!(target, PickedTarget::Plugin(_));
+            let is_searxng = matches!(target, PickedTarget::Searxng(_));
 
-            // Dispatch to the provider adapter. Both arms
-            // normalize to `ProviderFailure`: a plugin brings its own
-            // words, a native adapter's text is what its variant
-            // already renders. Timed here rather than inside the
-            // adapter so a walked-past lane reports the wall time it
-            // cost this call, whether it failed or came back empty.
             let attempt_started = Instant::now();
-            let result: Result<ProviderOutcome, ProviderFailure> = match plugin_def {
-                Some(def) => plugin::run_plugin(&provider, &def, query, max, &intent).await,
-                None => dispatch(&self.client, &provider, &key, query, max, &intent)
-                    .await
-                    .map_err(ProviderFailure::of),
+            let result: Result<ProviderOutcome, ProviderFailure> = match target {
+                PickedTarget::Searxng(base_url) => {
+                    searxng::search(&base_url, query, max, &intent, lang).await
+                }
+                PickedTarget::Plugin(def) => {
+                    plugin::run_plugin(&provider, &def, query, max, &intent).await
+                }
+                PickedTarget::Native => match self.client_for(&provider) {
+                    Ok(client) => dispatch(&client, &provider, &key, query, max, &intent)
+                        .await
+                        .map_err(ProviderFailure::of),
+                    Err(err) => Err(ProviderFailure::of(err)),
+                },
             };
             let attempt_ms = attempt_started.elapsed().as_millis() as u64;
 
             match result {
                 Ok(outcome) => {
                     if outcome.hits.is_empty() {
-                        // Provider returned 0 results : don't
-                        // return an empty list to the agent.
-                        // Try the next provider, and if all are
-                        // empty, fall back to local search.
                         last_error = format!("{provider}: empty results");
                         if crate::config::cfg().debug.search {
                             crate::diag!("[byok] {provider} returned 0 results, trying next");
                         }
                         walk.push(EngineReport {
+                            cache_age_ms: None,
                             engine: provider.clone(),
                             profile: None,
                             status: "empty".into(),
                             hits: 0,
                             ms: attempt_ms,
                             egress: "byok".into(),
+                            requests: 0,
                         });
                         continue;
                     }
-                    let results = to_merged(outcome.hits, &provider, max);
+                    let mut hits = outcome.hits;
+                    resolve_redirect_hits(&mut hits).await;
+                    let mut results = to_merged(hits, &provider, max);
+                    super::coverage::postprocess_byok(query, &mut results);
                     let mut report = std::mem::take(&mut walk);
                     report.push(EngineReport {
+                        cache_age_ms: None,
                         engine: provider.clone(),
                         profile: None,
                         status: if outcome.degraded {
@@ -422,26 +528,26 @@ impl ByokSearcher {
                         hits: results.len(),
                         ms: outcome.ms,
                         egress: "byok".into(),
+                        requests: 0,
                     });
+                    let quality = super::quality::assess_byok(query, &results, outcome.degraded);
                     return Ok(SearchOutcome {
                         results,
-                        weak: false,
                         intent,
                         report,
                         cached: false,
+                        quality,
+                        cache_age: None,
                         elapsed: started.elapsed(),
                         provider: Some(provider),
-                        // Provider-ranked, not cross-encoder-ranked.
                         reranked: false,
-                        // Providers do not expose a byte-derived
-                        // SERP instant layer.
                         instant: None,
+                        requests: None,
                         stage_ms: Vec::new(),
                     });
                 }
                 Err(failure) => {
                     let shown = &failure.detail;
-                    // Log the error for debugging.
                     if crate::config::cfg().debug.search {
                         crate::diag!(
                             "[byok] {provider} key={}... {shown}",
@@ -451,11 +557,8 @@ impl ByokSearcher {
 
                     last_error = format!("{provider}: {shown}");
 
-                    // The lane this attempt occupied, named by how it
-                    // actually ended: a rate-limited key or plugin is
-                    // the transient case, everything else here is an
-                    // error the caller can see in `_meta`.
                     walk.push(EngineReport {
+                        cache_age_ms: None,
                         engine: provider.clone(),
                         profile: None,
                         status: match failure.key.to_key_state() {
@@ -466,52 +569,78 @@ impl ByokSearcher {
                         hits: 0,
                         ms: attempt_ms,
                         egress: "byok".into(),
+                        requests: 0,
                     });
 
-                    // Update key state if this is a key-level error.
-                    // A plugin's credentials live inside the plugin,
-                    // so its state is recorded against the plugin
-                    // rather than against a key we hold.
-                    if let Some(new_state) = failure.key.to_key_state() {
+                    // Update key/plugin state on persistent auth/quota/rate errors.
+                    // SearXNG lives in config (`search.searxng_url`), not the key store.
+                    if !is_searxng && let Some(new_state) = failure.key.to_key_state() {
                         if is_plugin {
                             self.plugins.mark_state(&provider, new_state);
                         } else {
                             self.store.update_key_state(&provider, &key, new_state);
                         }
                     }
-
-                    // Transient errors (server, network) don't mark
-                    // the key dead : but we still try the next key
-                    // to avoid getting stuck on a flaky provider.
-                    // The loop continues to pick_key().
                 }
             }
         }
     }
 
-    /// Combine the two lookups: Try a plugin named as default
-    /// first (they live outside the keyed provider chain), then
-    /// fall back to keyed providers (default-first), then
-    /// remaining plugins in registration order. A plugin that
-    /// reported itself invalid, out of credit or rate-limited is
-    /// skipped, the same way pick_key_skipping skips such a key.
+    /// Combine SearXNG, plugins, and keyed providers:
+    /// - When `explicit_lang` is true, only SearXNG qualifies.
+    /// - Otherwise: respect explicit `default` first (SearXNG if default is
+    ///   `"searxng"` or empty, plugin if default matches a plugin, keyed
+    ///   providers default-first), then fall back across remaining providers.
     fn pick_any_skipping(
         &self,
         tried: &std::collections::HashSet<(String, String)>,
-    ) -> Option<(String, String, Option<PluginDef>)> {
+        explicit_lang: bool,
+    ) -> Option<(String, String, PickedTarget)> {
+        let searxng_url = searxng::configured_url();
+        let searxng_pair = (searxng::SOURCE.to_string(), searxng::SOURCE.to_string());
+        let searxng_ready = searxng_url
+            .as_ref()
+            .filter(|_| !tried.contains(&searxng_pair));
+
+        if explicit_lang {
+            return searxng_ready.map(|url| {
+                (
+                    searxng::SOURCE.to_string(),
+                    searxng::SOURCE.to_string(),
+                    PickedTarget::Searxng(url.clone()),
+                )
+            });
+        }
+
         let snap = self.plugins.snapshot();
         let default = self.store.current_default();
+        if (default == searxng::SOURCE || default.is_empty())
+            && let Some(url) = searxng_ready
+        {
+            return Some((
+                searxng::SOURCE.to_string(),
+                searxng::SOURCE.to_string(),
+                PickedTarget::Searxng(url.clone()),
+            ));
+        }
         if !default.is_empty() && default != "local" {
             let pair = (default.clone(), default.clone());
             if let Some(def) = snap.plugins.get(&default).cloned()
                 && !tried.contains(&pair)
                 && self.plugins.is_usable(&default)
             {
-                return Some((default.clone(), default, Some(def)));
+                return Some((default.clone(), default, PickedTarget::Plugin(def)));
             }
         }
         if let Some((provider, key)) = self.store.pick_key_skipping(tried) {
-            return Some((provider, key, None));
+            return Some((provider, key, PickedTarget::Native));
+        }
+        if let Some(url) = searxng_ready {
+            return Some((
+                searxng::SOURCE.to_string(),
+                searxng::SOURCE.to_string(),
+                PickedTarget::Searxng(url.clone()),
+            ));
         }
         for name in snap.names() {
             if *name == default {
@@ -524,7 +653,7 @@ impl ByokSearcher {
             if let Some(def) = snap.plugins.get(name).cloned()
                 && self.plugins.is_usable(name)
             {
-                return Some((name.clone(), name.clone(), Some(def)));
+                return Some((name.clone(), name.clone(), PickedTarget::Plugin(def)));
             }
         }
         None
@@ -556,14 +685,167 @@ async fn dispatch(
     }
 }
 
+/// Max concurrent cookie-less `/goto` 302 probes per BYOK search.
+const GOTO_CONCURRENCY: usize = 4;
+/// Per-request timeout for one `/goto` redirect probe.
+const GOTO_REQ_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Whole-batch budget for resolving opaque `/goto` links in one search.
+const GOTO_BATCH_BUDGET: Duration = Duration::from_secs(4);
+
+/// Build a cookie-less, redirect-disabled HTTP client for resolving one
+/// opaque `/goto` link (honors DonSeTch's proxy configuration).
+fn goto_client_for(url: &str) -> Option<reqwest::Client> {
+    let mut builder = crate::egress::trust::with_trusted_roots(reqwest::Client::builder())
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(GOTO_REQ_TIMEOUT)
+        .no_proxy();
+    match crate::egress::proxy::from_env_for(url) {
+        Ok(Some(proxy)) => {
+            if proxy.scheme == crate::egress::proxy::ProxyScheme::Socks5 {
+                return None;
+            }
+            builder = builder.proxy(reqwest::Proxy::all(proxy.wire_url()).ok()?);
+        }
+        Ok(None) => {}
+        Err(_) => return None,
+    }
+    builder.build().ok()
+}
+
+/// Outcome of one cookie-less `/goto` 302 lookup.
+enum GotoOutcome {
+    /// Clean 3xx `Location` pointing at a fetchable page URL.
+    Resolved(String),
+    /// Upstream refused/throttled (403/429/503) — trip batch stop.
+    Refused,
+    /// Timeout, transport error, non-3xx, or unusable `Location`.
+    Unresolved,
+}
+
+/// Resolve one opaque redirect URL with a single cookie-less, no-Referer,
+/// non-following GET and validate the returned `Location` target.
+async fn resolve_one_goto(client: &reqwest::Client, raw: &str) -> GotoOutcome {
+    let resp = match client.get(raw).send().await {
+        Ok(r) => r,
+        Err(_) => return GotoOutcome::Unresolved,
+    };
+    let status = resp.status().as_u16();
+    if matches!(status, 403 | 429 | 503) {
+        return GotoOutcome::Refused;
+    }
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return GotoOutcome::Unresolved;
+    }
+    let Some(location) = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return GotoOutcome::Unresolved;
+    };
+    let Ok(base) = url::Url::parse(raw) else {
+        return GotoOutcome::Unresolved;
+    };
+    let Ok(resolved) = base.join(location.trim()) else {
+        return GotoOutcome::Unresolved;
+    };
+    let candidate = crate::search::contract::decode_redirect(resolved.as_str())
+        .unwrap_or_else(|| resolved.to_string());
+    if crate::search::contract::url_class(&candidate) != crate::search::contract::UrlClass::Page {
+        return GotoOutcome::Unresolved;
+    }
+    GotoOutcome::Resolved(candidate)
+}
+
+/// Unwrap local redirect wrappers and resolve opaque Google `/goto?url=…`
+/// links returned by signed-out Google SERP providers (e.g. Bright Data, #456).
+///
+/// Only runs network requests when at least one hit is a Google `/goto` link.
+/// Every request is cookie-less, sends no `Referer`, does not follow the
+/// redirect, respects `[rules.url]`, runs with bounded concurrency and a tight
+/// deadline, and stops the batch immediately on HTTP 403/429/503.
+async fn resolve_redirect_hits(hits: &mut [SearchHit]) {
+    resolve_redirect_hits_with(hits, None, crate::search::contract::is_google_goto).await;
+}
+
+async fn resolve_redirect_hits_with<F>(
+    hits: &mut [SearchHit],
+    override_client: Option<reqwest::Client>,
+    should_resolve: F,
+) where
+    F: Fn(&str) -> bool,
+{
+    for hit in hits.iter_mut() {
+        if let Some(decoded) = crate::search::contract::decode_redirect(&hit.url) {
+            hit.url = decoded;
+        }
+    }
+    let check_url_policy = override_client.is_none();
+    let targets: Vec<(usize, String)> = hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| should_resolve(&h.url))
+        .filter(|(_, h)| {
+            !check_url_policy || crate::fetch::guards::validate_url_basic(&h.url).is_ok()
+        })
+        .map(|(i, h)| (i, h.url.clone()))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let client = match override_client {
+        Some(c) => c,
+        None => match goto_client_for(&targets[0].1) {
+            Some(c) => c,
+            None => return,
+        },
+    };
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(GOTO_CONCURRENCY));
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut join = tokio::task::JoinSet::new();
+    for (idx, url) in targets {
+        let client = client.clone();
+        let sem = std::sync::Arc::clone(&sem);
+        let stopped = std::sync::Arc::clone(&stopped);
+        join.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (idx, GotoOutcome::Unresolved);
+            };
+            if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return (idx, GotoOutcome::Unresolved);
+            }
+            let outcome = resolve_one_goto(&client, &url).await;
+            if matches!(outcome, GotoOutcome::Refused) {
+                stopped.store(true, std::sync::atomic::Ordering::Release);
+            }
+            (idx, outcome)
+        });
+    }
+    let deadline = tokio::time::Instant::now() + GOTO_BATCH_BUDGET;
+    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, join.join_next()).await {
+        if let Ok((idx, GotoOutcome::Resolved(url))) = res {
+            hits[idx].url = url;
+        }
+    }
+    join.abort_all();
+}
+
 /// Convert provider hits to the Merged format used by the
 /// local search pipeline. Each hit gets a single source
-/// (the provider name) with its score. Deduplicates by
-/// normalized URL and filters empty titles/URLs.
+/// (the provider name) with its score. Unwraps local
+/// redirectors, deduplicates by normalized URL, and filters
+/// empty titles/URLs.
 fn to_merged(hits: Vec<SearchHit>, provider: &str, max: usize) -> Vec<Merged> {
     use crate::search::rank::norm_key;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     hits.into_iter()
+        .map(|mut h| {
+            if let Some(decoded) = crate::search::contract::decode_redirect(&h.url) {
+                h.url = decoded;
+            }
+            h
+        })
         .filter(|h| !h.url.is_empty() && !h.title.trim().is_empty())
         .filter(|h| seen.insert(norm_key(&h.url)))
         .take(max)
@@ -574,7 +856,10 @@ fn to_merged(hits: Vec<SearchHit>, provider: &str, max: usize) -> Vec<Merged> {
             snippet: h.snippet,
             score: h.score as f64,
             sources: vec![(provider.to_string(), i + 1)],
-            published: None,
+            published: h.published,
+            families: 0,
+            from_page: false,
+            tier: 3,
         })
         .collect()
 }
@@ -668,17 +953,20 @@ mod tests {
                 url: "https://a.com".into(),
                 snippet: "sa".into(),
                 score: 0.9,
+                published: Some("2026-11-20".into()),
             },
             SearchHit {
                 title: "B".into(),
                 url: "https://b.com".into(),
                 snippet: "sb".into(),
                 score: 0.5,
+                published: None,
             },
         ];
         let merged = to_merged(hits, "tavily", 10);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].title, "A");
+        assert_eq!(merged[0].published.as_deref(), Some("2026-11-20"));
         assert!((merged[0].score - 0.9).abs() < 0.01);
         assert_eq!(merged[0].sources.len(), 1);
         assert_eq!(merged[0].sources[0].0, "tavily");
@@ -692,18 +980,21 @@ mod tests {
                 url: "https://a.com".into(),
                 snippet: "s".into(),
                 score: 0.9,
+                published: None,
             },
             SearchHit {
                 title: "A2".into(),
                 url: "https://www.a.com/".into(),
                 snippet: "s".into(),
                 score: 0.8,
+                published: None,
             },
             SearchHit {
                 title: "B".into(),
                 url: "https://b.com".into(),
                 snippet: "s".into(),
                 score: 0.5,
+                published: None,
             },
         ];
         // a.com and www.a.com/ normalize to the same key
@@ -721,18 +1012,21 @@ mod tests {
                 url: "https://a.com".into(),
                 snippet: "s".into(),
                 score: 0.9,
+                published: None,
             },
             SearchHit {
                 title: "  \n".into(),
                 url: "https://b.com".into(),
                 snippet: "s".into(),
                 score: 0.8,
+                published: None,
             },
             SearchHit {
                 title: "Real".into(),
                 url: "https://c.com".into(),
                 snippet: "s".into(),
                 score: 0.5,
+                published: None,
             },
         ];
         let merged = to_merged(hits, "exa", 10);
@@ -748,6 +1042,7 @@ mod tests {
                 url: format!("https://t{i}.com"),
                 snippet: "s".into(),
                 score: 1.0 - i as f32 * 0.1,
+                published: None,
             })
             .collect();
         let merged = to_merged(hits, "exa", 3);
@@ -767,18 +1062,21 @@ mod tests {
                 url: "https://a.com".into(),
                 snippet: "s".into(),
                 score: 1.0,
+                published: None,
             },
             SearchHit {
                 title: "dup of a".into(),
                 url: "https://a.com/".into(), // trailing slash = same norm_key
                 snippet: "s".into(),
                 score: 0.9,
+                published: None,
             },
             SearchHit {
                 title: "b".into(),
                 url: "https://b.com".into(),
                 snippet: "s".into(),
                 score: 0.8,
+                published: None,
             },
         ];
         let merged = to_merged(hits, "exa", 2);
@@ -1045,5 +1343,168 @@ mod tests {
         // The bare prefix (the pre-fix shape) never yields an empty status.
         assert_eq!(compact_failure("all keys exhausted: "), "no usable key");
         assert_eq!(compact_failure(""), "no usable key");
+    }
+
+    // #456: Bright Data / Google SERP opaque `/goto` 302 links resolve
+    // cookie-lessly without following the redirect, while invalid/non-page
+    // targets and rate-limited replies keep the original URL cleanly.
+    #[tokio::test]
+    async fn goto_redirect_resolution_unwraps_302_without_cookies_or_referer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut reader = BufReader::new(socket);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty()
+                    {
+                        break;
+                    }
+                    headers.push(line.to_ascii_lowercase());
+                }
+                assert!(
+                    !headers.iter().any(|h| h.starts_with("cookie:")),
+                    "must never send cookies on /goto: {headers:?}"
+                );
+                assert!(
+                    !headers.iter().any(|h| h.starts_with("referer:")),
+                    "must never send referer on /goto: {headers:?}"
+                );
+                let reply = if first_line.contains("url=ok1") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://docs.rs/tokio/latest/tokio/macro.select.html\r\nSet-Cookie: NID=tracking; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("url=dup1") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://docs.rs/tokio/latest/tokio/macro.select.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("url=badloc") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://www.google.com/goto?url=loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let mut hits = vec![
+            SearchHit {
+                title: "Tokio select!".into(),
+                url: format!("http://{addr}/goto?url=ok1"),
+                snippet: "macro".into(),
+                score: 1.0,
+                published: None,
+            },
+            SearchHit {
+                title: "Duplicate via goto".into(),
+                url: format!("http://{addr}/goto?url=dup1"),
+                snippet: "dup".into(),
+                score: 0.5,
+                published: None,
+            },
+            SearchHit {
+                title: "Nested redirector".into(),
+                url: format!("http://{addr}/goto?url=badloc"),
+                snippet: "loop".into(),
+                score: 0.33,
+                published: None,
+            },
+            SearchHit {
+                title: "Wrapped /url?q=".into(),
+                url: "https://www.google.com/url?q=https%3A%2F%2Fusers.rust-lang.org%2Ft%2F1"
+                    .into(),
+                snippet: "local decode".into(),
+                score: 0.2,
+                published: None,
+            },
+        ];
+
+        resolve_redirect_hits_with(&mut hits, Some(client.clone()), |u| {
+            u.contains("/goto?url=")
+        })
+        .await;
+
+        assert_eq!(
+            hits[0].url,
+            "https://docs.rs/tokio/latest/tokio/macro.select.html"
+        );
+        assert_eq!(
+            hits[1].url,
+            "https://docs.rs/tokio/latest/tokio/macro.select.html"
+        );
+        assert_eq!(
+            hits[2].url,
+            format!("http://{addr}/goto?url=badloc"),
+            "nested redirector Location must be refused"
+        );
+        assert_eq!(
+            hits[3].url, "https://users.rust-lang.org/t/1",
+            "local /url?q= wrappers must unwrap without network"
+        );
+
+        let merged = to_merged(hits, "brightdata", 5);
+        assert_eq!(
+            merged.len(),
+            3,
+            "duplicate resolved /goto hits must collapse in to_merged"
+        );
+        assert_eq!(
+            merged[0].url,
+            "https://docs.rs/tokio/latest/tokio/macro.select.html"
+        );
+        assert_eq!(merged[2].url, "https://users.rust-lang.org/t/1");
+
+        // Rate-limited batch preserves the original /goto URLs cleanly.
+        let mut rl_hits = vec![SearchHit {
+            title: "Rate limited".into(),
+            url: format!("http://{addr}/goto?url=rl"),
+            snippet: "rl".into(),
+            score: 1.0,
+            published: None,
+        }];
+        resolve_redirect_hits_with(&mut rl_hits, Some(client), |u| u.contains("/goto?url=")).await;
+        assert_eq!(rl_hits[0].url, format!("http://{addr}/goto?url=rl"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn goto_resolution_respects_url_deny_rules() {
+        let mut cfg = crate::config::DonsetchConfig::default();
+        cfg.rules.url.insert(
+            "google.com".into(),
+            crate::rules::UrlRule {
+                action: crate::rules::RuleAction::Deny,
+                message: Some("no google".into()),
+                ..Default::default()
+            },
+        );
+        crate::config::install(cfg).unwrap();
+
+        let original = "https://www.google.com/goto?url=CAES_DENIED".to_string();
+        let mut hits = vec![SearchHit {
+            title: "Denied".into(),
+            url: original.clone(),
+            snippet: "s".into(),
+            score: 1.0,
+            published: None,
+        }];
+        // Would fail/hang if it attempted a live network call against a dead client;
+        // validate_url_basic rejects google.com before any HTTP client is built.
+        resolve_redirect_hits(&mut hits).await;
+        assert_eq!(hits[0].url, original);
     }
 }

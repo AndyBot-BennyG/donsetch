@@ -12,17 +12,6 @@ use super::language::{self, LanguageInfo};
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// Max blocks for semantic rescue when the lexical query has no hits.
-/// Larger pages keep the honest full-content fallback instead of paying
-/// cross-encoder inference over a reference manual.
-const SEMANTIC_MAX_BLOCKS: usize = 8;
-
-/// Cross-encoder relevance threshold (sigmoid output [0,1]).
-/// Blocks scoring above this are kept even if BM25 missed them.
-/// 0.3 catches semantically relevant blocks while filtering
-/// out navigation, boilerplate, and unrelated sections.
-const XENC_THRESHOLD: f64 = 0.3;
-
 // ── Stopwords ────────────────────────────────────────────────
 
 const STOP_EN: &[&str] = &[
@@ -524,7 +513,25 @@ fn fold_str(s: &str) -> String {
 /// Conservative: only strips when stem ≥ 3 chars. Better to
 /// under-stem than over-stem (over-stemming merges
 /// unrelated words, hurting BM25 precision).
+/// English stem, with a final consonant + `y` read as `i` (Porter step
+/// 1c) so the singular meets its `-ies` plural: penalty and penalties both
+/// stem to `penalti`.
 fn stem_en(word: &str) -> String {
+    let mut stem = stem_en_suffix(word);
+    let mut rev = stem.chars().rev();
+    if stem.len() >= 3
+        && rev.next() == Some('y')
+        && rev
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() && !"aeiou".contains(c))
+    {
+        stem.pop();
+        stem.push('i');
+    }
+    stem
+}
+
+fn stem_en_suffix(word: &str) -> String {
     let w = word;
     if w.len() < 4 {
         return w.to_string();
@@ -575,10 +582,11 @@ fn stem_en(word: &str) -> String {
             return stem_en_double(stem);
         }
     }
-    // -ly
+    // -ly, but not the verbs in -ply (apply, reply, supply), whose
+    // inflections keep the stem
     if w.ends_with("ly") && w.len() > 3 {
         let stem = &w[..w.len() - 2];
-        if stem.len() >= 3 {
+        if stem.len() >= 3 && !stem.ends_with('p') {
             return stem.to_string();
         }
     }
@@ -691,7 +699,12 @@ fn stem(token: &str, lang: &str) -> String {
 /// The result is a list of normalized tokens ready for
 /// BM25 scoring.
 pub fn tokenize(text: &str, lang: &LanguageInfo) -> Vec<String> {
-    if language::needs_char_tokenize(lang.script) {
+    if lang
+        .scripts
+        .iter()
+        .copied()
+        .any(language::needs_char_tokenize)
+    {
         tokenize_cjk(text, &lang.code)
     } else {
         tokenize_word_split(text, &lang.code)
@@ -706,7 +719,7 @@ pub fn tokenize_simple(text: &str) -> Vec<String> {
 }
 
 fn tokenize_word_split(text: &str, lang: &str) -> Vec<String> {
-    let folded = if lang == "en" || lang == "es" || lang == "fr" || lang == "de" || lang == "pt" {
+    let folded = if matches!(lang, "en" | "es" | "fr" | "de" | "pt" | "unknown") {
         fold_str(text)
     } else {
         text.to_string()
@@ -764,7 +777,7 @@ fn tokenize_cjk(text: &str, lang: &str) -> Vec<String> {
     let flush_word = |buf: &mut String, tokens: &mut Vec<String>| {
         let t = buf.trim().to_lowercase();
         if t.chars().count() >= 2 && !is_stopword(&t, "en") {
-            let stemmed = stem(&t, "en");
+            let stemmed = stem(&t, if lang == "unknown" { "unknown" } else { "en" });
             if !stemmed.is_empty() && stemmed.chars().count() >= 2 {
                 tokens.push(stemmed);
             }
@@ -799,7 +812,7 @@ fn tokenize_cjk(text: &str, lang: &str) -> Vec<String> {
 // API identifiers and prose headings must agree: TaskGroup matches "task
 // groups", and ExceptionGroup matches "exception group". Keep the public
 // tokenizer's search/frontier contract unchanged; this is passage retrieval.
-fn passage_tokens(text: &str, lang: &LanguageInfo) -> Vec<String> {
+pub(crate) fn passage_tokens(text: &str, lang: &LanguageInfo) -> Vec<String> {
     let mut separated = String::with_capacity(text.len());
     let mut lower = false;
     for ch in text.chars() {
@@ -814,23 +827,27 @@ fn passage_tokens(text: &str, lang: &LanguageInfo) -> Vec<String> {
 
 /// Compute BM25 scores for each block against the query.
 /// Returns a vector of scores (one per block, 0.0 = no match).
-/// Used by both `filter` (BM25-only) and `filter_semantic`
-/// (BM25 + cross-encoder union).
+/// Shared by the baseline and section-aware lexical filters.
 fn bm25_scores(blocks: &[Block], query: &str, lang: &LanguageInfo) -> Vec<f64> {
-    let mut qterms = passage_tokens(query, lang);
-    qterms.sort_unstable();
-    qterms.dedup();
-    if qterms.is_empty() || blocks.is_empty() {
-        return vec![0.0; blocks.len()];
-    }
-
-    // Document stats.
+    let qterms = passage_tokens(query, lang);
     let docs: Vec<Vec<String>> = blocks
         .iter()
         .map(|b| passage_tokens(&b.body_text(), lang))
         .collect();
+    bm25_rank(&docs, qterms)
+}
+
+/// BM25 with IDF-weighted query coverage over pre-tokenized passages, one
+/// score per passage (0.0 = no query term). Terms present in at least half
+/// the passages are ignored when the query also has a more selective term.
+pub(crate) fn bm25_rank(docs: &[Vec<String>], mut qterms: Vec<String>) -> Vec<f64> {
+    qterms.sort_unstable();
+    qterms.dedup();
+    if qterms.is_empty() || docs.is_empty() {
+        return vec![0.0; docs.len()];
+    }
     let mut df: HashMap<&str, usize> = HashMap::new();
-    for doc in &docs {
+    for doc in docs {
         let mut seen = std::collections::HashSet::new();
         for t in doc {
             if seen.insert(t.as_str()) {
@@ -847,11 +864,10 @@ fn bm25_scores(blocks: &[Block], query: &str, lang: &LanguageInfo) -> Vec<f64> {
     {
         qterms.retain(|q| df.get(q.as_str()).is_none_or(|&n| n * 2 < docs.len()));
     }
-    let n = blocks.len() as f64;
+    let n = docs.len() as f64;
     let avgdl = docs.iter().map(|d| d.len()).sum::<usize>() as f64 / n.max(1.0);
 
-    // Score each block.
-    let mut scores = vec![0.0f64; blocks.len()];
+    let mut scores = vec![0.0f64; docs.len()];
     for (i, doc) in docs.iter().enumerate() {
         let mut tf: HashMap<&str, usize> = HashMap::new();
         for t in doc {
@@ -888,9 +904,8 @@ fn bm25_scores(blocks: &[Block], query: &str, lang: &LanguageInfo) -> Vec<f64> {
 /// returned the full page : the CALLER must signal this,
 /// or the agent mistakes full content for focus matches.
 ///
-/// BM25-only version. Production code uses `filter_semantic`
-/// (BM25 + cross-encoder union). This function is kept for
-/// tests and as a pure-BM25 baseline.
+/// Production uses the section-aware lexical `filter_semantic`. This simpler
+/// version remains a baseline for tests.
 #[allow(dead_code)]
 pub fn filter<'a>(blocks: &'a [Block], query: &str, lang: &LanguageInfo) -> (Vec<&'a Block>, bool) {
     let qterms = tokenize(query, lang);
@@ -1067,7 +1082,9 @@ fn expand_breadcrumbs(blocks: &[Block], kept: &mut Vec<usize>, kept_set: &mut Ha
     }
 }
 
-/// Keep CPU-heavy optional inference off multi-thread Tokio workers.
+/// Keep CPU-heavy optional inference off multi-thread Tokio workers. Used by
+/// tests only now: search has no inference to offload (5.3.0 §8).
+#[cfg(test)]
 fn offload_inference<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
     use tokio::runtime::RuntimeFlavor;
     if let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1078,14 +1095,9 @@ fn offload_inference<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'stati
     work()
 }
 
-fn xenc_scores(query: &str, docs: Vec<(String, String)>) -> Option<Vec<f64>> {
-    let q = query.to_string();
-    offload_inference(move || crate::search::rerank::cross_encoder_scores(&q, &docs))
-}
-
 /// Select lexical evidence with real heading ancestry and source order.
-/// A cached cross-encoder may rescue a lexical miss on a small page; inference
-/// never downloads a model. The boolean signals a full-content miss fallback.
+/// No model is loaded or downloaded. The boolean signals a full-content miss
+/// fallback.
 pub fn filter_semantic<'a>(
     blocks: &'a [Block],
     query: &str,
@@ -1101,25 +1113,9 @@ pub fn filter_semantic<'a>(
     let max_bm25 = scores.iter().cloned().fold(0.0f64, f64::max);
 
     if max_bm25 <= 0.0 {
-        // BM25 found nothing. Try cross-encoder rescue.
-        if blocks.len() <= SEMANTIC_MAX_BLOCKS && crate::search::rerank::is_model_cached() {
-            let docs: Vec<(String, String)> = blocks
-                .iter()
-                .map(|b| (b.body_text(), String::new()))
-                .collect();
-            if let Some(xenc_scores) = xenc_scores(query, docs) {
-                let xenc_max = xenc_scores.iter().cloned().fold(0.0f64, f64::max);
-                if xenc_max >= XENC_THRESHOLD {
-                    let mut kept = select_sections_core(blocks, &xenc_scores, XENC_THRESHOLD);
-                    if !kept.is_empty() {
-                        let mut kept_set: HashSet<usize> = kept.iter().copied().collect();
-                        expand_breadcrumbs(blocks, &mut kept, &mut kept_set);
-                        kept.sort_unstable();
-                        return (kept.into_iter().map(|i| &blocks[i]).collect(), false);
-                    }
-                }
-            }
-        }
+        // Nothing lexical matched. There is no semantic rescue any more:
+        // search carries no model and no ONNX (5.3.0 §8), so the honest answer
+        // is the whole page and the caller's own fetch.
         return (blocks.iter().collect(), true); // fell_back
     }
 
@@ -1393,6 +1389,7 @@ mod tests {
     fn en() -> LanguageInfo {
         LanguageInfo {
             code: "en".to_string(),
+            source: Some("html_lang"),
             script: Script::Latin,
             scripts: vec![Script::Latin],
         }
@@ -1401,6 +1398,7 @@ mod tests {
     fn zh() -> LanguageInfo {
         LanguageInfo {
             code: "zh".to_string(),
+            source: Some("html_lang"),
             script: Script::Han,
             scripts: vec![Script::Han],
         }
@@ -1409,6 +1407,7 @@ mod tests {
     fn ja() -> LanguageInfo {
         LanguageInfo {
             code: "ja".to_string(),
+            source: Some("html_lang"),
             script: Script::Han,
             scripts: vec![Script::Han, Script::Kana],
         }
@@ -1417,9 +1416,21 @@ mod tests {
     fn ko() -> LanguageInfo {
         LanguageInfo {
             code: "ko".to_string(),
+            source: Some("html_lang"),
             script: Script::Hangul,
             scripts: vec![Script::Hangul],
         }
+    }
+
+    #[test]
+    fn undeclared_latin_is_folded_without_english_stemming() {
+        let info = language::detect_from_text("Les propositions parlementaires sont étudiées.");
+        let tokens = tokenize("propositions parlementaires étudiées", &info);
+        assert_eq!(tokens, ["propositions", "parlementaires", "etudiees"]);
+        assert_eq!(
+            tokenize("programming libraries", &en()),
+            ["program", "librari"]
+        );
     }
 
     // ── English tokenizer ──
@@ -1552,7 +1563,24 @@ mod tests {
     fn stem_ing() {
         assert_eq!(stem_en("running"), "run");
         assert_eq!(stem_en("typing"), "typ");
-        assert_eq!(stem_en("flying"), "fly");
+        assert_eq!(stem_en("flying"), "fli");
+    }
+
+    #[test]
+    fn stem_singular_meets_its_ies_plural() {
+        for (one, many) in [
+            ("penalty", "penalties"),
+            ("company", "companies"),
+            ("study", "studies"),
+            ("city", "cities"),
+            ("apply", "applies"),
+            ("reply", "replied"),
+        ] {
+            assert_eq!(stem_en(one), stem_en(many), "{one} / {many}");
+        }
+        // A vowel before the y keeps it.
+        assert_eq!(stem_en("keys"), "key");
+        assert_eq!(stem_en("days"), stem_en("day"));
     }
 
     #[test]
@@ -1692,10 +1720,7 @@ mod tests {
     }
 
     // ── filter_semantic tests ──
-    // These tests assert properties that hold regardless of
-    // whether the cross-encoder model is cached. filter_semantic
-    // is a union (BM25 ∪ cross-encoder), so it always keeps at
-    // least the BM25 matches.
+    // The section-aware lexical filter retains direct matches and their context.
 
     #[test]
     fn filter_semantic_empty_query() {
@@ -1720,8 +1745,8 @@ mod tests {
 
     #[test]
     fn filter_semantic_union_property() {
-        // filter_semantic is a union: it keeps at least every
-        // block that filter (BM25-only) keeps.
+        // On these unsectioned paragraphs, section selection retains the
+        // baseline lexical matches.
         let blocks = vec![
             para("Machine learning is a subset of artificial intelligence"),
             para("The weather is nice today"),

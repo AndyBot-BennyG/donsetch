@@ -1,7 +1,6 @@
 //! The search tool handler: dispatch, query parsing (incl. the
 //! 2-variant batch), single + batch search flows, handle/URL
-//! binding, model/debug meta surfaces, the ghost pre-solve hook,
-//! and the search error contract.
+//! binding, model/debug meta surfaces and the search error contract.
 
 use serde_json::{Value, json};
 
@@ -13,7 +12,6 @@ pub(super) async fn search_tool(
     args: &Value,
     mut ctx: Option<ToolCtx>,
 ) -> Value {
-    daemon.refresh_vault().await;
     let deadline = args
         .get("deadline_ms")
         .and_then(Value::as_u64)
@@ -23,21 +21,44 @@ pub(super) async fn search_tool(
         Err(message) => return tool_error(message),
     };
     let max = args.get("max_results").and_then(Value::as_u64).unwrap_or(7) as usize;
+    let read = args.get("read").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let lang = match args.get("lang").and_then(Value::as_str) {
+        Some(raw) => match crate::search::Lang::parse(raw) {
+            Ok(lang) => Some(lang),
+            Err(error) => return tool_error(format!("search: {error}")),
+        },
+        None => None,
+    };
     let intent = match args.get("intent").and_then(Value::as_str) {
         Some("web") => Some(Intent::Web),
         Some("code") => Some(Intent::Code),
         Some("paper") => Some(Intent::Paper),
         Some("news") => Some(Intent::News),
         Some("entity") => Some(Intent::Entity),
+        Some("image") => Some(Intent::Image),
         _ => None,
     };
+    let contact_sheet = args
+        .get("contact_sheet")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     search::SEARCH_DEADLINE
         .scope(deadline.map(|d| tokio::time::Instant::now() + d), async {
+            if intent == Some(Intent::Image) {
+                let query = &queries[0];
+                return run_with_budget(
+                    search_images_inner(daemon, &queries, max, lang.as_ref(), contact_sheet),
+                    deadline,
+                    ctx.as_mut(),
+                    || search_deadline_error(query),
+                )
+                .await;
+            }
             if queries.len() == 1 {
                 let query = &queries[0];
                 run_with_budget(
-                    search_inner(daemon, query, max, intent),
+                    search_inner(daemon, query, max, intent, read, lang.as_ref()),
                     deadline,
                     ctx.as_mut(),
                     || search_deadline_error(query),
@@ -46,7 +67,7 @@ pub(super) async fn search_tool(
             } else {
                 let deadline_queries = queries.clone();
                 run_with_budget(
-                    search_batch_inner(daemon, &queries, max, intent),
+                    search_batch_inner(daemon, &queries, max, intent, read, lang.as_ref()),
                     deadline,
                     ctx.as_mut(),
                     move || search_batch_deadline_error(&deadline_queries),
@@ -55,6 +76,127 @@ pub(super) async fn search_tool(
             }
         })
         .await
+}
+
+async fn search_images_inner(
+    daemon: &Arc<Daemon>,
+    queries: &[String],
+    max: usize,
+    lang: Option<&crate::search::Lang>,
+    contact_sheet: bool,
+) -> Value {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    for q in queries {
+        if let Some(problem) = search::validate_query(q) {
+            return tool_error_structured(
+                format!("search: {problem}"),
+                "permanent",
+                Some(json!({
+                    "query": q,
+                    "next_action": "fix the query and search again",
+                })),
+            );
+        }
+    }
+
+    let requested = max.clamp(1, 12);
+    daemon.byok.reload();
+    let prefer_searxng = daemon.byok.has_searxng() && !daemon.byok.is_local_default();
+    let out = crate::search::images::search_images_multi_with_searxng(
+        queries,
+        requested,
+        lang,
+        contact_sheet,
+        prefer_searxng,
+    )
+    .await;
+    let urls: Vec<String> = out.results.iter().map(|h| h.image_url.clone()).collect();
+    let handles = bind_search_urls(daemon, &urls).await;
+    let handles_opt = (!handles.is_empty()).then_some(handles.as_slice());
+    let md = crate::search::images::render_image_markdown_with_handles(&out, handles_opt);
+
+    let mut content = Vec::new();
+    if let Some(png) = &out.sheet_png {
+        content.push(json!({
+            "type": "image",
+            "data": BASE64_STANDARD.encode(png),
+            "mimeType": "image/png"
+        }));
+    }
+    content.push(json!({ "type": "text", "text": md }));
+
+    let results = out
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut item = json!({
+                "rank": i + 1,
+                "title": h.title,
+                "image_url": h.image_url,
+                "source": h.source,
+            });
+            if let Some(handle) = handles.get(i) {
+                item["handle"] = json!(handle);
+            }
+            if let Some(t) = &h.thumb_url {
+                item["thumb_url"] = json!(t);
+            }
+            if let Some(p) = &h.page_url {
+                item["page_url"] = json!(p);
+            }
+            if let Some(w) = h.width {
+                item["width"] = json!(w);
+            }
+            if let Some(ht) = h.height {
+                item["height"] = json!(ht);
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+
+    let answered_sources = out.sources.iter().filter(|s| s.state == "answered").count();
+    let degraded = answered_sources == 0 || out.results.is_empty();
+    let elapsed_ms = out.elapsed.as_millis() as u64;
+
+    let mut structured = json!({
+        "ok": true,
+        "intent": "image",
+        "query": out.query,
+        "provider": "keyless-images",
+        "elapsed_ms": elapsed_ms,
+        "filled": !out.results.is_empty(),
+        "requested_results": requested,
+        "returned_results": out.results.len(),
+        "underfilled": out.results.len() < requested,
+        "answered_sources": answered_sources,
+        "degraded": degraded,
+        "contact_sheet": out.sheet_png.is_some(),
+        "results": results,
+        "sources": out.sources,
+    });
+    if contact_sheet {
+        structured["sheet_tiles"] = json!(out.sheet_tiles);
+        structured["sheet_attempted"] = json!(out.sheet_attempted);
+    }
+    if let Some(note) = &out.sheet_note {
+        structured["sheet_note"] = json!(note);
+    }
+    if out.results.is_empty() {
+        structured["next_action"] =
+            json!("no image source returned matching items; rephrase with visual nouns or retry");
+    } else if out.results.len() < requested.min(3) {
+        structured["next_action"] =
+            json!("thin image answer; broaden terms or add a query_variant");
+    }
+
+    json!({
+        "content": content,
+        "structuredContent": structured,
+        "isError": false,
+    })
 }
 
 /// Parse the required base query and at most two explicit alternate
@@ -97,112 +239,25 @@ pub(super) fn parse_search_queries(args: &Value) -> Result<Vec<String>, String> 
     Ok(queries)
 }
 
-/// Render a selected browser request within its caller's absolute deadline.
-pub(super) fn make_ghost_hook(
-    ghost_mgr: std::sync::Arc<GhostManager>,
-    profile: BrowserProfile,
-    fetcher: std::sync::Arc<Fetcher>,
-    state: Arc<tokio::sync::Mutex<GhostState>>,
-    skip_cache_read: bool,
-) -> crate::crawl::GhostHook {
-    std::sync::Arc::new(move |request: crate::crawl::GhostRequest| {
-        let ghost_mgr = Arc::clone(&ghost_mgr);
-        let profile = profile.clone();
-        let fetcher = Arc::clone(&fetcher);
-        let state = Arc::clone(&state);
-        async move {
-            let deadline = request.deadline;
-            if deadline <= std::time::Instant::now() {
-                return Err("browser handoff deadline exceeded".into());
-            }
-            tokio::time::timeout_at(deadline.into(), async move {
-                let url = request.url;
-                let render_state = GhostState::load();
-                let g_host = crate::search::rank::host_of(&url);
-                let (mut wire, persona) = {
-                    let s = state.lock().await;
-                    let persona = s
-                        .personas
-                        .get(&g_host)
-                        .filter(|p| p.quarantine_reason.is_none());
-                    (
-                        persona.map(|p| p.ghost_wire()).unwrap_or_default(),
-                        persona.map(|p| (p.generation, p.entropy_seed)),
-                    )
-                };
-                wire.route = Some(request.route);
-                let context = crate::ghost::cache::render_context(&profile, &wire, persona);
-                // Legacy URL-only records cannot establish this route/persona.
-                if !skip_cache_read {
-                    let s = state.lock().await;
-                    if let Some(rc) = s.render_for_context(&url, &context)
-                        && let Some(document) = rc.document.as_ref()
-                        && document.url == url
-                        && crate::detect::walls::detect_dom_smart(rc.html.as_bytes())
-                            == crate::detect::walls::Verdict::ContentOk
-                    {
-                        return Ok(crate::crawl::GhostRender {
-                            html: rc.html.clone(),
-                            document: document.clone(),
-                        });
-                    }
-                }
-                let g = ghost_mgr
-                    .acquire_for_wire(&profile, Some(g_host.as_str()), wire)
-                    .await
-                    .map_err(|error| format!("browser launch: {error}"))?;
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let read = ghost_mgr
-                    .read_document(
-                        g,
-                        &profile,
-                        &url,
-                        remaining.min(std::time::Duration::from_secs(20)),
-                    )
-                    .await
-                    .map_err(|error| format!("render: {error}"))?;
-                let _guard = read.guard;
-                let page = read.page;
-                if page.outcome != ops::BrowserOutcome::Content {
-                    return Err(format!("browser content unavailable: {:?}", page.outcome));
-                }
-                let verdict = crate::detect::walls::detect_dom_smart(page.html.as_bytes());
-                if verdict != crate::detect::walls::Verdict::ContentOk {
-                    return Err(format!("rendered access gate: {verdict:?}"));
-                }
-                if !page.cookies.is_empty() {
-                    // A pooled browser can predate a logout for one of
-                    // its domains: a dead session must not ride back
-                    // into the jar or the vault.
-                    let cookies = crate::ghost::cache::session_cookies_since(
-                        &page.cookies,
-                        _guard.launched_epoch,
-                    );
-                    fetcher.import_vault_cookies(&cookies).await;
-                    crate::ghost::cache::store_session_cookies(&cookies);
-                }
-                state.lock().await.record_render_document_session(
-                    &page.document,
-                    &page.html,
-                    &context,
-                    &render_state.render_stamp(&page.document.url),
-                );
-                Ok(crate::crawl::GhostRender {
-                    html: page.html,
-                    document: page.document,
-                })
-            })
-            .await
-            .unwrap_or_else(|_| Err("browser handoff deadline exceeded".into()))
-        }
-        .boxed()
-    })
+/// What happened to a configured BYOK provider during a failed search (#477).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ByokFailureState {
+    /// No BYOK search provider is configured.
+    Unconfigured,
+    /// A BYOK search provider is configured, was bypassed because an explicit
+    /// `lang` was requested and no language-aware provider (such as SearXNG)
+    /// is configured (#472, #477).
+    SkippedExplicitLang,
+    /// A BYOK search provider was attempted and failed (`tried_first` records
+    /// whether BYOK ran before local in BYOK-first mode or after local in
+    /// local-first fallback mode).
+    Failed { detail: String, tried_first: bool },
 }
 
 #[derive(Debug)]
 pub(super) struct SearchFailure {
     pub(super) cause: String,
-    pub(super) byok_tried: bool,
+    pub(super) byok: ByokFailureState,
     /// "permanent" for bad input that no retry or fallback fixes
     /// (validate_query rejected it before any engine was contacted);
     /// "transient" for exhausted engines/providers.
@@ -217,14 +272,12 @@ pub(super) async fn search_inner(
     query: &str,
     max: usize,
     intent: Option<Intent>,
+    read: usize,
+    lang: Option<&crate::search::Lang>,
 ) -> Value {
-    match search_outcome(daemon, query, max, intent).await {
-        Ok(out) => {
-            let top = out.results.first().map(|r| r.url.as_str());
-            maybe_pre_solve(daemon, top);
-            render_search_outcome(daemon, &out, max).await
-        }
-        Err(failure) => search_error(query, &failure.cause, failure.byok_tried, failure.kind),
+    match search_read(daemon, query, max, intent, read, lang).await {
+        Ok(out) => render_search_outcome(daemon, &out, max).await,
+        Err(failure) => search_error(query, &failure.cause, &failure.byok, failure.kind),
     }
 }
 
@@ -236,12 +289,7 @@ pub(super) async fn render_search_outcome(
     let hs = bind_search_handles(daemon, out).await;
     let hints = route_hints(daemon, out).await;
     let md = search::render_compact_markdown(out, "# Search results", Some(&hs), &hints);
-    let mut model = search_model_meta(out, &hs);
-    model["requested_results"] = json!(requested.clamp(1, 12));
-    model["returned_results"] = json!(out.results.len());
-    if out.results.len() < requested.clamp(1, 12) {
-        model["underfilled"] = json!(true);
-    }
+    let model = search_model_meta(out, &hs, requested);
     let debug = search_debug_meta(out);
     json!({
         "content": [{ "type": "text", "text": md }],
@@ -253,7 +301,12 @@ pub(super) async fn render_search_outcome(
 /// Machine state needed to route a subsequent fetch. Titles and snippets are
 /// already present on the linear evidence surface; ranking and engine
 /// telemetry remain in client-only metadata.
-pub(super) fn search_model_meta(out: &crate::search::SearchOutcome, handles: &[String]) -> Value {
+pub(super) fn search_model_meta(
+    out: &crate::search::SearchOutcome,
+    handles: &[String],
+    requested: usize,
+) -> Value {
+    let requested = requested.clamp(1, 12);
     let results = out
         .results
         .iter()
@@ -270,7 +323,7 @@ pub(super) fn search_model_meta(out: &crate::search::SearchOutcome, handles: &[S
             // finds a mirror.
             let mut item = json!({
                 "rank": index + 1,
-                "url": result.url,
+                "url": crate::search::evidence_url(&result.url),
                 "source_type": crate::search::rank::source_type(&result.url),
             });
             if let Some(handle) = handles.get(index) {
@@ -279,22 +332,57 @@ pub(super) fn search_model_meta(out: &crate::search::SearchOutcome, handles: &[S
             item
         })
         .collect::<Vec<_>>();
+    // The retrieval state, as facts: who answered, with how many items, and
+    // what every source that did not answer said. There is no verdict flag to
+    // read and no degraded ratio to interpret -- the census is the state.
+    let sources = crate::search::source_states(&out.report)
+        .into_iter()
+        .map(|s| {
+            let age = out
+                .report
+                .iter()
+                .filter(|report| report.engine == s.id)
+                .filter_map(|report| report.cache_age_ms)
+                .max();
+            let mut source =
+                json!({"id": s.id, "items": s.items, "status": s.status, "state": s.state});
+            if let Some(age) = age {
+                source["cache_age_ms"] = json!(age);
+            }
+            source
+        })
+        .collect::<Vec<_>>();
     let mut item = json!({
         "ok": true,
-        "weak": out.weak,
         "results": results,
+        "sources": sources,
         "provider": out.provider.as_deref().unwrap_or("keyless"),
     });
-    let (failed, _) = out.engine_health();
-    let failed = failed.len();
-    if failed > 0 {
-        item["degraded"] = json!(true);
-        item["failed_engines"] = json!(failed);
-        if out.results.is_empty() {
-            item["next_action"] = json!(
-                "retrieval was incomplete; check provider/engine health with doctor --deep or retry another source before concluding that no answer exists"
-            );
-        }
+    // The answer's standing, as fields a caller can branch on without reading
+    // the census: a list to choose from, a thin list, or nothing.
+    let answered = out
+        .report
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin" | "degraded"))
+        .count();
+    item["filled"] = json!(!out.results.is_empty());
+    item["requested_results"] = json!(requested);
+    item["returned_results"] = json!(out.results.len());
+    item["underfilled"] = json!(out.results.len() < requested);
+    item["degraded"] = json!(out.quality.degraded());
+    item["confidence"] = json!(out.quality.confidence);
+    if let Some(age) = out.cache_age {
+        item["cache_age_ms"] = json!(age.as_millis() as u64);
+    }
+    item["answered_sources"] = json!(answered);
+    if out.results.is_empty() && !out.report.is_empty() {
+        item["next_action"] = json!(
+            "no source returned matching items; rephrase or retry another source before concluding that no answer exists"
+        );
+    } else if out.results.len() < requested.min(3) {
+        item["next_action"] = json!("thin answer: a retry usually adds the sources that were late");
+    } else if out.quality.degraded() {
+        item["next_action"] = json!("limited independent evidence; retry for confirmation");
     }
     // Instant answers are decision aids, not ranked evidence: they
     // ride structuredContent (not the organic list) with their source.
@@ -331,16 +419,22 @@ pub(super) async fn search_batch_inner(
     queries: &[String],
     max: usize,
     intent: Option<Intent>,
+    read: usize,
+    lang: Option<&crate::search::Lang>,
 ) -> Value {
     let started = std::time::Instant::now();
-    let futures = queries
-        .iter()
-        .map(|query| search_outcome(daemon, query, max, intent));
-    let outcomes = futures_util::future::join_all(futures).await;
-    if let Some(Ok(first)) = outcomes.first() {
-        let top = first.results.first().map(|r| r.url.as_str());
-        maybe_pre_solve(daemon, top);
-    }
+    let outcomes = if crate::config::cfg().search.sequential {
+        let mut out = Vec::with_capacity(queries.len());
+        for query in queries {
+            out.push(search_read(daemon, query, max, intent, read, lang).await);
+        }
+        out
+    } else {
+        let futures = queries
+            .iter()
+            .map(|query| search_read(daemon, query, max, intent, read, lang));
+        futures_util::future::join_all(futures).await
+    };
     let ok = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
     if ok == 0 {
         let errors = queries
@@ -348,7 +442,13 @@ pub(super) async fn search_batch_inner(
             .zip(outcomes.iter())
             .filter_map(|(query, outcome)| match outcome {
                 Ok(_) => None,
-                Err(failure) => Some(json!({"query": query, "error": failure.cause})),
+                Err(failure) => {
+                    let mut entry = json!({"query": query, "error": failure.cause});
+                    if let Some(src) = byok_failure_source(&failure.byok) {
+                        entry["sources"] = json!([src]);
+                    }
+                    Some(entry)
+                }
             })
             .collect::<Vec<_>>();
         let kind = batch_failure_kind(outcomes.iter().filter_map(|outcome| match outcome {
@@ -409,12 +509,7 @@ pub(super) async fn search_batch_inner(
                     query_handles,
                     &hints,
                 ));
-                let mut model = search_model_meta(out, query_handles.unwrap_or(&[]));
-                model["requested_results"] = json!(max.clamp(1, 12));
-                model["returned_results"] = json!(out.results.len());
-                if out.results.len() < max.clamp(1, 12) {
-                    model["underfilled"] = json!(true);
-                }
+                let mut model = search_model_meta(out, query_handles.unwrap_or(&[]), max);
                 model["query"] = json!(query);
                 searches.push(model);
                 let mut debug = search_debug_meta(out);
@@ -423,12 +518,16 @@ pub(super) async fn search_batch_inner(
             }
             Err(failure) => {
                 markdown.push_str(&format!("{heading}\nFailed : {}", failure.cause));
-                searches.push(json!({
+                let mut entry = json!({
                     "ok": false,
                     "query": query,
                     "error": failure.cause,
                     "results": [],
-                }));
+                });
+                if let Some(src) = byok_failure_source(&failure.byok) {
+                    entry["sources"] = json!([src]);
+                }
+                searches.push(entry);
                 diagnostics.push(json!({"query": query, "error": failure.cause}));
             }
         }
@@ -450,21 +549,53 @@ pub(super) async fn search_batch_inner(
     })
 }
 
-/// The search pipeline without presentation. Keeping acquisition separate lets
-/// multi-query mode share one deadline and one final handle table while the
-/// single-query response stays byte-for-byte compatible.
+/// The search pipeline, then `read`: the top `read` results' pages are fetched
+/// inside the same deadline and their passages replace the teasers, and a stub
+/// snippet in the top three is repaired the same way. Applies to a provider's
+/// results as much as to the local fan-out.
+async fn search_read(
+    daemon: &Arc<Daemon>,
+    query: &str,
+    max: usize,
+    intent: Option<Intent>,
+    read: usize,
+    lang: Option<&crate::search::Lang>,
+) -> Result<crate::search::SearchOutcome, SearchFailure> {
+    let mut out = search_outcome(daemon, query, max, intent, read, lang).await?;
+    if out.provider.is_none() {
+        return Ok(out);
+    }
+    if read > 0 {
+        daemon
+            .searcher
+            .read_results(&mut out.results, query, read)
+            .await;
+    }
+    // A stub snippet in the top three is read from its page, inside what
+    // `read` left of the same budget.
+    daemon
+        .searcher
+        .repair_snippets(&mut out.results, query, read)
+        .await;
+    Ok(out)
+}
+
+/// Acquisition and bounded evidence reads without presentation, so multi-query
+/// mode can share one deadline and one final handle table.
 pub(super) async fn search_outcome(
     daemon: &Arc<Daemon>,
     query: &str,
     max: usize,
     intent: Option<Intent>,
+    read: usize,
+    lang: Option<&crate::search::Lang>,
 ) -> Result<crate::search::SearchOutcome, SearchFailure> {
     // Input hygiene first: a bad query is a permanent-shaped failure
     // whether the fanout would have been BYOK or local.
     if let Some(problem) = search::validate_query(query) {
         return Err(SearchFailure {
             cause: problem,
-            byok_tried: false,
+            byok: ByokFailureState::Unconfigured,
             kind: "permanent",
         });
     }
@@ -473,70 +604,169 @@ pub(super) async fn search_outcome(
     daemon.byok.reload();
     let byok_configured = daemon.byok.is_configured();
     let local_first = daemon.byok.is_local_default();
+    let can_handle_lang = daemon.byok.can_handle_explicit_lang();
+    let lang_blocks_byok = lang.is_some() && !can_handle_lang;
 
-    // BYOK-first mode: try providers, fall back to local.
+    // BYOK-first mode: try providers, fall back to local. An explicit `lang`
+    // keeps the local language-aware path unless a language-aware provider
+    // (such as SearXNG via `[search] searxng_url`) is configured.
+    let byok_skipped_lang = byok_configured && !local_first && lang_blocks_byok;
     let mut byok_fail: Option<String> = None;
-    if byok_configured && !local_first {
-        match byok_search_cached(daemon, query, max, intent).await {
+    if byok_configured && !local_first && !lang_blocks_byok {
+        match byok_search_cached(daemon, query, max, intent, lang).await {
             Ok(out) => return Ok(out),
             Err(e) => {
                 if crate::config::cfg().debug.search {
                     crate::diag!("[byok] all providers exhausted, falling back to local: {e}");
                 }
-                // #285: keep the failure so the fallback result can
-                // say a provider was tried and why it failed; the
-                // result was otherwise indistinguishable from a run
-                // with no BYOK keys at all.
+                // #285: keep the failure so the fallback result (or total
+                // failure receipt, #477) says a provider was tried and why it
+                // failed; the result was otherwise indistinguishable from a
+                // run with no BYOK keys at all.
                 byok_fail = Some(e);
             }
         }
     }
 
     // Local search (primary in local-first mode, fallback in BYOK-first).
-    match daemon.searcher.search(query, max, intent).await {
+    match daemon
+        .searcher
+        .search_with_read(query, max, intent, read, lang)
+        .await
+    {
         Ok(mut out) => {
-            // #285: fold the BYOK failure into the visible engines
-            // trail (the same `degraded:` field local engine
-            // failures use).
-            if let Some(e) = byok_fail {
-                out.report.insert(
-                    0,
-                    crate::search::EngineReport {
-                        engine: "byok".into(),
-                        profile: None,
-                        status: crate::search::byok::compact_failure(&e),
-                        hits: 0,
-                        ms: 0,
-                        egress: "byok".into(),
-                    },
-                );
-            }
+            // #285 / #472: fold a BYOK failure or explicit-lang bypass into the
+            // source census so a configured provider that did not answer is
+            // named beside the local sources instead of vanishing.
+            fold_byok_census(&mut out.report, byok_fail.as_deref(), byok_skipped_lang);
             Ok(out)
         }
         Err(e) => {
-            // Local failed : if BYOK is configured and we're in
-            // local-first mode, try BYOK as a last resort.
-            if byok_configured && local_first {
+            // Local failed : if BYOK is configured and we're in local-first
+            // mode, try BYOK as a last resort — unless an explicit `lang` was
+            // requested and no language-aware provider is configured (#472).
+            if byok_fallback_allowed(byok_configured, local_first, lang_blocks_byok) {
                 if crate::config::cfg().debug.search {
                     crate::diag!("[byok] local search failed, trying BYOK fallback: {e}");
                 }
-                match byok_search_cached(daemon, query, max, intent).await {
+                match byok_search_cached(daemon, query, max, intent, lang).await {
                     Ok(out) => Ok(out),
                     Err(e2) => Err(SearchFailure {
                         cause: format!("local ({e}); byok ({e2})"),
-                        byok_tried: true,
+                        byok: ByokFailureState::Failed {
+                            detail: e2,
+                            tried_first: false,
+                        },
                         kind: "transient",
                     }),
                 }
             } else {
-                Err(SearchFailure {
-                    cause: e.to_string(),
-                    byok_tried: false,
-                    kind: "transient",
-                })
+                Err(finalize_local_search_failure(
+                    &e.to_string(),
+                    byok_configured,
+                    lang_blocks_byok,
+                    byok_fail,
+                ))
             }
         }
     }
+}
+
+/// Fold a pre-local BYOK attempt failure (#285/#477) or explicit-lang bypass
+/// (#472/#477) into the `SearchFailure` produced when the local search fan-out
+/// fails completely and no post-local BYOK fallback runs.
+fn finalize_local_search_failure(
+    local_err: &str,
+    byok_configured: bool,
+    lang_blocks_byok: bool,
+    byok_fail: Option<String>,
+) -> SearchFailure {
+    if let Some(detail) = byok_fail {
+        SearchFailure {
+            cause: format!("byok ({detail}); local ({local_err})"),
+            byok: ByokFailureState::Failed {
+                detail,
+                tried_first: true,
+            },
+            kind: "transient",
+        }
+    } else if byok_configured && lang_blocks_byok {
+        SearchFailure {
+            cause: format!("{local_err}; byok skipped: explicit lang"),
+            byok: ByokFailureState::SkippedExplicitLang,
+            kind: "transient",
+        }
+    } else {
+        SearchFailure {
+            cause: local_err.to_string(),
+            byok: ByokFailureState::Unconfigured,
+            kind: "transient",
+        }
+    }
+}
+
+/// Produce the documented `sources` census record for a configured BYOK
+/// provider on the search failure path (#477), reusing [`fold_byok_census`]
+/// and [`crate::search::source_states`] so success and failure schemas stay
+/// identical. Returns `None` when no BYOK search provider is configured.
+pub(super) fn byok_failure_source(state: &ByokFailureState) -> Option<Value> {
+    let mut report = Vec::new();
+    match state {
+        ByokFailureState::Unconfigured => return None,
+        ByokFailureState::SkippedExplicitLang => fold_byok_census(&mut report, None, true),
+        ByokFailureState::Failed { detail, .. } => {
+            fold_byok_census(&mut report, Some(detail.as_str()), false);
+        }
+    }
+    let line = crate::search::source_states(&report).into_iter().next()?;
+    Some(json!({
+        "id": line.id,
+        "items": line.items,
+        "status": line.status,
+        "state": line.state,
+    }))
+}
+
+/// Record a configured BYOK provider that did not answer — either because it
+/// failed (#285) or because an explicit `lang` bypassed it (#472) — at the
+/// front of `report` so the receipt is distinguishable from an unconfigured
+/// keyless run.
+fn fold_byok_census(
+    report: &mut Vec<crate::search::EngineReport>,
+    byok_fail: Option<&str>,
+    byok_skipped_lang: bool,
+) {
+    let status = if let Some(e) = byok_fail {
+        crate::search::byok::compact_failure(e)
+    } else if byok_skipped_lang {
+        "skipped: explicit lang".into()
+    } else {
+        return;
+    };
+    report.insert(
+        0,
+        crate::search::EngineReport {
+            cache_age_ms: None,
+            engine: "byok".into(),
+            profile: None,
+            status,
+            hits: 0,
+            ms: 0,
+            egress: "byok".into(),
+            requests: 0,
+        },
+    );
+}
+
+/// Last-resort BYOK fallback after a local failure is only permitted when
+/// `local_first` is active, a provider is configured, and no explicit `lang`
+/// constrains the answer language (#472).
+fn byok_fallback_allowed(
+    byok_configured: bool,
+    local_first: bool,
+    has_explicit_lang: bool,
+) -> bool {
+    byok_configured && local_first && !has_explicit_lang
 }
 
 /// One BYOK acquisition with the shared search cache wrapped around
@@ -551,577 +781,51 @@ async fn byok_search_cached(
     query: &str,
     max: usize,
     intent: Option<Intent>,
+    lang: Option<&crate::search::Lang>,
 ) -> Result<crate::search::SearchOutcome, String> {
     let resolved = intent.unwrap_or_else(|| crate::search::intent::detect(query));
-    if let Some(hit) = daemon.searcher.byok_cache_get(query, resolved, max) {
+    if let Some(hit) = daemon
+        .searcher
+        .byok_cache_get_with_lang(query, resolved, max, lang)
+    {
         return Ok(hit);
     }
     // Single-flight on the byok cache key: two concurrent identical
     // queries share one provider round-trip instead of both missing
     // the cache and both billing the metered provider.
-    let key = daemon.searcher.byok_flight_key(query, resolved);
+    let key = daemon
+        .searcher
+        .byok_flight_key_with_lang(query, resolved, lang);
     let d2 = Arc::clone(daemon);
     let q2 = query.to_string();
+    let lang_owned = lang.cloned();
     daemon
         .searcher
-        .byok_flight(key, query, resolved, max, async move {
+        .byok_flight(key, query, resolved, max, lang, async move {
             let daemon = d2;
             let query = q2.as_str();
+            let lang_ref = lang_owned.as_ref();
             // Fetch the provider's FULL top slice (12) regardless of
-            // the caller's ask, cache that, then truncate: caching
-            // the truncated outcome meant a first search at max=2
-            // served every later larger request a 2-row slice as
-            // cached: true (the local path fixed this same bug).
-            let mut out = daemon.byok.search(query, 12, intent).await?;
-            // Store the provider's own top slice before site:
-            // filtering, so a later hit filters on serve exactly as
-            // the miss path does.
-            daemon.searcher.byok_cache_put(query, &out);
-            // Issue #190: site: queries reach BYOK results too, and
-            // prewarm only the rows that survive the filter (law 5:
-            // zero added latency).
+            // the caller's ask, cache that, then filter & truncate.
+            let mut out = daemon
+                .byok
+                .search_with_lang(query, 12, intent, lang_ref)
+                .await?;
+            // Store the provider's own top slice before operator
+            // filtering, so a later cache hit filters on serve identically.
+            daemon
+                .searcher
+                .byok_cache_put_with_lang(query, &out, lang_ref);
+            // Issue #190 + filter parity: apply site:/intitle:/filetype:
+            // BEFORE truncating to `max`, matching the cache-hit path.
             crate::search::site_filter(query, &mut out.results);
+            crate::search::query::intitle_filter(query, &mut out.results);
+            crate::search::query::filetype_filter(query, &mut out.results);
             out.results.truncate(max.clamp(1, 12));
-            out.weak |= crate::search::rank::relevance_is_weak(&out.results, query);
             daemon.searcher.spawn_prewarm(&out.results);
             Ok(out)
         })
         .await
-}
-
-/// True when the winning rule for `url` pins tier "1", advisory or
-/// enforced: an `auto` fetch of it then stays off the browser, so a
-/// background browser solve has nothing to warm and must not run.
-fn rules_keep_browser_off(rules: &crate::rules::RuleSet, url: &url::Url) -> bool {
-    rules
-        .eval(url)
-        .is_some_and(|winner| winner.rule.tier == Some(crate::rules::RuleTier::One))
-}
-
-/// Predict-prefetch the walledest top result while the agent reads
-/// results: when the top URL's domain is known-walled (skip-to-solve
-/// route), start ONE background solve NOW. The agent's fetch a few
-/// seconds later rides warm. Bounded: one in flight daemon-wide, top
-/// result only, no extraction, and every failure feeds the same
-/// cooldown memory the fetch path uses.
-pub(crate) fn maybe_pre_solve(daemon: &Arc<Daemon>, top_url: Option<&str>) {
-    let Some(url) = top_url else { return };
-    let Ok(parsed) = crate::fetch::guards::validate_url_basic(url) else {
-        return;
-    };
-    if rules_keep_browser_off(crate::rules::rules(), &parsed) {
-        return;
-    }
-    let Some(host) = parsed.host_str() else {
-        return;
-    };
-    let d = daemon.clone();
-    let host_str = host.to_string();
-    let path = parsed.path().to_string();
-    let url_str = url.to_string();
-    // One pre-solve at a time: the flag is taken BEFORE the spawn, so
-    // the daemon's slot always holds the live handle (owned, never
-    // detached) and a lost race skips the win without burning a task.
-    if daemon
-        .pre_solve_busy
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        return;
-    }
-    let handle = tokio::spawn(async move {
-        let _guard = PreSolveGuard(&d);
-        {
-            let state = d.state.lock().await;
-            if !matches!(
-                state.route_for(&host_str),
-                RouteDecision::SkipToSolve | RouteDecision::RecheckCold
-            ) {
-                return; // not a known wall: the search prewarm covers it
-            }
-        }
-        if crate::config::cfg().debug.ghost {
-            crate::diag!(
-                "[pre-solve] kicking background solve for {} ({})",
-                host_str,
-                url_str
-            );
-        }
-        let t0 = std::time::Instant::now();
-        // v4 E2: pre-solve on the host's persona wire, like the fetch
-        // paths — a default-wire pre-solve would render incoherently
-        // with the persona and thrash the pool slot against a
-        // persona-wire fetch.
-        let route = d.fetcher.route_for_fetch(&url_str);
-        let (mut wire, persona_al) = {
-            let s = d.state.lock().await;
-            let persona = s
-                .personas
-                .get(&host_str)
-                .filter(|p| p.quarantine_reason.is_none());
-            let language = persona
-                .map(|p| crate::profile::accept_language_with_persona(&host_str, &path, &p.locale));
-            (
-                persona.map(|p| p.ghost_wire()).unwrap_or_default(),
-                language,
-            )
-        };
-        wire.route = Some(route.clone());
-        let Ok(g) = d
-            .ghost_mgr
-            .acquire_for_wire(&d.profile, Some(host_str.as_str()), wire)
-            .await
-        else {
-            return;
-        };
-        let Ok(read) = d
-            .ghost_mgr
-            .read_document(g, &d.profile, &url_str, std::time::Duration::from_secs(20))
-            .await
-        else {
-            return;
-        };
-        let _guard = read.guard;
-        let page = read.page;
-        if page.outcome.is_wall()
-            || matches!(
-                crate::detect::walls::detect_dom_smart(page.html.as_bytes()),
-                crate::detect::walls::Verdict::Challenge(_)
-                    | crate::detect::walls::Verdict::Blocked
-            )
-        {
-            d.state.lock().await.record_wall_failed(&host_str);
-            return;
-        }
-        if page.outcome != ops::BrowserOutcome::Content
-            || crate::detect::walls::detect_dom_smart(page.html.as_bytes())
-                != crate::detect::walls::Verdict::ContentOk
-        {
-            return;
-        }
-        if !page.cookies.is_empty() {
-            // A pooled browser can predate a logout for one of its
-            // domains: a dead session must not ride back into the
-            // jar or the vault.
-            let cookies =
-                crate::ghost::cache::session_cookies_since(&page.cookies, _guard.launched_epoch);
-            d.fetcher.import_vault_cookies(&cookies).await;
-            crate::ghost::cache::store_session_cookies(&cookies);
-            // Honest replay_ok: only verified tier-1 replay earns
-            // warm routing.
-            let replay_ok = matches!(
-                d.fetcher.fetch_persona_on_route(&url_str, persona_al.as_deref(), Some(&route)).await,
-                Ok(o) if o.verdict == crate::detect::walls::Verdict::ContentOk
-            );
-            d.state.lock().await.record_solved(
-                &host_str,
-                &page.cookies,
-                page.vendor.as_deref(),
-                replay_ok,
-            );
-        }
-        if crate::config::cfg().debug.ghost {
-            crate::diag!(
-                "[pre-solve] done for {} in {}ms",
-                host_str,
-                t0.elapsed().as_millis()
-            );
-        }
-    });
-    if let Ok(mut slot) = daemon.pre_solve_task.lock() {
-        *slot = Some(handle);
-    }
-}
-
-/// RAII reset: the pre-solve flag clears when the task ends no
-/// matter how it exits.
-pub(super) struct PreSolveGuard<'a>(&'a Daemon);
-impl Drop for PreSolveGuard<'_> {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        self.0.pre_solve_busy.store(false, Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-mod pre_solve_tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[test]
-    fn a_tier_one_pin_keeps_the_pre_solve_off_the_browser() {
-        use crate::rules::{RuleSet, RuleTier, RulesSection, UrlRule};
-        let pin = |tier, tier_enforce| UrlRule {
-            tier: Some(tier),
-            tier_enforce,
-            ..UrlRule::default()
-        };
-        let mut section = RulesSection::default();
-        section
-            .url
-            .insert("enforced.example".into(), pin(RuleTier::One, true));
-        section
-            .url
-            .insert("advisory.example".into(), pin(RuleTier::One, false));
-        section
-            .url
-            .insert("browser.example".into(), pin(RuleTier::Two, false));
-        let rules = RuleSet::compile(&section).unwrap();
-        let url = |s: &str| url::Url::parse(s).unwrap();
-        assert!(rules_keep_browser_off(
-            &rules,
-            &url("https://www.enforced.example/a")
-        ));
-        assert!(rules_keep_browser_off(
-            &rules,
-            &url("https://advisory.example/a")
-        ));
-        // Negative: a tier "2" pin and an unmatched host leave it alone.
-        assert!(!rules_keep_browser_off(
-            &rules,
-            &url("https://browser.example/a")
-        ));
-        assert!(!rules_keep_browser_off(
-            &rules,
-            &url("https://other.example/a")
-        ));
-    }
-
-    // Native Chromium, owned proxies and nextest's per-process state only.
-    #[test]
-    #[ignore = "requires native Chromium"]
-    fn stealth_v3_pre_solve_replay_keeps_the_browser_route_after_concurrent_429() {
-        pre_solve_native_fixture("http://example.com/owned-solve");
-    }
-
-    #[test]
-    #[ignore = "requires native Chromium"]
-    fn stealth_v3_pre_solve_uses_the_host_persona_on_a_nondefault_port() {
-        pre_solve_native_fixture("http://example.com:8443/owned-solve");
-    }
-
-    fn pre_solve_native_fixture(document_url: &'static str) {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let mut config = crate::config::DonsetchConfig::default();
-                        config.browser.backend = crate::config::BrowserBackend::Headless;
-                        config.browser.cloak_auto_download = false;
-                        config.browser.route_probes = false;
-                        config.proxy.from_environment = false;
-                        config.proxy.fetch_rotate = true;
-                        config.fetch.allow_private_egress = true;
-                        crate::config::install(config).unwrap();
-                        let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                        let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                        let proxies = [&a, &b].map(|listener| {
-                            crate::transport::proxy::Proxy::parse(&format!(
-                                "http://{}", listener.local_addr().unwrap()
-                            )).unwrap()
-                        });
-                        let pool = Arc::new(EgressPool::new(proxies.to_vec()));
-                        pool.observe_rtt(&proxies[0].id(), Duration::from_millis(1));
-                        pool.observe_rtt(&proxies[1].id(), Duration::from_millis(2));
-                        crate::search::egress::install_global(Arc::clone(&pool));
-                        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                        let first_document = Arc::new(tokio::sync::Notify::new());
-                        let release_document = Arc::new(tokio::sync::Notify::new());
-                        let (stop, stopped) = tokio::sync::watch::channel(false);
-                        let mut servers = Vec::new();
-                        for (lane, listener) in [("A", a), ("B", b)] {
-                            let events = Arc::clone(&events);
-                            let first_document = Arc::clone(&first_document);
-                            let release_document = Arc::clone(&release_document);
-                            let mut stopped = stopped.clone();
-                            servers.push(tokio::spawn(async move {
-                                let mut handlers = tokio::task::JoinSet::new();
-                                loop {
-                                    tokio::select! {
-                                        _ = stopped.changed() => break,
-                                        accepted = listener.accept(), if handlers.len() < 16 => {
-                                            let (mut socket, _) = accepted.unwrap();
-                                            let events = Arc::clone(&events);
-                                            let first_document = Arc::clone(&first_document);
-                                            let release_document = Arc::clone(&release_document);
-                                            handlers.spawn(async move {
-                                                let mut head = Vec::new();
-                                                while !head.ends_with(b"\r\n\r\n") {
-                                                    assert!(head.len() < 16384);
-                                                    match tokio::time::timeout(Duration::from_secs(3), socket.read_u8()).await {
-                                                        Ok(Ok(byte)) => head.push(byte),
-                                                        _ if head.is_empty() => return,
-                                                        other => panic!("partial owned proxy request: {other:?}"),
-                                                    }
-                                                }
-                                                let request = String::from_utf8(head).unwrap();
-                                                let target = request.split_whitespace().nth(1).unwrap().to_string();
-                                                let document = target.ends_with("/owned-solve");
-                                                let burn = target.ends_with("/owned-burn");
-                                                let language_echo = url::Url::parse(&target).is_ok_and(|url| url.path() == "/owned-language");
-                                                let first = if document || burn || language_echo {
-                                                    let mut events = events.lock().unwrap();
-                                                    let first = document && !events.iter().any(|(_, url, _, _)| url == document_url);
-                                                    let cookie = request.lines().find(|line| line.to_ascii_lowercase().starts_with("cookie:")).unwrap_or("").to_string();
-                                                    let language = request.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("accept-language")).map(|(_, value)| value.trim().to_string())).unwrap_or_default();
-                                                    events.push((lane, target, cookie, language));
-                                                    first
-                                                } else { false };
-                                                if first {
-                                                    first_document.notify_one();
-                                                    release_document.notified().await;
-                                                }
-                                                let (status, body, cookie) = if document {
-                                                    (200, format!("<article><h1>Owned pre-solve</h1><p>{}</p></article>",
-                                                        "The browser and verified cookie replay must retain the original route through a concurrent rate limit. ".repeat(40)) + r#"<script>
-const report = (where, value) => fetch('/owned-language?where='+where+'&value='+encodeURIComponent(JSON.stringify(value)));
-const language = () => ({language:navigator.language,languages:navigator.languages,intl:Intl.DateTimeFormat().resolvedOptions().locale});
-report('main', language());
-const worker = new Worker(URL.createObjectURL(new Blob(['postMessage(({language:navigator.language,languages:navigator.languages,intl:Intl.DateTimeFormat().resolvedOptions().locale}))'], {type:'text/javascript'})));
-worker.onmessage = event => {report('worker', event.data);worker.terminate();};
-</script>"#,
-                                                        "Set-Cookie: cf_clearance=owned-clearance; Path=/; HttpOnly\r\n")
-                                                } else if language_echo {
-                                                    (204, String::new(), "")
-                                                } else if burn {
-                                                    (429, "<h1>Too many requests</h1>".into(), "")
-                                                } else {
-                                                    (502, String::new(), "")
-                                                };
-                                                let response = format!("HTTP/1.1 {status} Owned\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                                                let _ = socket.write_all(response.as_bytes()).await;
-                                            });
-                                        }
-                                        done = handlers.join_next(), if !handlers.is_empty() => { done.unwrap().unwrap(); }
-                                    }
-                                }
-                            }));
-                        }
-                        let mut daemon = Daemon::new().await.unwrap();
-                        daemon.fetcher = Arc::new(Fetcher::new(daemon.profile.clone()).unwrap().with_egress(Arc::clone(&pool)));
-                        daemon.state.lock().await.profiles.insert("example.com".into(), crate::ghost::cache::DomainProfile {
-                            needs_tier2: true,
-                            ..Default::default()
-                        });
-                        let mut persona = crate::persona::Persona::mint(
-                            "example.com", &crate::persona::PersonaCaps::from_profile(&daemon.profile),
-                            1, crate::ghost::cache::now());
-                        persona.locale = "fr-FR".into();
-                        daemon.state.lock().await.personas.insert("example.com".into(), persona);
-                        let daemon = Arc::new(daemon);
-                        maybe_pre_solve(&daemon, Some(document_url));
-                        tokio::time::timeout(Duration::from_secs(15), first_document.notified()).await.expect("known wall and persona must be found by host independently of the port");
-                        let burn = daemon.fetcher.fetch("http://example.com/owned-burn").await.unwrap();
-                        assert_eq!(burn.status, 429, "the concurrent request must really rate-limit");
-                        assert_eq!(pool.pick_fetch("example.com", true).unwrap().id, proxies[1].id(), "the actual 429 must burn A for the next independent call");
-                        release_document.notify_one();
-                        tokio::time::timeout(Duration::from_secs(15), async {
-                            while daemon.pre_solve_busy.load(std::sync::atomic::Ordering::SeqCst) {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        }).await.unwrap();
-                        tokio::time::timeout(Duration::from_secs(3), async {
-                            while events.lock().unwrap().iter().filter(|(_, url, _, _)| url::Url::parse(url).is_ok_and(|url| url.path() == "/owned-language")).count() < 2 {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        }).await.unwrap();
-                        daemon.ghost_mgr.shutdown().await;
-                        stop.send(true).unwrap();
-                        for server in servers { server.await.unwrap(); }
-                        assert!(daemon.state.lock().await.profiles["example.com"].replay_ok);
-                        let events = events.lock().unwrap();
-                        let documents: Vec<_> = events.iter().filter(|(_, url, _, _)| url.ends_with("/owned-solve")).collect();
-                        assert_eq!(documents.len(), 2, "one native read and one verified HTTP replay: {events:?}");
-                        assert!(documents.iter().all(|(_, url, _, _)| url == document_url), "original authority and port survive browser and replay: {events:?}");
-                        assert!(documents.iter().all(|(lane, _, _, _)| *lane == "A"), "replay must keep the browser's selected route: {events:?}");
-                        assert!(documents[0].2.is_empty(), "fresh native profile has no fixture cookie");
-                        assert!(documents[1].2.contains("cf_clearance=owned-clearance"), "HTTP replay must actually carry the exported cookie: {events:?}");
-                        assert!(documents[0].3.starts_with("fr-FR"), "native read must use the persona locale: {events:?}");
-                        assert_eq!(documents[0].3, documents[1].3, "browser and replay must keep the full preference list: {events:?}");
-                        assert_eq!(documents[1].3, crate::profile::accept_language_with_persona("example.com", "/owned-solve", "fr-FR"), "replay must retain the persona language: {events:?}");
-                        let echoes: Vec<_> = events.iter().filter(|(_, url, _, _)| url::Url::parse(url).is_ok_and(|url| url.path() == "/owned-language")).map(|(lane, target, _, _)| {
-                            assert_eq!(*lane, "A", "native language beacons retain the document route");
-                            let url = url::Url::parse(target).unwrap();
-                            let payload = url.query_pairs().find(|(name, _)| name == "value").unwrap().1.into_owned();
-                            serde_json::from_str::<Value>(&payload).unwrap()
-                        }).collect();
-                        assert_eq!(echoes.len(), 2, "actual main-frame and worker observations");
-                        for echo in &echoes {
-                            assert_eq!(echo["language"], "fr-FR", "{echoes:?}");
-                            assert_eq!(echo["languages"][0], "fr-FR", "{echoes:?}");
-                            // Chromium's French UI/ICU bundle is `fr`; it
-                            // need not retain the regional preference tag.
-                            assert_eq!(echo["intl"].as_str().unwrap().split('-').next(), Some("fr"), "{echoes:?}");
-                        }
-                    });
-            }).unwrap().join().unwrap();
-    }
-}
-
-#[cfg(test)]
-mod crawl_route_tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn stealth_v3_expired_browser_handoff_cannot_return_cached_content() {
-        let profile = BrowserProfile::host_default();
-        let route = crate::transport::request_route::RequestRoute::direct();
-        let wire = crate::ghost::GhostWire {
-            route: Some(route.clone()),
-            ..Default::default()
-        };
-        let context = crate::ghost::cache::render_context(&profile, &wire, None);
-        let url = "https://owned.example/expired";
-        let mut state = GhostState::default();
-        state.record_render_document(
-            &crate::ghost::document::Document {
-                url: url.into(),
-                generation: 7,
-                status: Some(201),
-                ..Default::default()
-            },
-            "<article><h1>Owned cached article</h1><p>Useful cached content.</p></article>",
-            &context,
-        );
-        assert!(state.render_for_context(url, &context).is_some());
-        let manager = GhostManager::new().await;
-        let hook = make_ghost_hook(
-            Arc::clone(&manager),
-            profile.clone(),
-            Arc::new(Fetcher::new(profile).unwrap()),
-            Arc::new(tokio::sync::Mutex::new(state)),
-            false,
-        );
-        let result = hook(crate::crawl::GhostRequest {
-            url: url.into(),
-            route,
-            deadline: std::time::Instant::now() - Duration::from_secs(1),
-        })
-        .await;
-        manager.shutdown().await;
-        assert!(matches!(result, Err(ref reason) if reason == "browser handoff deadline exceeded"));
-    }
-
-    #[test]
-    #[ignore = "requires native Chromium"]
-    fn stealth_v3_native_crawl_keeps_its_selected_http_lane() {
-        native_crawl_fixture(false, Duration::from_secs(45));
-    }
-
-    #[test]
-    #[ignore = "requires native Chromium"]
-    fn stealth_v3_native_crawl_recovers_a_wall_with_a_short_budget() {
-        native_crawl_fixture(false, Duration::from_secs(5));
-    }
-
-    #[test]
-    #[ignore = "requires native Chromium"]
-    fn stealth_v3_native_crawl_recovers_a_thin_shell_with_a_short_budget() {
-        native_crawl_fixture(true, Duration::from_secs(5));
-    }
-
-    fn native_crawl_fixture(thin: bool, deadline: Duration) {
-        std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                let mut config = crate::config::DonsetchConfig::default();
-                config.browser.backend = crate::config::BrowserBackend::Headless;
-                config.browser.cloak_auto_download = false;
-                config.browser.route_probes = false;
-                config.proxy.from_environment = false;
-                config.proxy.fetch_rotate = false;
-                config.fetch.allow_private_egress = true;
-                config.fetch.shadow_fetch = crate::config::ShadowFetch::Never;
-                crate::config::install(config).unwrap();
-                let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let url = format!("http://{}/owned-crawl", origin.local_addr().unwrap());
-                let proxy = (crate::transport::proxy::Proxy::parse(&format!("http://{}",proxy.local_addr().unwrap())).unwrap(), proxy);
-                let pool = Arc::new(EgressPool::new(vec![proxy.0.clone()]));
-                let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let (stop, stopped) = tokio::sync::watch::channel(false);
-                let mut servers = Vec::new();
-                for (lane, listener) in [("DIRECT", origin), ("A", proxy.1)] {
-                    let events = Arc::clone(&events);
-                    let mut stopped = stopped.clone();
-                    servers.push(tokio::spawn(async move {
-                        let mut handlers = tokio::task::JoinSet::new();
-                        loop {
-                            tokio::select! {
-                                _ = stopped.changed() => break,
-                                accepted = listener.accept(), if handlers.len() < 16 => {
-                                    let (mut socket, _) = accepted.unwrap();
-                                    let events = Arc::clone(&events);
-                                    handlers.spawn(async move {
-                                        let mut head = Vec::new();
-                                        while !head.ends_with(b"\r\n\r\n") {
-                                            assert!(head.len() < 16384);
-                                            match tokio::time::timeout(Duration::from_secs(3),socket.read_u8()).await {
-                                                Ok(Ok(byte)) => head.push(byte),
-                                                _ if head.is_empty() => return,
-                                                other => panic!("partial owned crawl request: {other:?}"),
-                                            }
-                                        }
-                                        let head = String::from_utf8(head).unwrap();
-                                        let target = head.split_whitespace().nth(1).unwrap();
-                                        let document = target.ends_with("/owned-crawl");
-                                        let first = if document {
-                                            let mut events = events.lock().unwrap();
-                                            let first = events.is_empty();
-                                            events.push((lane, target.to_string()));
-                                            first
-                                        } else { false };
-                                        let (status, body) = if document && first && lane == "A" && thin {
-                                            (200, format!("<html><body><div id='app'></div><script>{}</script></body></html>", "/* owned shell */".repeat(400)))
-                                        } else if document && first && lane == "A" {
-                                            (403, "<html><body><h1>Access denied</h1></body></html>".into())
-                                        } else if document {
-                                            (201, format!("<article><h1>Owned crawl route {lane}</h1><p>{}</p></article>",
-                                                "Useful research content from the selected route must survive the actual HTTP to native browser handoff. ".repeat(45)))
-                                        } else { (502, String::new()) };
-                                        let response = format!("HTTP/1.1 {status} Owned\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                                        let _ = socket.write_all(response.as_bytes()).await;
-                                    });
-                                }
-                                done = handlers.join_next(), if !handlers.is_empty() => { done.unwrap().unwrap(); }
-                            }
-                        }
-                    }));
-                }
-                let daemon = Daemon::new().await.unwrap();
-                let (crawler, governor) = crate::crawl::real::build(
-                    Arc::clone(&daemon.fetcher),
-                    pool,
-                    Some(Arc::clone(&daemon.state)),
-                );
-                // Only the owned A lane is currently ready; fetch's pool opt-in
-                // remains off. The crawl's independent lane choice must travel.
-                for _ in 0..8 { governor.on_error("127.0.0.1", "direct"); }
-                assert_eq!(governor.best_lane("127.0.0.1").unwrap().id,proxy.0.id());
-                let crawler = crawler.with_ghost(make_ghost_hook(
-                    Arc::clone(&daemon.ghost_mgr),daemon.profile.clone(),Arc::clone(&daemon.fetcher),Arc::clone(&daemon.state),true));
-                let started = std::time::Instant::now();
-                let result = crawler.crawl(&url,crate::crawl::CrawlOptions {
-                    mode:crate::crawl::CrawlMode::Content,respect_robots:false,max_pages:1,max_depth:0,
-                    deadline,..Default::default()
-                },None).await.unwrap();
-                assert!(started.elapsed() < deadline, "useful native content must arrive inside the original budget");
-                daemon.ghost_mgr.shutdown().await;
-                stop.send(true).unwrap();
-                for server in servers { server.await.unwrap(); }
-                let events = events.lock().unwrap();
-                assert_eq!(result.pages.len(),1,"real HTTP denial must recover useful native content: {:?}",result.skipped);
-                assert_eq!(events.len(),2,"one actual HTTP read and one native read: {events:?}");
-                assert!(events.iter().all(|(lane,_)| *lane=="A"),"native recovery must retain the crawl's selected lane: {events:?}");
-                assert!(result.pages[0].markdown.contains("Owned crawl route A"));
-            });
-        }).unwrap().join().unwrap();
-    }
 }
 
 #[cfg(test)]
@@ -1201,15 +905,20 @@ mod search_output_contract_tests {
                 sources: vec![("bing".into(), 0)],
                 score: 0.9,
                 published: None,
+                families: 0,
+                from_page: false,
+                tier: 0,
             }],
-            weak: false,
             intent: Intent::Web,
             report: Vec::new(),
             cached: false,
+            quality: Default::default(),
+            cache_age: None,
             elapsed: Duration::ZERO,
             provider: None,
             reranked: false,
             instant: None,
+            requests: None,
             stage_ms: Vec::new(),
         };
         let result = render_search_outcome(&cli, &output, 1).await;
@@ -1256,23 +965,27 @@ mod search_output_contract_tests {
         use crate::search::{EngineReport, render_compact_markdown, render_markdown};
         let mut output = SearchOutcome {
             results: Vec::new(),
-            weak: true,
             intent: Intent::Web,
             report: Vec::new(),
             cached: false,
+            quality: Default::default(),
+            cache_age: None,
             elapsed: Duration::ZERO,
             provider: None,
             reranked: false,
             instant: None,
+            requests: None,
             stage_ms: Vec::new(),
         };
         let report = |engine: &str, status: &str| EngineReport {
+            cache_age_ms: None,
             engine: engine.into(),
             status: status.into(),
             profile: None,
             hits: 0,
             ms: 0,
             egress: "direct".into(),
+            requests: 0,
         };
         output.report = vec![
             report("bing", "ok"),
@@ -1280,25 +993,56 @@ mod search_output_contract_tests {
             report("bing", "pacing-timeout"),
             report("ddg", "blocked:403"),
         ];
-        assert_eq!(search_model_meta(&output, &[])["failed_engines"], 1);
+        // One state per source, whatever its retries: bing answered (a
+        // successful attempt outlives its retries), ddg did not.
+        // `status` is the raw outcome a 5.1 parser reads; `state` is the
+        // census word beside it.
+        let sources = search_model_meta(&output, &[], 5)["sources"].clone();
+        assert_eq!(sources[0]["id"], "bing");
+        assert_eq!(sources[0]["status"], "ok");
+        assert_eq!(sources[0]["state"], "answered");
+        assert_eq!(sources[1]["id"], "ddg");
+        assert_eq!(sources[1]["status"], "403");
+        assert_eq!(sources[1]["state"], "failed");
         let compact = render_compact_markdown(&output, "Results", None, &[]);
-        assert!(compact.contains("1/2 backends available"), "{compact}");
+        assert!(
+            compact.contains("sources: bing 0 · ddg — failed"),
+            "{compact}"
+        );
         let full = render_markdown(&output, "query", None, &[]);
-        assert!(full.contains("1/2 engines ok (ddg: blocked:403)"), "{full}");
-        // A successful recovery or a cached provider remains available.
+        assert!(full.contains("sources: bing 0 · ddg — failed"), "{full}");
+        // A cached provider answer is still an answer, not a failure.
         output.report = vec![report("bing", "blocked:429"), report("bing", "cached")];
-        assert!(search_model_meta(&output, &[]).get("degraded").is_none());
-        assert!(!render_compact_markdown(&output, "Results", None, &[]).contains("Degraded"));
-        assert!(!render_markdown(&output, "query", None, &[]).contains("degraded"));
+        let cached = search_model_meta(&output, &[], 5)["sources"][0].clone();
+        assert_eq!(cached["status"], "cached", "a cached answer is an answer");
+        assert_eq!(cached["state"], "answered", "a cached answer is an answer");
         output.report = vec![
             report("bing", "blocked:429"),
             report("bing", "pacing-timeout"),
         ];
-        assert_eq!(search_model_meta(&output, &[])["failed_engines"], 1);
-        assert!(
-            render_compact_markdown(&output, "Results", None, &[])
-                .contains("0/1 backends available")
-        );
+        let refused = search_model_meta(&output, &[], 5)["sources"][0].clone();
+        assert_eq!(refused["status"], "429");
+        assert_eq!(refused["state"], "failed");
+        // A published rate limit rests the source; it did not fail.
+        output.report = vec![report("stackexchange", "rate-limited:3219")];
+        let rested = search_model_meta(&output, &[], 5)["sources"][0].clone();
+        assert_eq!(rested["status"], "rate-limited:3219");
+        assert_eq!(rested["state"], "rested");
+        // A source the plan never asked is in the machine census but not in the
+        // footer the model reads; resting sources are counted there, not named.
+        output.report = vec![
+            report("bing", "ok"),
+            report("google", "not-asked"),
+            report("mojeek", "rested:120"),
+            report("yahoo", "rested"),
+        ];
+        let sources = search_model_meta(&output, &[], 5)["sources"].clone();
+        assert_eq!(sources[1]["state"], "not asked");
+        assert_eq!(sources[2]["state"], "rested");
+        let compact = render_compact_markdown(&output, "Results", None, &[]);
+        assert!(compact.contains("sources: bing 0 · 2 resting"), "{compact}");
+        assert!(!compact.contains("google"), "{compact}");
+        assert!(!compact.contains("mojeek"), "{compact}");
     }
 
     #[test]
@@ -1311,18 +1055,33 @@ mod search_output_contract_tests {
                 sources: vec![("bing".into(), 0)],
                 score: 0.9,
                 published: None,
+                families: 0,
+                from_page: false,
+                tier: 0,
             }],
-            weak: false,
             intent: Intent::Web,
             report: Vec::new(),
             cached: false,
+            quality: Default::default(),
+            cache_age: None,
             elapsed: Duration::from_millis(10),
             provider: None,
             reranked: true,
             instant: None,
+            requests: None,
             stage_ms: Vec::new(),
         };
-        let state = search_model_meta(&output, &["S1".into()]);
+        let state = search_model_meta(&output, &["S1".into()], 5);
+        assert_eq!(state["underfilled"], true);
+        let single = search_model_meta(&output, &[], 1);
+        assert_eq!(single["underfilled"], false);
+        assert_eq!(single["requested_results"], 1);
+        assert!(
+            !single["next_action"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("thin answer")
+        );
         assert_eq!(state["results"][0]["rank"], 1);
         assert_eq!(state["results"][0]["handle"], "S1");
         // The markdown shows title, host and the S-handle : never the
@@ -1340,5 +1099,161 @@ mod search_output_contract_tests {
         assert_eq!(debug["results"][0]["title"], "Visible in markdown");
         assert_eq!(debug["results"][0]["url"], "https://example.com/answer");
         assert_eq!(debug["results"][0]["snippet"], "Evidence belongs to text");
+        // #472: model metadata and debug metadata agree on `provider`.
+        assert_eq!(state["provider"], "keyless");
+        assert_eq!(debug["provider"], "keyless");
+    }
+
+    #[test]
+    fn issue_472_explicit_lang_byok_bypass_is_named_and_fallback_respects_lang() {
+        use super::{byok_fallback_allowed, fold_byok_census};
+
+        let mut report = vec![crate::search::EngineReport {
+            cache_age_ms: None,
+            engine: "bing".into(),
+            profile: None,
+            status: "ok".into(),
+            hits: 5,
+            ms: 400,
+            egress: "direct".into(),
+            requests: 1,
+        }];
+        // Regression: BYOK-first skipped because of explicit `lang` surfaces in
+        // both the JSON `sources` census (`state: "not asked"`) and the
+        // Markdown census line.
+        fold_byok_census(&mut report, None, true);
+        let states = crate::search::source_states(&report);
+        let byok = states
+            .iter()
+            .find(|s| s.id == "byok")
+            .expect("byok entry must appear in sources");
+        assert_eq!(byok.status, "skipped: explicit lang");
+        assert_eq!(byok.state, "not asked");
+        let md_census = crate::search::census(&report);
+        assert!(
+            md_census.contains("byok — skipped: explicit lang"),
+            "markdown census must disclose bypass: {md_census}"
+        );
+
+        // Negative: unconfigured BYOK emits no `byok` entry.
+        let mut unconfigured = vec![report[1].clone()];
+        fold_byok_census(&mut unconfigured, None, false);
+        assert!(!unconfigured.iter().any(|r| r.engine == "byok"));
+
+        // Regression + negative for local-first last-resort BYOK fallback:
+        // allowed without explicit lang, forbidden when explicit lang is set.
+        assert!(byok_fallback_allowed(true, true, false));
+        assert!(!byok_fallback_allowed(true, true, true));
+        assert!(!byok_fallback_allowed(false, true, false));
+        assert!(!byok_fallback_allowed(true, false, false));
+    }
+
+    #[test]
+    fn issue_477_search_failure_receipt_preserves_byok_census_across_all_modes() {
+        use super::{ByokFailureState, finalize_local_search_failure};
+        use crate::mcp::server::errors::search_error;
+
+        let local_err = "http: search: all engines failed : bing:net, ddg:net";
+
+        // Case A/D: unconfigured BYOK keeps the clean unconfigured envelope and
+        // recommends `donsetch keys add`.
+        let uncfg = finalize_local_search_failure(local_err, false, true, None);
+        assert_eq!(uncfg.byok, ByokFailureState::Unconfigured);
+        let uncfg_v = search_error("q", &uncfg.cause, &uncfg.byok, uncfg.kind);
+        let uncfg_sc = &uncfg_v["structuredContent"];
+        assert!(uncfg_sc.get("sources").is_none());
+        assert_eq!(uncfg_sc["escalation"].as_array().unwrap().len(), 1);
+        assert!(
+            uncfg_sc["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
+
+        // Cases B & C: configured BYOK (both BYOK-first and local-first) skipped
+        // by explicit `lang` emits the documented `sources` census record,
+        // names the skip in `cause` and `escalation`, and NEVER asks to add a key.
+        let skipped = finalize_local_search_failure(local_err, true, true, None);
+        assert_eq!(skipped.byok, ByokFailureState::SkippedExplicitLang);
+        assert!(skipped.cause.contains("byok skipped: explicit lang"));
+        let skip_v = search_error("q", &skipped.cause, &skipped.byok, skipped.kind);
+        let skip_sc = &skip_v["structuredContent"];
+        assert_eq!(skip_sc["sources"][0]["id"], "byok");
+        assert_eq!(skip_sc["sources"][0]["status"], "skipped: explicit lang");
+        assert_eq!(skip_sc["sources"][0]["state"], "not asked");
+        assert_eq!(skip_sc["escalation"].as_array().unwrap().len(), 2);
+        assert_eq!(skip_sc["escalation"][1]["stage"], "byok");
+        assert_eq!(skip_sc["escalation"][1]["outcome"], "skipped");
+        assert!(
+            !skip_sc["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add"),
+            "configured key must not tell caller to add a key: {}",
+            skip_sc["next_action"]
+        );
+
+        // Case E: BYOK-first provider attempted and failed, then local failed.
+        let byok_err = "all keys exhausted: tavily: network: error sending request".to_string();
+        let failed_first =
+            finalize_local_search_failure(local_err, true, false, Some(byok_err.clone()));
+        assert_eq!(
+            failed_first.byok,
+            ByokFailureState::Failed {
+                detail: byok_err.clone(),
+                tried_first: true,
+            }
+        );
+        assert!(
+            failed_first
+                .cause
+                .contains("byok (all keys exhausted: tavily")
+        );
+        assert!(failed_first.cause.contains("local ("));
+        let fail_e = search_error(
+            "q",
+            &failed_first.cause,
+            &failed_first.byok,
+            failed_first.kind,
+        );
+        let sc_e = &fail_e["structuredContent"];
+        assert_eq!(sc_e["sources"][0]["id"], "byok");
+        assert_eq!(sc_e["sources"][0]["state"], "failed");
+        assert!(
+            sc_e["sources"][0]["status"]
+                .as_str()
+                .unwrap()
+                .contains("tavily")
+        );
+        assert_eq!(sc_e["escalation"][0]["stage"], "byok");
+        assert_eq!(sc_e["escalation"][1]["stage"], "search");
+        assert!(
+            !sc_e["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
+
+        // Case F: local-first failed, then BYOK fallback attempted and failed.
+        let fail_f = search_error(
+            "q",
+            &format!("local ({local_err}); byok ({byok_err})"),
+            &ByokFailureState::Failed {
+                detail: byok_err,
+                tried_first: false,
+            },
+            "transient",
+        );
+        let sc_f = &fail_f["structuredContent"];
+        assert_eq!(sc_f["sources"][0]["id"], "byok");
+        assert_eq!(sc_f["sources"][0]["state"], "failed");
+        assert_eq!(sc_f["escalation"][0]["stage"], "search");
+        assert_eq!(sc_f["escalation"][1]["stage"], "byok");
+        assert!(
+            !sc_f["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
     }
 }

@@ -1,0 +1,259 @@
+//! Persisted learning boundaries use the actual library's disk writes, not
+//! the unit build's no-op save. Depends on nextest's per-test process sandbox.
+
+use donsetch::state::{GhostState, now};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const HOST: &str = "boundary.example";
+
+fn copied_state(seed: &Value) -> (GhostState, PathBuf, Vec<u8>) {
+    let root = crate::sandbox();
+    assert!(!donsetch::config::cfg().state.no_disk_state);
+    let bytes = serde_json::to_vec(seed).unwrap();
+    let original = root.join("boundary-original.json");
+    std::fs::write(&original, &bytes).unwrap();
+    std::fs::copy(&original, root.join("ghost-state.json")).unwrap();
+    (GhostState::load(), original, bytes)
+}
+
+#[test]
+fn persisted_observation_counters_saturate_without_losing_the_observation() {
+    type Operation = (&'static str, fn(&mut GhostState), &'static [&'static str]);
+    let operations: &[Operation] = &[
+        ("fetch", |s| s.record_fetch(HOST), &["fetch_count"]),
+        (
+            "cold-ok",
+            |s| s.record_cold_ok(HOST),
+            &["fetch_count", "t1_samples"],
+        ),
+        (
+            "cold-wall",
+            |s| s.record_cold_walled(HOST, Some("owned")),
+            &["fetch_count", "walled_count", "t1_samples"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut reached = 0;
+    for (name, operation, counters) in operations {
+        for field in *counters {
+            let mut seed = json!({"version": 3, "profiles": {HOST: {}}});
+            seed["profiles"][HOST][*field] = json!(u32::MAX - 1);
+            let (mut state, original, bytes) = copied_state(&seed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                operation(&mut state);
+                let first: Value = serde_json::to_value(GhostState::load()).unwrap();
+                assert_eq!(first["profiles"][HOST][*field], json!(u32::MAX));
+                operation(&mut state);
+                let saved: Value = serde_json::to_value(GhostState::load()).unwrap();
+                assert_eq!(saved["profiles"][HOST][*field], json!(u32::MAX));
+                // A saturated count must not suppress the observation or save.
+                let p = &saved["profiles"][HOST];
+                assert!(p["last_cold_check"].as_u64().unwrap() > 0);
+            }));
+            reached += 1;
+            assert_eq!(std::fs::read(original).unwrap(), bytes, "seed changed");
+            if result.is_err() {
+                failures.push(format!("{name}/{field}"));
+            }
+        }
+    }
+    assert_eq!(reached, 6);
+    assert!(
+        failures.is_empty(),
+        "persisted counter failures: {failures:?}"
+    );
+}
+
+#[test]
+fn persisted_future_browser_backoff_does_not_create_an_immortal_lock() {
+    for future in [now() + 86_400 * 30, u64::MAX] {
+        let seed = json!({"version": 3, "profiles": {HOST: {
+            "browser": {
+                "fail_streak": 2,
+                "last_fail": future,
+                "tightened_until": future,
+                "tightened_reason": "rate limited (429) on this IP"
+            }
+        }}});
+        let (state, original, bytes) = copied_state(&seed);
+        let mem = state.browser_memory(HOST);
+        assert!(!mem.exhausted(now()));
+        assert!(mem.ip_cooldown(now()).is_none());
+        assert_eq!(state.route_stats().3, 0);
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn persisted_future_wall_failure_does_not_create_an_immortal_cooldown() {
+    for future in [now() + 3600, u64::MAX] {
+        let seed = json!({"version": 3, "profiles": {HOST: {
+            "wall_fail_streak": 2, "last_wall_fail": future
+        }}});
+        let (mut state, original, bytes) = copied_state(&seed);
+        assert_eq!(state.route_stats().3, 0);
+        state.record_cold_walled(HOST, Some("owned"));
+        assert_eq!(GhostState::load().route_stats().3, 1);
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn persisted_future_network_failure_is_not_recent_evidence() {
+    let seed = json!({"version": 3, "profiles": {HOST: {"failures": [
+        [now() + 3600, "network"], [u64::MAX, "network"],
+        [now(), "network"], [now() - 601, "network"], [now(), "block"]
+    ]}}});
+    let (state, original, bytes) = copied_state(&seed);
+    assert_eq!(state.recent_network_failures(HOST), 1);
+    assert_eq!(state.recent_host_pressure(HOST), 1);
+    assert_eq!(std::fs::read(original).unwrap(), bytes);
+}
+
+#[test]
+fn persisted_legacy_v4_fields_load_cleanly_without_error() {
+    let seed = json!({"version": 3, "profiles": {HOST: {
+        "needs_tier2": true,
+        "fetch_count": 4,
+        "cookies": [{"name": "cf_clearance", "value": "owned", "domain": HOST}],
+        "replay_ok": true,
+        "observed_lifetime": 300,
+        "warm_ok_count": 2
+    }}});
+    let (state, original, bytes) = copied_state(&seed);
+    assert_eq!(state.profiles[HOST].fetch_count, 4);
+    assert!(state.profiles[HOST].needs_tier2);
+    assert_eq!(std::fs::read(original).unwrap(), bytes);
+}
+
+#[test]
+fn persisted_future_cold_check_is_due_for_probe_with_stale_hosts() {
+    let n = now();
+    let seed = json!({"version": 3, "profiles": {
+        HOST: {"needs_tier2": true, "last_cold_check": u64::MAX},
+        "stale.example": {"needs_tier2": true, "last_cold_check": n - 30_000},
+        "fresh.example": {"needs_tier2": true, "last_cold_check": n},
+        "easy.example": {"last_cold_check": u64::MAX}
+    }});
+    let (state, original, bytes) = copied_state(&seed);
+    assert_eq!(state.probe_candidates(20_000, 2), [HOST, "stale.example"]);
+    assert_eq!(state.probe_candidates(20_000, 1), [HOST]);
+    assert_eq!(std::fs::read(original).unwrap(), bytes);
+}
+
+#[test]
+fn persisted_save_reports_io_failure_and_recovers() {
+    const CHILD: &str = "DONSETCH_TEST_STATE_IO_CHILD";
+    let root = crate::sandbox();
+    let path = root.join("ghost-state.json");
+    let tmp = root.join("ghost-state.json.tmp");
+    let displaced = root.with_extension("displaced");
+    if let Ok(fault) = std::env::var(CHILD) {
+        let mut state = GhostState::load();
+        assert_eq!(state.profiles[HOST].fetch_count, 7);
+        match fault.as_str() {
+            "mkdir" => {
+                std::fs::rename(&root, &displaced).unwrap();
+                std::fs::write(&root, "owned directory blocker").unwrap();
+            }
+            "open" => {
+                // Match the writer's per-process tmp name: the fault
+                // must poison the path the SAVE will actually use.
+                let tmp = root.join(format!("ghost-state.json.{}.tmp", std::process::id()));
+                std::fs::create_dir(&tmp).unwrap();
+            }
+            "rename" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            #[cfg(unix)]
+            "write" => {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // Limit only this owned child. Its stderr/stdout are pipes;
+                // the real temporary state write fails with EFBIG.
+                unsafe {
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+                    limit.rlim_cur = 0;
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                }
+            }
+            "healthy" => {}
+            other => panic!("unknown owned I/O fault: {other}"),
+        }
+        state.record_fetch(HOST);
+        assert_eq!(state.profiles[HOST].fetch_count, 8);
+        println!("ACTUAL OBSERVATION AND SAVE REACHED");
+        return;
+    }
+
+    let run_child = |fault| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "state_boundaries::persisted_save_reports_io_failure_and_recovers",
+                "--nocapture",
+            ])
+            .env(CHILD, fault)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "owned child: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ACTUAL OBSERVATION AND SAVE REACHED")
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let faults = [
+        "mkdir",
+        "open",
+        "rename",
+        #[cfg(unix)]
+        "write",
+    ];
+    let mut unreported = Vec::new();
+    for fault in faults {
+        let seed = json!({"version": 3, "profiles": {HOST: {
+            "fetch_count": 7, "session_cookies": [{
+                "name": "session", "value": "OWNED-SECRET-NEVER-LOG", "domain": HOST
+            }]
+        }}});
+        let (_, original, bytes) = copied_state(&seed);
+        let stderr = run_child(fault);
+        assert!(!stderr.contains("OWNED-SECRET-NEVER-LOG"));
+        if !stderr.contains("[state] cookie vault persist failed:") {
+            unreported.push(fault);
+        }
+        match fault {
+            "mkdir" => {
+                assert_eq!(
+                    std::fs::read(displaced.join("ghost-state.json")).unwrap(),
+                    bytes
+                );
+                std::fs::remove_file(&root).unwrap();
+                std::fs::rename(&displaced, &root).unwrap();
+            }
+            "rename" => {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::copy(&original, &path).unwrap();
+            }
+            _ => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+        }
+        if tmp.is_dir() {
+            std::fs::remove_dir(&tmp).unwrap();
+        } else if tmp.exists() {
+            std::fs::remove_file(&tmp).unwrap();
+        }
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+        let stderr = run_child("healthy");
+        assert!(!stderr.contains("cookie vault persist failed"), "{stderr}");
+        assert_eq!(GhostState::load().profiles[HOST].fetch_count, 8);
+    }
+    assert!(
+        unreported.is_empty(),
+        "silent persistence failures: {unreported:?}"
+    );
+}

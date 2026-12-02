@@ -36,6 +36,12 @@ fn parse_provider(input: &str) -> String {
 }
 
 pub async fn run(args: &[String]) {
+    // Asking for help on any subcommand (e.g. `keys clear --help`) MUST print
+    // help and return — never execute a destructive action.
+    if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+        help();
+        return;
+    }
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("help");
 
     // `keys add` is the only subcommand with flags (`keys add plugin <name>
@@ -544,6 +550,30 @@ fn cmd_list() {
     render_list(&cfg);
 
     let pc = PluginConfig::load();
+    if let Some(sx_url) = crate::search::byok::searxng::configured_url() {
+        let masked = crate::config::mask_url_credentials(&sx_url);
+        let is_default = cfg.default == "searxng"
+            || (cfg.default.is_empty() && !cfg.has_search_providers() && !pc.is_configured());
+        println!("  {} {}", dim(""), bold("Direct HTTP Search (SearXNG)"));
+        println!();
+        let marker = if is_default {
+            green("\u{25C6}")
+        } else {
+            dim("\u{25C7}")
+        };
+        let label = if is_default {
+            format!("{marker} {} {}", bold("searxng"), dim("(default)"))
+        } else {
+            format!("{marker} searxng")
+        };
+        println!("  {label}");
+        println!(
+            "    {} {}  (search.searxng_url)",
+            green("\u{2713}"),
+            dim(&masked)
+        );
+        println!();
+    }
     if !pc.is_configured() {
         return;
     }
@@ -622,10 +652,13 @@ fn cmd_default(args: &[String]) {
         std::process::exit(1);
     }
 
+    let searxng_configured = crate::search::byok::searxng::configured_url().is_some();
+
     // "local" bypasses the is_configured() check : you can set
     // local as default even with keys configured (to test local
     // search without removing keys), or with no keys (no-op).
     if provider != "local"
+        && !(provider == "searxng" && searxng_configured)
         && !cfg.is_configured()
         && !PROVIDERS.contains(&provider.as_str())
         && !PluginConfig::load().is_registered(&provider)
@@ -637,9 +670,12 @@ fn cmd_default(args: &[String]) {
     if cfg.set_default(&provider) {
         cfg.save();
         if provider == "local" {
-            if cfg.is_configured() {
+            if cfg.has_search_providers()
+                || PluginConfig::load().is_configured()
+                || searxng_configured
+            {
                 println!(
-                    "  {} default set to {} : local search first, BYOK fallback",
+                    "  {} default set to {} : local search first, configured provider fallback",
                     green("\u{2713}"),
                     bold("local")
                 );
@@ -657,6 +693,14 @@ fn cmd_default(args: &[String]) {
                 bold(&provider)
             );
         }
+    } else if provider == "searxng" && searxng_configured {
+        cfg.default = "searxng".to_string();
+        cfg.save();
+        println!(
+            "  {} default search provider set to {} (search.searxng_url)",
+            green("\u{2713}"),
+            bold("searxng")
+        );
     } else if PluginConfig::load().is_registered(&provider) {
         // Plugin default: plugins live in a separate store, so
         // set the shared default field directly.
@@ -835,9 +879,9 @@ fn cmd_clear() {
 /// Usage text, shared by `donsetch keys --help`, `donsetch help keys`
 /// and the bare `donsetch keys`.
 pub fn help() {
-    println!(
-        "{}",
-        bold("donsetch keys : BYOK search provider management")
+    super::print_header(
+        &format!("{DISPLAY_NAME} Keys"),
+        "BYOK search & solver provider vault",
     );
     println!();
     println!("  {}", bold("Commands:"));
@@ -913,7 +957,7 @@ pub fn help() {
     println!();
     println!("  {}", bold("Fallback:"));
     println!("    If all providers are exhausted, {DISPLAY_NAME} falls back");
-    println!("    to the local keyless 5-engine search system.");
+    println!("    to the local keyless search.");
     println!();
     println!("  {}", bold("Plugins (for unsupported providers):"));
     println!("    If the platform you have a key for is not natively");
@@ -925,4 +969,13 @@ pub fn help() {
         dim("donsetch keys add plugin myprovider --cmd 'python3 ~/adapter.py' --test")
     );
     println!("    Any language works: shell, python, a compiled binary.");
+    println!();
+    super::print_nav(&[
+        (
+            "donsetch settings providers",
+            "interactive key & plugin TUI",
+        ),
+        ("donsetch keys list", "inspect provider vault"),
+        ("donsetch status", "active routing summary"),
+    ]);
 }

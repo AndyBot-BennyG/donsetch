@@ -5,13 +5,17 @@
 use std::collections::HashMap;
 
 use super::engines::Hit;
-use super::intent::{self, Intent};
+use super::families::Families;
+use super::intent::Intent;
 
+/// How fast a result's mass falls with rank. Measured insensitive: k from 5 to
+/// 300 moved hit@1 by less than one query on the 40-query set, so the standard
+/// value stays.
 const RRF_K: f64 = 60.0;
+/// Each independent family beyond the first that returns a URL lifts it by this
+/// fraction. Agreement between different indexes is the one signal here that
+/// text matching cannot fake.
 const CONSENSUS_MULT: f64 = 0.5;
-const BM25_WEIGHT: f64 = 0.3;
-const PRIOR_WEIGHT: f64 = 0.15;
-const MAX_PER_DOMAIN: usize = 2;
 /// Vertical-only hits rank below web-engine consensus:
 /// a GitHub/HN/wiki hit with no engine corroboration is
 /// a weaker signal than a URL three engines agree on.
@@ -20,7 +24,24 @@ const VERTICAL_WEIGHT: f64 = 0.6;
 pub(crate) fn is_vertical(engine: &str) -> bool {
     matches!(
         engine,
-        "github" | "hn" | "wikipedia" | "scholar" | "news" | "arxiv" | "stackexchange" | "mdn"
+        "github"
+            | "hn"
+            | "wikipedia"
+            | "scholar"
+            | "news"
+            | "arxiv"
+            | "stackexchange"
+            | "mdn"
+            | "openalex"
+            | "europepmc"
+            | "crates"
+            | "npm"
+            | "registry"
+            | "registry-any"
+            | "docs"
+            | "bing-news"
+            | "feed"
+            | "gdelt"
     )
 }
 
@@ -35,25 +56,60 @@ pub struct Merged {
     pub score: f64,
     /// News vertical fills this; freshness ranking reads it.
     pub published: Option<String>,
+    /// Independent families that returned this URL, as measured when it was
+    /// ranked (`families.rs`). Cached results keep the count they were given.
+    #[serde(default)]
+    pub families: usize,
+    /// The snippet is a passage read from the page itself (`read`), not a
+    /// source's teaser.
+    #[serde(default)]
+    pub from_page: bool,
+    /// Admission class: 0 the resolver's own record for the name, 1 everything
+    /// else. Only a registry answer is proof that the query named the page; a
+    /// scoped URL an engine happened to find is not (an npm package called
+    /// "photosynthesis" is not the encyclopedia article). Inside a class the
+    /// measured score decides.
+    #[serde(default)]
+    pub tier: u8,
 }
 
 /// Normalize a URL for consensus matching: scheme-less,
 /// www-less, trailing-slash-less, lowercase host.
 pub fn norm_key(raw: &str) -> String {
     let Ok(u) = url::Url::parse(raw) else {
-        return raw.to_lowercase();
+        return raw.to_string();
     };
     let host = u
         .host_str()
         .unwrap_or("")
         .trim_start_matches("www.")
         .to_lowercase();
-    let path = u
-        .path()
+    // An arXiv paper is one document at /abs, /pdf and /html alike.
+    let arxiv_id = (host == "arxiv.org")
+        .then(|| {
+            let p = u.path();
+            ["/abs/", "/pdf/", "/html/"]
+                .iter()
+                .find_map(|pre| p.strip_prefix(pre))
+                .map(|id| id.trim_end_matches(".pdf").trim_end_matches('/'))
+        })
+        .flatten()
+        // `2005.11401v4` is a version of `2005.11401`: one paper, one row.
+        .map(|id| {
+            let unversioned = id
+                .rsplit_once('v')
+                .filter(|(stem, n)| {
+                    !stem.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                })
+                .map_or(id, |(stem, _)| stem);
+            format!("/abs/{unversioned}")
+        });
+    let path = arxiv_id.unwrap_or_else(|| u.path().to_string());
+    let path = path
         .trim_end_matches('/')
         .trim_end_matches("/index.html")
         .trim_end_matches("/index.htm")
-        .to_lowercase();
+        .to_string();
     let query = u
         .query()
         .map(|query| {
@@ -72,7 +128,8 @@ pub fn norm_key(raw: &str) -> String {
             }
         })
         .unwrap_or_default();
-    format!("{host}{path}{query}")
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{host}{port}{path}{query}")
 }
 
 fn is_tracking_query_key(key: &str) -> bool {
@@ -103,60 +160,6 @@ pub fn host_of(raw: &str) -> String {
         .to_string()
 }
 
-/// BM25-lite relevance of (title, snippet) against query.
-/// IDF is estimated from the result set itself.
-fn relevance(query: &str, docs: &[(String, String)]) -> Vec<f64> {
-    let terms: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() > 2)
-        .map(String::from)
-        .collect();
-    if terms.is_empty() {
-        return vec![0.0; docs.len()];
-    }
-    let n = docs.len() as f64;
-    // document frequency per term
-    let mut df: HashMap<&String, usize> = HashMap::new();
-    let tokenized: Vec<Vec<String>> = docs
-        .iter()
-        .map(|(t, s)| {
-            format!("{t} {s}")
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .map(String::from)
-                .collect()
-        })
-        .collect();
-    for toks in &tokenized {
-        for term in &terms {
-            if toks.iter().any(|t| t == term) {
-                *df.entry(term).or_insert(0) += 1;
-            }
-        }
-    }
-    let avg_len = tokenized.iter().map(|t| t.len()).sum::<usize>() as f64 / n.max(1.0);
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-    tokenized
-        .iter()
-        .map(|toks| {
-            let mut score = 0.0;
-            for term in &terms {
-                let tf = toks.iter().filter(|t| *t == term).count() as f64;
-                if tf == 0.0 {
-                    continue;
-                }
-                let dfv = *df.get(term).unwrap_or(&0) as f64;
-                let idf = ((n - dfv + 0.5) / (dfv + 0.5) + 1.0).ln();
-                let len_norm = 1.0 - B + B * (toks.len() as f64 / avg_len.max(1.0));
-                score += idf * (tf * (K1 + 1.0)) / (tf + K1 * len_norm);
-            }
-            score
-        })
-        .collect()
-}
-
 /// Collapse every whitespace run : newlines included : into a
 /// single space. HTML-scraped engines already do this in
 /// `engines::text`, but JSON-sourced hits arrive raw: MDN
@@ -176,6 +179,11 @@ fn collapse_ws(s: &str) -> String {
 /// multi-MiB title from any provider.
 const MAX_TITLE_CHARS: usize = 512;
 
+/// No snippet may exceed this, whatever the source. The render cuts to 180 and
+/// every candidate is batched to the longest snippet it is given, so one
+/// unbounded description costs work on every search.
+const MAX_SNIPPET_CHARS: usize = 600;
+
 fn title_of(s: &str) -> String {
     collapse_ws(s).chars().take(MAX_TITLE_CHARS).collect()
 }
@@ -187,44 +195,195 @@ pub fn merge(
     query: &str,
     intent: Intent,
     trust: &HashMap<String, f64>,
+    families: &Families,
     max_results: usize,
 ) -> Vec<Merged> {
-    merge_inner(per_engine, query, intent, trust, max_results, true)
+    let mut candidates = pool(per_engine, query, intent, trust, families);
+    order(&mut candidates, model());
+    finish(candidates, max_results)
 }
 
-/// Complete consensus/lexical ranking when the semantic worker exceeds the caller budget.
-#[cfg(feature = "rerank")]
-pub(crate) fn merge_lexical(
+/// The exact inputs of one merge. The live search keeps the last one so
+/// `search-bench` can tell a retrieval miss from an ordering miss and
+/// `search --explain` can re-rank the very same candidates.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MergeInput {
+    pub per_engine: Vec<(String, Vec<Hit>)>,
+    pub query: String,
+    pub intent: Intent,
+    pub trust: HashMap<String, f64>,
+    pub families: Families,
+    pub depth: usize,
+    /// Observed deltas from explicit feedback/page-verification steps. Empty
+    /// for the default pipeline; older captures replay without these steps.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub post_adjustments: HashMap<String, f64>,
+}
+
+impl MergeInput {
+    pub fn merge(&self) -> Vec<Merged> {
+        let mut results = merge(
+            &self.per_engine,
+            &self.query,
+            self.intent,
+            &self.trust,
+            &self.families,
+            self.depth,
+        );
+        self.apply_post_adjustments(&mut results);
+        results
+    }
+
+    pub(crate) fn apply_post_adjustments(&self, results: &mut [Merged]) {
+        for result in results.iter_mut() {
+            result.score += self
+                .post_adjustments
+                .get(&norm_key(&result.url))
+                .copied()
+                .unwrap_or(0.0);
+        }
+        results.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+    }
+}
+
+/// One merged result with the evidence that placed it: its tier, the score it
+/// was sorted by, its feature vector and — when the learned ranker is installed
+/// — each feature's share of that score.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Explained {
+    pub url: String,
+    pub tier: u8,
+    pub score: f64,
+    pub x: [f64; super::ltr::FEATURES],
+    pub parts: Option<[f64; super::ltr::FEATURES]>,
+    pub post_adjustment: f64,
+}
+
+/// The merge, explained: the same pool, order and cut as [`merge`], with each
+/// result's features. Features are computed over the whole pool before it is
+/// ordered, exactly as the ranker computes them.
+pub fn explain(input: &MergeInput) -> Vec<Explained> {
+    let mut candidates = pool(
+        &input.per_engine,
+        &input.query,
+        input.intent,
+        &input.trust,
+        &input.families,
+    );
+    let vectors: HashMap<String, [f64; super::ltr::FEATURES]> = candidates
+        .items
+        .iter()
+        .zip(super::ltr::features(&candidates.facts, &candidates.items))
+        .map(|(m, x)| (norm_key(&m.url), x))
+        .collect();
+    let weights = model().filter(|w| w.ranks(candidates.facts.shape()));
+    order(&mut candidates, weights);
+    let placed: HashMap<String, (u8, f64)> = candidates
+        .items
+        .iter()
+        .map(|m| (norm_key(&m.url), (m.tier, m.score)))
+        .collect();
+    let mut results = finish(candidates, input.depth);
+    input.apply_post_adjustments(&mut results);
+    results
+        .into_iter()
+        .map(|m| {
+            let key = norm_key(&m.url);
+            let x = vectors
+                .get(&key)
+                .copied()
+                .unwrap_or([0.0; super::ltr::FEATURES]);
+            let (tier, _) = placed.get(&key).copied().unwrap_or((m.tier, m.score));
+            Explained {
+                url: m.url,
+                tier,
+                score: m.score,
+                x,
+                parts: weights.map(|w| super::ltr::contribution(w, &x)),
+                post_adjustment: input.post_adjustments.get(&key).copied().unwrap_or(0.0),
+            }
+        })
+        .collect()
+}
+
+/// The installed ranker, when one is trained and not switched off
+/// (`search.learned_rank`). `None` ranks by the fusion alone.
+pub(crate) fn model() -> Option<&'static super::rank_weights::Weights> {
+    (super::rank_weights::trained() && crate::config::cfg().search.learned_rank)
+        .then_some(&super::rank_weights::WEIGHTS)
+}
+
+/// Every merged candidate for one query, scored by the fusion and classed by
+/// tier, before any is cut. The live merge, the training dump and `--explain`
+/// all read this one pool, so a feature vector is always computed over the
+/// same set the ranker saw.
+pub(crate) struct Pool {
+    pub items: Vec<Merged>,
+    pub facts: super::query::QueryFacts,
+    query: String,
+    /// Every source's snippet per URL key: the shown one is picked once the
+    /// order is settled (`evidence::pick`), so ranking never reads a cut text.
+    snippets: HashMap<String, Vec<String>>,
+    /// Answer excerpts already selected from a first-party response. Keep
+    /// their source line breaks instead of treating code as a SERP caption.
+    quotes: HashMap<String, String>,
+}
+
+/// Fusion over measured independence, and nothing else *in this layer*.
+///
+/// A URL's score here is the best rank-decayed vote of each independent family
+/// that returned it, lifted a little for every extra family. Text
+/// arrives one layer up, in [`super::fuse`], which blends BM25+ over the merged
+/// candidates with this vote — the vote knows nothing about text on purpose.
+///
+/// Measured on a 40-query gold set with the sources' own results held fixed: a
+/// domain prior and an authority multiplier took hit@1 from 0.62 down to 0.17,
+/// because the additive terms were ten to twenty times the size of the rank
+/// signal and promoted exactly the pages a search engine had already learned to
+/// bury (SEO restatements of the query). What survives here is a bounded
+/// coverage penalty for wrong versions and mangled compound terms, and a
+/// freshness lift for dated news items.
+pub(crate) fn pool(
     per_engine: &[(String, Vec<Hit>)],
     query: &str,
     intent: Intent,
     trust: &HashMap<String, f64>,
-    max_results: usize,
-) -> Vec<Merged> {
-    merge_inner(per_engine, query, intent, trust, max_results, false)
-}
-
-fn merge_inner(
-    per_engine: &[(String, Vec<Hit>)],
-    query: &str,
-    intent: Intent,
-    trust: &HashMap<String, f64>,
-    max_results: usize,
-    semantic: bool,
-) -> Vec<Merged> {
-    // Group by normalized URL. RRF mass is counted
-    // PER INDEX FAMILY, not per engine: brave/bing/ddg
-    // share the Bing tail index, so a farm ranked by all
-    // three is ONE opinion : the family dedup already
-    // applied to the consensus bonus now applies to the
-    // mass itself. Otherwise correlated engines let
-    // keyword-stuffed farms out-mass independent sources
-    // (measured in bench round 3: 3×Bing-family farms
-    // beat full-weight Wikipedia on conceptual queries).
+    families: &Families,
+) -> Pool {
+    let facts = super::query::QueryFacts::new(query);
+    // Group by normalized URL. RRF mass is counted PER MEASURED FAMILY, not per
+    // engine: sources that return the same results are one opinion, so a farm
+    // ranked by all of them out-masses nobody (bench round 3: three engines on
+    // one index beat full-weight Wikipedia on conceptual queries). Which sources
+    // are one family is learned from their overlap (`families.rs`), never named.
     let mut groups: HashMap<String, Merged> = HashMap::new();
+    // First-seen order of the URL keys. A `HashMap` iterates in a per-process
+    // random order, so any two results with an equal score came out in an
+    // arbitrary order: the same candidates, ranked differently on each run.
+    let mut order: Vec<String> = Vec::new();
+    // Every source's snippet for a URL: the one shown is picked from these once
+    // the order is settled (`evidence::pick`), so ranking never reads a cut text.
+    let mut snippets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut quotes = HashMap::new();
     let mut family_best: HashMap<(String, String), f64> = HashMap::new();
     let conceptual = super::intent::is_conceptual(query);
-    for (engine, hits) in per_engine {
+    // Sources are read in a fixed order (trust, then name), not the order they
+    // happened to answer in: a tie then resolves to the same URL on every run.
+    let mut sources: Vec<&(String, Vec<Hit>)> = per_engine.iter().collect();
+    sources.sort_by(|a, b| {
+        let t = |e: &str| {
+            trust
+                .get(super::egress::health_key(e))
+                .copied()
+                .unwrap_or(1.0)
+        };
+        t(&b.0).total_cmp(&t(&a.0)).then_with(|| a.0.cmp(&b.0))
+    });
+    for (engine, hits) in sources {
         // Learned trust is keyed by the engine's HEALTH key: the
         // ddg_html retry lane books its health under "ddg", so a
         // lookup by the lane label silently fell back to default
@@ -246,23 +405,43 @@ fn merge_inner(
         // Verticals are independent sources : each is its
         // OWN family (deduping arxiv against scholar or
         // github against hn would destroy their mass).
-        let family = if is_vertical(engine) {
-            format!("vertical:{engine}")
-        } else {
-            engine_family(engine).to_string()
-        };
+        let family = family_name(families, engine);
         for hit in hits {
+            if super::contract::veto(&facts, hit).is_some() {
+                continue;
+            }
             // Normalized once per hit: every comparison below is
             // length-based, so mixing raw and collapsed strings
             // would pick winners by whitespace count.
             let hit_title = title_of(&hit.title);
-            let hit_snippet = collapse_ws(&hit.snippet);
+            // Bounded once, here, where every source's text enters the merge.
+            let hit_snippet: String = collapse_ws(&hit.snippet)
+                .chars()
+                .take(MAX_SNIPPET_CHARS)
+                .collect();
             let key = norm_key(&hit.url);
+            if engine == "stackexchange"
+                && (hit.snippet.starts_with("Accepted answer: ")
+                    || hit.snippet.starts_with("Answer: "))
+            {
+                quotes
+                    .entry(key.clone())
+                    .or_insert_with(|| hit.snippet.chars().take(MAX_SNIPPET_CHARS).collect());
+            }
+            if !hit_snippet.is_empty() {
+                let seen = snippets.entry(key.clone()).or_default();
+                if !seen.contains(&hit_snippet) {
+                    seen.push(hit_snippet.clone());
+                }
+            }
             let contribution = tw / (RRF_K + hit.rank as f64 + 1.0);
             let best = family_best
                 .entry((key.clone(), family.clone()))
                 .or_insert(0.0);
             *best = best.max(contribution);
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
+            }
             let entry = groups.entry(key).or_insert_with(|| Merged {
                 title: hit_title.clone(),
                 url: hit.url.clone(),
@@ -270,17 +449,43 @@ fn merge_inner(
                 sources: Vec::new(),
                 score: 0.0,
                 published: None,
+                families: 0,
+                from_page: false,
+                tier: 1,
             });
-            // Keep the longest snippet (most informative),
-            // skipping redirect stubs.
+            // Canonical views share votes, but an explicit format must keep
+            // the matching URL when that view actually appeared in a source.
+            // Never synthesize a PDF address from an abstract-page address.
+            if let Some(format) = &facts.compiled().filetype
+                && super::query::url_filetype(&hit.url).as_ref() == Some(format)
+                && super::query::url_filetype(&entry.url).as_ref() != Some(format)
+            {
+                entry.url = hit.url.clone();
+            }
+            // Keep the longest snippet (most informative), skipping redirect
+            // stubs. Both sides are already bounded (MAX_SNIPPET_CHARS).
             if hit_snippet.len() > entry.snippet.len() && !hit_snippet.starts_with("Redirecting") {
                 entry.snippet = hit_snippet.clone();
             }
-            // Best title: breadcrumbs ("a › b › c") and
-            // URL-echoes are longer than real titles : keep
-            // the shortest CLEAN candidate.
-            let bad = |t: &str| t.contains(" › ") || t.starts_with("http") || t.len() < 3;
-            if !bad(&hit_title) && (bad(&entry.title) || hit_title.len() < entry.title.len()) {
+            // Best title: the CLEAN candidate that says most of what the query
+            // asked, then the shortest (breadcrumbs "a › b › c" and URL echoes
+            // are longer than real titles). A PDF's header line is not a title:
+            // "arXiv:2005.11401v4 [cs.CL] 12 Apr 2021" was the shortest
+            // candidate for the RAG paper and won over its real name.
+            let bad = |t: &str| {
+                t.contains(" › ")
+                    || t.starts_with("http")
+                    || t.len() < 3
+                    || t.to_ascii_lowercase().starts_with("arxiv:")
+            };
+            let better = || {
+                let (new, old) = (
+                    super::evidence::coverage(query, &hit_title),
+                    super::evidence::coverage(query, &entry.title),
+                );
+                new > old || (new == old && hit_title.len() < entry.title.len())
+            };
+            if !bad(&hit_title) && (bad(&entry.title) || better()) {
                 entry.title = hit_title.clone();
             }
             if entry.published.is_none() && hit.published.is_some() {
@@ -296,55 +501,29 @@ fn merge_inner(
         }
     }
 
-    let mut results: Vec<Merged> = groups.into_values().collect();
+    let mut results: Vec<Merged> = order.iter().filter_map(|key| groups.remove(key)).collect();
 
-    // Consensus multiplier: engines are independent-ish
-    // (Brave/Mojeek truly independent; Bing/DDG share an
-    // index : count shared-index sources at half weight).
+    // Consensus multiplier: one step for every independent family beyond the
+    // first that returned the URL.
     for r in &mut results {
-        let engines: Vec<&str> = r.sources.iter().map(|(e, _)| e.as_str()).collect();
-        let mut independent: Vec<&str> = Vec::new();
-        for e in &engines {
-            let fam = engine_family(e);
-            if !independent.iter().any(|x| engine_family(x) == fam) {
-                independent.push(e);
-            }
-        }
-        let consensus = independent.len() as f64;
-        r.score *= 1.0 + CONSENSUS_MULT * (consensus - 1.0).max(0.0);
-    }
-
-    // BM25 relevance bonus.
-    let docs: Vec<(String, String)> = results
-        .iter()
-        .map(|r| (r.title.clone(), r.snippet.clone()))
-        .collect();
-    let rel = relevance(query, &docs);
-    let max_rel = rel.iter().cloned().fold(0.0f64, f64::max).max(1e-9);
-    for (r, rv) in results.iter_mut().zip(rel) {
-        r.score += BM25_WEIGHT * (rv / max_rel);
-    }
-
-    // Domain prior bonus.
-    for r in &mut results {
-        let host = host_of(&r.url);
-        let prior = intent::domain_prior(intent, &host, query);
-        r.score += PRIOR_WEIGHT * prior;
+        let independent = r
+            .sources
+            .iter()
+            .map(|(e, _)| family_name(families, e))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        r.families = independent;
+        r.score *= 1.0 + CONSENSUS_MULT * (independent as f64 - 1.0).max(0.0);
     }
 
     // Vertical-only penalty: a result from ONLY a vertical
     // (github, hn, wikipedia) with no general web engine
     // corroboration is a weaker signal. The vertical found it
     // by keyword match; general engines not surfacing it means
-    // it's probably tangential. Applied after BM25+prior so
-    // it affects the pre-rerank score that feeds the rerank
-    // blend : the 60% RRF weight keeps it below consensus
-    // results even when the cross-encoder scores it high.
-    // The `authoritative` flag already gives full RRF weight
-    // (no VERTICAL_WEIGHT reduction) : that's enough of a
-    // boost. The penalty for zero general-engine corroboration
-    // applies equally: if no SERP found the Wikipedia article,
-    // it's probably the wrong one (e.g. Linearizability for
+    // it's probably tangential. The `authoritative` flag already gives full RRF
+    // weight (no VERTICAL_WEIGHT reduction), and the penalty for zero
+    // general-engine corroboration applies equally: if no SERP found the
+    // Wikipedia article, it's probably the wrong one (e.g. Linearizability for
     // a CRDT query).
     for r in &mut results {
         let has_general = r.sources.iter().any(|(e, _)| !is_vertical(e));
@@ -353,32 +532,103 @@ fn merge_inner(
         }
     }
 
-    // Cross-encoder semantic reranking: re-score by semantic
-    // relevance (query ↔ title+snippet through full attention).
-    // Skipped gracefully if model unavailable or feature disabled.
-    if semantic {
-        crate::search::rerank::rerank(query, &mut results);
-    }
-
     // Entity coverage penalty: penalize results that miss
     // key query entities (compound terms like "B-tree", wrong
     // version numbers like "5.5" when the query says "5.2").
-    // Sits after rerank so the cross-encoder can still rescue
-    // semantically-relevant results, but coverage gaps can't
-    // be fully overridden : "binary tree" ≠ "B-tree" no matter
-    // how similar the cross-encoder thinks they are.
+    // Coverage gaps cannot be overridden by lexical evidence:
+    // "binary tree" ≠ "B-tree" no matter how well the words match.
     crate::search::coverage::penalize(query, &mut results);
 
-    // Authority decisiveness: the post-rerank top-placement
-    // layer. Recall puts the right result IN the list; this
-    // puts it FIRST : query-aware official domains, title
-    // entity coverage, news freshness. Multipliers act on the
-    // final blended score (post min-max normalization), so
-    // they self-limit: near-zero semantic misses stay down.
-    crate::search::authority::apply(query, intent, &mut results);
+    // Dated news items rank fresh ones up and stale ones down; nothing else
+    // about a result's host or title moves it.
+    crate::search::authority::freshen(intent, &mut results);
 
-    results.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // Admission classes, not score multipliers. Two things are proof enough to
+    // lead: the resolver's own record, and (for a code query) a package
+    // registry page whose root the query names and whose text covers the query.
+    // Everything else keeps the measured score. D1 promoted any scoped URL and
+    // measured the cost: an npm package called "photosynthesis" took rank 1
+    // from the encyclopedia, a GitHub changelog from a release note, and a
+    // crates page matched on one word from the crate the query actually named.
+    for r in &mut results {
+        let resolved = r
+            .sources
+            .iter()
+            .any(|(engine, _)| engine == "registry" || engine == "docs");
+        let record = intent == Intent::Code
+            && super::contract::package_scope_named(&facts, &r.url)
+            && facts.is_exact(&r.title, &r.snippet, &r.url);
+        // A dated item from the news program answers a dated query: one record
+        // per news lane leads (its top item), not the whole wire — promoting
+        // every wire item buried the official page an announcement points at.
+        let dated_news = r.published.is_some()
+            && r.sources.iter().any(|(engine, rank)| {
+                *rank == 0 && matches!(engine.as_str(), "bing-news" | "feed" | "gdelt")
+            })
+            && (intent == Intent::News || super::contract::window_for(query).is_some());
+        r.tier = if resolved || record || dated_news {
+            0
+        } else {
+            1
+        };
+    }
 
+    // The evidence, then the tie break. The vote is what independent indexes
+    // agree on; the lexical score is what the answers themselves say about the
+    // query. The vote leads and the evidence may move a candidate by at most the
+    // tie window — an even blend re-promoted SEO restatements of the query over
+    // the pages three indexes already rank well. Tiers still sort first: a
+    // resolver's record is proof the query named the page.
+    let tie_window = crate::config::cfg().search.tie_window;
+    if tie_window > 0.0 {
+        let vote: Vec<f64> = results.iter().map(|r| r.score).collect();
+        let evidence = super::fuse::reweight(&facts, &results);
+        for (r, fused) in results
+            .iter_mut()
+            .zip(super::fuse::fuse(&vote, &evidence, tie_window))
+        {
+            r.score = fused;
+        }
+    }
+    Pool {
+        items: results,
+        facts,
+        query: query.to_string(),
+        snippets,
+        quotes,
+    }
+}
+
+/// Order the pool: tiers first, then the learned ranker's score when one is
+/// installed and ranks this query's shape, else the fusion's. The model replaces the score, never the tier —
+/// a resolver's record is proof the query named the page.
+pub(crate) fn order(pool: &mut Pool, model: Option<&super::rank_weights::Weights>) {
+    if let Some(weights) = model.filter(|w| w.ranks(pool.facts.shape())) {
+        let x = super::ltr::features(&pool.facts, &pool.items);
+        for (r, x) in pool.items.iter_mut().zip(&x) {
+            r.score = super::ltr::score(weights, x);
+        }
+    }
+    // Stable: candidates the score cannot separate keep first-seen order, so a
+    // tie resolves the same way on every run.
+    pool.items.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+}
+
+/// The answer from an ordered pool: syndication dedup, diversity, the result
+/// cap, and the snippet each result shows.
+pub(crate) fn finish(pool: Pool, max_results: usize) -> Vec<Merged> {
+    let Pool {
+        items: mut results,
+        facts,
+        query,
+        snippets,
+        quotes,
+    } = pool;
+    let query = query.as_str();
     // Syndicated content dedup: same article republished under
     // different local TV/radio sites (fox43, localmemphis, etc.)
     // appears as separate hits with identical titles. Collapse
@@ -394,34 +644,34 @@ fn merge_inner(
     }
     results = deduped;
 
-    // Diversity cap: max MAX_PER_DOMAIN per domain.
-    let mut domain_count: HashMap<String, usize> = HashMap::new();
-    let mut diverse = Vec::with_capacity(max_results);
-    let mut overflow = Vec::new();
-    for r in results {
-        let host = host_of(&r.url);
-        let c = domain_count.entry(host).or_insert(0);
-        if *c < MAX_PER_DOMAIN {
-            *c += 1;
-            diverse.push(r);
-        } else {
-            overflow.push(r);
-        }
-        if diverse.len() >= max_results {
-            break;
-        }
-    }
+    // Diversity: two per host, one per canonical page, in fused order. A host
+    // past its cap fills an empty slot only with a page that is itself about
+    // the query: its own title and URL cover it, not a snippet that mentions
+    // it. Filling with whatever was left put the subject's father and a mascot
+    // page into "who is Linus Torvalds" as the third and fourth Wikipedia rows;
+    // a shorter list costs the reader less.
+    let (mut diverse, overflow) = super::fuse::diversify(results, max_results);
     if diverse.len() < max_results {
-        diverse.extend(overflow.into_iter().take(max_results - diverse.len()));
+        let room = max_results - diverse.len();
+        diverse.extend(
+            overflow
+                .into_iter()
+                .filter(|r| facts.is_exact(&r.title, "", &r.url))
+                .take(room),
+        );
     }
     diverse.truncate(max_results);
+    for (position, r) in diverse.iter_mut().enumerate() {
+        let key = norm_key(&r.url);
+        if let Some(quote) = quotes.get(&key) {
+            r.snippet = super::evidence::quote(quote, super::evidence::budget(position));
+        } else if let Some(candidates) = snippets.get(&key) {
+            r.snippet = super::evidence::pick(query, candidates, super::evidence::budget(position));
+        }
+    }
     diverse
 }
 
-// Index family: engines sharing an index count once for
-// consensus (a Bing hit + DDG hit = one opinion, not two).
-// google_ghost is the browser-render lane running the same
-// Google index as the plain parser would: one family.
 /// Title key for the syndication dedup: lowercase with collapsed
 /// whitespace, PUNCTUATION PRESERVED. The previous key stripped every
 /// non-alphanumeric char, which collapsed genuinely different titles
@@ -440,95 +690,72 @@ fn syndication_title_key(title: &str) -> String {
         .join(" ")
 }
 
-pub(crate) fn engine_family(engine: &str) -> &str {
-    match engine {
-        "bing" | "ddg" | "ddg_lite" | "ddg_html" | "yahoo" => "bing",
-        "brave" => "brave",
-        "mojeek" => "mojeek",
-        "google" | "google_ghost" => "google",
-        other => other, // verticals are their own family
+/// The family a source's votes are counted under. First-party interfaces are
+/// each their own: deduping arXiv against Semantic Scholar, or GitHub against
+/// Hacker News, would erase the independence that makes them worth asking.
+pub(crate) fn family_name(families: &Families, engine: &str) -> String {
+    if is_vertical(engine) {
+        format!("vertical:{engine}")
+    } else {
+        families.family_of(super::egress::health_key(engine))
     }
 }
 
-/// Independent index families behind one merged result: the
-/// consensus signal the ranking itself is built on, exposed so
-/// the model surface can carry agreement evidence cheaply.
+/// Independent families behind one merged result: the agreement evidence the
+/// ranking itself uses, exposed so the model surface can carry it cheaply.
 pub(crate) fn family_count(r: &Merged) -> usize {
-    let mut families: Vec<&str> = Vec::new();
-    for (e, _) in &r.sources {
-        let f = engine_family(e);
-        if !families.contains(&f) {
-            families.push(f);
-        }
-    }
-    families.len()
-}
-
-/// Weak-results honesty: no cross-family consensus on the
-/// TOP result and a shallow merge means the answer is not
-/// trustworthy. `merged_total` is the PRE-truncation count
-/// : a max_results=4 call must not read as shallow when
-/// fifty results merged underneath it.
-pub fn is_weak(results: &[Merged], merged_total: usize, query: &str) -> bool {
-    if results.is_empty() {
-        return true;
-    }
-    let top = &results[0];
-    let families: std::collections::HashSet<&str> =
-        top.sources.iter().map(|(e, _)| engine_family(e)).collect();
-    (families.len() < 2 && merged_total < 8) || relevance_is_weak(results, query)
-}
-
-/// A lexical warning, never a filter: paraphrases and untranslated queries
-/// can share few terms with useful sources, so every result remains available.
-pub fn relevance_is_weak(results: &[Merged], query: &str) -> bool {
-    let compiled = super::query::compile(query);
-    let text = format!(
-        "{} {}",
-        compiled.text,
-        compiled.intitle.as_deref().unwrap_or("")
-    );
-    let lang = crate::extract::language::detect_from_text(&text);
-    let terms: std::collections::HashSet<_> = crate::extract::focus::tokenize(&text, &lang)
-        .into_iter()
-        .collect();
-    if terms.is_empty() {
-        return false;
-    }
-    !results.iter().take(3).any(|result| {
-        let document = format!("{} {}", result.title, result.snippet);
-        let tokens: std::collections::HashSet<_> =
-            crate::extract::focus::tokenize(&document, &lang)
-                .into_iter()
-                .collect();
-        terms.intersection(&tokens).count().saturating_mul(5) >= terms.len().saturating_mul(3)
-    })
+    r.families.max(1)
 }
 
 /// Host category for fetch routing; it does not verify a page's claims.
 pub fn source_type(raw: &str) -> &'static str {
     let host = host_of(raw);
     let host = host.trim_start_matches("www.");
-    match host {
-        "youtube.com" | "music.youtube.com" | "m.youtube.com" | "youtu.be" | "vimeo.com" => "video",
-        "reddit.com" | "stackoverflow.com" | "news.ycombinator.com" | "github.com" => "community",
-        "arxiv.org" | "aclanthology.org" | "openreview.net" => "paper",
-        "rfc-editor.org" | "en.wikipedia.org" | "britannica.com" => "reference",
-        "wsj.com" | "reuters.com" | "apnews.com" | "bbc.com" | "nytimes.com" | "techcrunch.com" => {
-            "publisher"
-        }
-        "openai.com"
-        | "anthropic.com"
-        | "microsoft.com"
-        | "developer.mozilla.org"
-        | "docs.python.org"
-        | "rust-lang.org" => "official",
-        _ if host.ends_with(".gov") || host.ends_with(".edu") => "institutional",
-        _ => "web",
+    let is_or_sub = |root: &str| host == root || host.ends_with(&format!(".{root}"));
+    if is_or_sub("youtube.com") || host == "youtu.be" || is_or_sub("vimeo.com") {
+        return "video";
     }
+    if is_or_sub("reddit.com")
+        || is_or_sub("stackoverflow.com")
+        || host == "news.ycombinator.com"
+        || host == "github.com"
+    {
+        return "community";
+    }
+    if is_or_sub("arxiv.org") || is_or_sub("aclanthology.org") || is_or_sub("openreview.net") {
+        return "paper";
+    }
+    if is_or_sub("rfc-editor.org") || is_or_sub("wikipedia.org") || is_or_sub("britannica.com") {
+        return "reference";
+    }
+    if is_or_sub("wsj.com")
+        || is_or_sub("reuters.com")
+        || is_or_sub("apnews.com")
+        || is_or_sub("bbc.com")
+        || is_or_sub("nytimes.com")
+        || is_or_sub("techcrunch.com")
+    {
+        return "publisher";
+    }
+    if is_or_sub("openai.com")
+        || is_or_sub("anthropic.com")
+        || is_or_sub("microsoft.com")
+        || host == "developer.mozilla.org"
+        || is_or_sub("python.org")
+        || is_or_sub("rust-lang.org")
+        || host == "rust-lang.github.io"
+        || host == "docs.rs"
+        || host == "crates.io"
+    {
+        return "official";
+    }
+    if host.ends_with(".gov") || host.ends_with(".edu") {
+        return "institutional";
+    }
+    "web"
 }
 
-/// Total results before truncation : feed to is_weak.
+/// Total results before truncation : the cache and retry gates read it.
 pub fn merged_total(per_engine: &[(String, Vec<super::engines::Hit>)]) -> usize {
     let mut keys = std::collections::HashSet::new();
     for (_, hits) in per_engine {
@@ -541,36 +768,6 @@ pub fn merged_total(per_engine: &[(String, Vec<super::engines::Hit>)]) -> usize 
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn report_audit_weak_checks_query_relevance_despite_engine_agreement() {
-        let result = Merged {
-            title: "Unicode format for network interchange".into(),
-            url: "https://www.rfc-editor.org/info/rfc5198/".into(),
-            snippet: "An RFC on Unicode normalization.".into(),
-            sources: vec![("bing".into(), 1), ("google".into(), 1)],
-            score: 1.0,
-            published: None,
-        };
-        assert!(is_weak(
-            std::slice::from_ref(&result),
-            50,
-            "zzqqx nonexistent unicorn protocol RFC 99999 qwertyuiop"
-        ));
-        assert!(!is_weak(
-            std::slice::from_ref(&result),
-            50,
-            "site:rfc-editor.org Unicode normalization"
-        ));
-        assert!(is_weak(&[], 50, "site:rfc-editor.org"));
-        assert!(!relevance_is_weak(
-            std::slice::from_ref(&result),
-            "site:rfc-editor.org"
-        ));
-        let mut chinese = result;
-        chinese.title = "机器学习模型与训练".into();
-        assert!(!relevance_is_weak(&[chinese], "机器学习"));
-    }
-
     #[test]
     fn report_audit_source_types_do_not_trust_lookalike_domains() {
         assert_eq!(source_type("https://www.youtube.com/watch?v=abc"), "video");
@@ -602,9 +799,116 @@ mod tests {
         h.title = "t".repeat(20_000);
         let per = vec![("serper".to_string(), vec![h])];
         let trust = HashMap::new();
-        let out = merge(&per, "q", Intent::Web, &trust, 10);
+        let out = merge(&per, "q", Intent::Web, &trust, &Families::default(), 10);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn only_the_registrys_own_record_leads_the_list() {
+        // An npm package called "photosynthesis" is a real record, but it is
+        // not the encyclopedia article the query asks for; a scoped URL found
+        // by an engine is not proof of anything.
+        let per = vec![
+            (
+                "ddg".to_string(),
+                vec![hit("https://en.wikipedia.org/wiki/Photosynthesis", 1)],
+            ),
+            (
+                "registry-any".to_string(),
+                vec![hit("https://www.npmjs.com/package/photosynthesis", 1)],
+            ),
+        ];
+        let out = merge(
+            &per,
+            "photosynthesis",
+            Intent::Entity,
+            &HashMap::new(),
+            &Families::default(),
+            10,
+        );
+        assert_eq!(out[0].url, "https://en.wikipedia.org/wiki/Photosynthesis");
+        assert_eq!(out[1].tier, 1, "a bare-name guess is not a tier promotion");
+    }
+
+    #[test]
+    fn a_code_query_leads_with_the_package_it_names() {
+        let mut docs = hit("https://docs.rs/clap/latest/clap/", 8);
+        docs.title = "clap — Rust crate documentation".into();
+        docs.snippet =
+            "A simple to use, efficient, and full-featured Command Line Argument Parser".into();
+        let per = vec![
+            (
+                "ddg".to_string(),
+                vec![hit("https://doc.rust-lang.org/book/ch12-01.html", 1)],
+            ),
+            ("brave".to_string(), vec![docs]),
+        ];
+        let out = merge(
+            &per,
+            "rust clap command line argument parser crate",
+            Intent::Code,
+            &HashMap::new(),
+            &Families::default(),
+            10,
+        );
+        assert_eq!(out[0].url, "https://docs.rs/clap/latest/clap/");
+        assert_eq!(out[0].tier, 0);
+    }
+
+    #[test]
+    fn a_record_matched_on_one_word_does_not_lead() {
+        // The serde query is about serde_json; crates.io/crates/serde matches
+        // one word of it and is not the record asked for.
+        let mut serde = hit("https://crates.io/crates/serde", 1);
+        serde.title = "serde".into();
+        serde.snippet = "A serialization framework".into();
+        let mut answer = hit("https://serde.rs/field-attrs.html", 1);
+        answer.title = "Field attributes · Serde".into();
+        answer.snippet = "Rename fields with serde json attributes".into();
+        let per = vec![
+            ("ddg".to_string(), vec![answer.clone()]),
+            ("yahoo".to_string(), vec![answer]),
+            ("brave".to_string(), vec![serde]),
+        ];
+        let out = merge(
+            &per,
+            "rust serde json crate",
+            Intent::Code,
+            &HashMap::new(),
+            &Families::default(),
+            10,
+        );
+        assert_eq!(out[0].url, "https://serde.rs/field-attrs.html");
+        let crates = out
+            .iter()
+            .find(|r| r.url.contains("crates.io/crates/serde"))
+            .expect("the crate page is still a result");
+        assert_eq!(crates.tier, 1, "a one-word match is not a promotion");
+    }
+
+    #[test]
+    fn a_resolved_record_leads_the_list() {
+        let per = vec![
+            (
+                "ddg".to_string(),
+                vec![hit("https://example.com/blog/tokio", 1)],
+            ),
+            (
+                "registry".to_string(),
+                vec![hit("https://docs.rs/tokio/latest/tokio/", 1)],
+            ),
+        ];
+        let out = merge(
+            &per,
+            "rust tokio",
+            Intent::Code,
+            &HashMap::new(),
+            &Families::default(),
+            10,
+        );
+        assert_eq!(out[0].url, "https://docs.rs/tokio/latest/tokio/");
+        assert_eq!(out[0].tier, 0);
     }
 
     #[test]
@@ -617,8 +921,72 @@ mod tests {
             ("github".to_string(), vec![hit("https://b.com/y", 0)]),
         ];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "rust async runtime", Intent::Code, &trust, 10);
+        let out = merge(
+            &per,
+            "rust async runtime",
+            Intent::Code,
+            &trust,
+            &Families::default(),
+            10,
+        );
         assert_eq!(out[0].url, "https://a.com/x", "consensus must win");
+    }
+
+    #[test]
+    fn explain_shows_the_merge_it_explains() {
+        let per = vec![
+            (
+                "bing".to_string(),
+                (0..6)
+                    .map(|i| hit(&format!("https://h{i}.example/rust-async"), i))
+                    .collect(),
+            ),
+            (
+                "ddg".to_string(),
+                vec![hit("https://h3.example/rust-async", 0)],
+            ),
+            ("github".to_string(), vec![hit("https://gh.example/r", 0)]),
+        ];
+        let mut input = MergeInput {
+            per_engine: per,
+            query: "rust async runtime".into(),
+            intent: Intent::Code,
+            trust: HashMap::new(),
+            families: Families::default(),
+            depth: 5,
+            post_adjustments: HashMap::new(),
+        };
+        let first = input.merge()[0].url.clone();
+        for adjusted in [false, true] {
+            if adjusted {
+                input.post_adjustments.insert(norm_key(&first), -0.25);
+            }
+            let merged: Vec<String> = input.merge().into_iter().map(|m| m.url).collect();
+            let explained = explain(&input);
+            let urls: Vec<String> = explained.iter().map(|e| e.url.clone()).collect();
+            assert_eq!(urls, merged, "the same results, in the same order");
+            assert!(
+                explained
+                    .windows(2)
+                    .all(|w| (w[0].tier, -w[0].score) <= (w[1].tier, -w[1].score)),
+                "the scores give the order shown"
+            );
+            if let Some(parts) = &explained[0].parts {
+                let total: f64 = parts.iter().sum();
+                assert!(
+                    (total + explained[0].post_adjustment - explained[0].score).abs() < 1e-9,
+                    "shares sum to the score"
+                );
+            }
+            assert_eq!(
+                explained
+                    .iter()
+                    .find(|e| e.url == first)
+                    .unwrap()
+                    .post_adjustment,
+                if adjusted { -0.25 } else { 0.0 }
+            );
+        }
     }
 
     // The syndication dedup keyed titles after stripping ALL
@@ -654,7 +1022,14 @@ mod tests {
             ("mojeek".to_string(), vec![csharp]),
         ];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "tutorial", Intent::Code, &trust, 10);
+        let out = merge(
+            &per,
+            "tutorial",
+            Intent::Code,
+            &trust,
+            &Families::default(),
+            10,
+        );
         let urls: Vec<&str> = out.iter().map(|m| m.url.as_str()).collect();
         assert!(
             urls.contains(&"https://cppreference.com/cpp")
@@ -690,6 +1065,7 @@ mod tests {
             "rust ownership borrow checker",
             Intent::Code,
             &trust,
+            &Families::default(),
             10,
         );
         assert_eq!(
@@ -710,7 +1086,14 @@ mod tests {
         hits.push(hit("https://third.com/z", 9));
         let per = vec![("brave".to_string(), hits)];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "rust async runtime", Intent::Web, &trust, 10);
+        let out = merge(
+            &per,
+            "rust async runtime",
+            Intent::Web,
+            &trust,
+            &Families::default(),
+            10,
+        );
         // third.com must appear before the 3rd same.com hit.
         let pos_third = out
             .iter()
@@ -730,11 +1113,140 @@ mod tests {
         }
     }
 
+    /// Past its cap a host refills an empty slot only with a page whose own
+    /// title is about the query; a page that merely mentions it in a snippet
+    /// stays out, and the list is shorter instead.
+    #[test]
+    fn an_over_cap_host_refills_only_with_pages_about_the_query() {
+        let page = |title: &str, slug: &str, rank: usize| Hit {
+            title: title.into(),
+            url: format!("https://en.wikipedia.org/wiki/{slug}"),
+            snippet: "the son of Ole Torvalds and the father of Linus Torvalds".into(),
+            rank,
+            published: None,
+        };
+        let per = vec![(
+            "wikipedia".to_string(),
+            vec![
+                page("Linus Torvalds", "Linus_Torvalds", 0),
+                page("History of Linux", "History_of_Linux", 1),
+                page("Nils Torvalds", "Nils_Torvalds", 2),
+                page("Tux (mascot)", "Tux_(mascot)", 3),
+                page(
+                    "Linus Torvalds bibliography",
+                    "Linus_Torvalds_bibliography",
+                    4,
+                ),
+            ],
+        )];
+        let out = merge(
+            &per,
+            "who is Linus Torvalds",
+            Intent::Entity,
+            &std::collections::HashMap::new(),
+            &Families::default(),
+            7,
+        );
+        let titles: Vec<&str> = out.iter().map(|r| r.title.as_str()).collect();
+        assert!(
+            titles.contains(&"Linus Torvalds bibliography"),
+            "{titles:?}"
+        );
+        assert!(!titles.contains(&"Nils Torvalds"), "{titles:?}");
+        assert!(!titles.contains(&"Tux (mascot)"), "{titles:?}");
+    }
+
     #[test]
     fn norm_key_unifies_variants() {
         let a = norm_key("https://www.docs.rs/ratatui/index.html");
         let b = norm_key("http://docs.rs/ratatui/");
         assert_eq!(a, b);
+        assert_ne!(
+            norm_key("https://example.com:8443/Type"),
+            norm_key("https://example.com/Type")
+        );
+        assert_eq!(
+            norm_key("https://example.com:443/Type"),
+            norm_key("https://example.com/Type")
+        );
+        // HTTP paths and identifiers are case-sensitive; only hosts fold.
+        assert_eq!(norm_key("https://EXAMPLE.com/Type"), "example.com/Type");
+        assert_ne!(
+            norm_key("https://example.com/Type"),
+            norm_key("https://example.com/type")
+        );
+    }
+
+    #[test]
+    fn norm_key_makes_one_arxiv_paper_of_its_abs_pdf_and_html_forms() {
+        let abs = norm_key("https://arxiv.org/abs/1706.03762");
+        assert_eq!(abs, norm_key("https://arxiv.org/pdf/1706.03762.pdf"));
+        assert_eq!(abs, norm_key("http://www.arxiv.org/html/1706.03762"));
+        assert_ne!(abs, norm_key("https://arxiv.org/abs/1706.03763"));
+        // A version is the same paper; an old-style id with a `v` in its
+        // archive name is not a version.
+        assert_eq!(abs, norm_key("https://arxiv.org/abs/1706.03762v7"));
+        assert_eq!(abs, norm_key("https://arxiv.org/pdf/1706.03762v2.pdf"));
+        assert_eq!(
+            norm_key("https://arxiv.org/abs/solv-int/9901001"),
+            "arxiv.org/abs/solv-int/9901001"
+        );
+        assert_eq!(
+            norm_key("https://arxiv.org/abs/hep-th/9901001v3"),
+            "arxiv.org/abs/hep-th/9901001"
+        );
+        assert_ne!(abs, norm_key("https://example.org/pdf/1706.03762.pdf"));
+        let per = vec![(
+            "bing".into(),
+            vec![
+                hit("https://arxiv.org/abs/1706.03762", 0),
+                hit("https://arxiv.org/pdf/1706.03762.pdf", 1),
+            ],
+        )];
+        let merged = merge(
+            &per,
+            "paper filetype:pdf",
+            Intent::Paper,
+            &HashMap::new(),
+            &Families::default(),
+            12,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].url, "https://arxiv.org/pdf/1706.03762.pdf");
+        let mut extensionless = per.clone();
+        extensionless[0].1[1].url = "https://arxiv.org/pdf/1706.03762".into();
+        let merged = merge(
+            &extensionless,
+            "paper filetype:pdf",
+            Intent::Paper,
+            &HashMap::new(),
+            &Families::default(),
+            12,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].url, "https://arxiv.org/pdf/1706.03762");
+        let ordinary = merge(
+            &per,
+            "paper",
+            Intent::Paper,
+            &HashMap::new(),
+            &Families::default(),
+            12,
+        );
+        assert_eq!(ordinary[0].url, "https://arxiv.org/abs/1706.03762");
+        let abstract_only = vec![(
+            "bing".into(),
+            vec![hit("https://arxiv.org/abs/1706.03762", 0)],
+        )];
+        let unverified = merge(
+            &abstract_only,
+            "paper filetype:pdf",
+            Intent::Paper,
+            &HashMap::new(),
+            &Families::default(),
+            12,
+        );
+        assert_eq!(unverified[0].url, "https://arxiv.org/abs/1706.03762");
     }
 
     #[test]
@@ -774,9 +1286,41 @@ mod tests {
     #[test]
     fn empty_merge_is_safe() {
         let trust = std::collections::HashMap::new();
-        let out = merge(&[], "anything", Intent::Web, &trust, 10);
+        let out = merge(
+            &[],
+            "anything",
+            Intent::Web,
+            &trust,
+            &Families::default(),
+            10,
+        );
         assert!(out.is_empty());
-        assert!(is_weak(&out, 0, "anything"));
+    }
+
+    #[test]
+    fn a_snippet_is_bounded_whatever_the_source_sends() {
+        // A 100 KB feed description used to reach the cross-encoder, which pads
+        // every pair in its batch to the longest one: 40 CPU-seconds for one
+        // search. The merge is the one place every source flows through.
+        let huge = "x".repeat(100_000);
+        let mut a = hit("https://example.com/a", 0);
+        a.snippet = huge.clone();
+        let per = vec![("bing".to_string(), vec![a])];
+        let trust = std::collections::HashMap::new();
+        let out = merge(
+            &per,
+            "example",
+            Intent::Web,
+            &trust,
+            &Families::default(),
+            10,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].snippet.chars().count() <= MAX_SNIPPET_CHARS,
+            "snippet is {} chars",
+            out[0].snippet.chars().count()
+        );
     }
 
     #[test]
@@ -790,12 +1334,35 @@ mod tests {
         raw.snippet = "Starts the process\nof fetching a resource,\treturning a promise.".into();
         let per = vec![("mdn".to_string(), vec![raw])];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "fetch api", Intent::Web, &trust, 10);
+        let out = merge(
+            &per,
+            "fetch api",
+            Intent::Web,
+            &trust,
+            &Families::default(),
+            10,
+        );
         assert_eq!(out[0].title, "fetch() global function");
         assert_eq!(
             out[0].snippet,
             "Starts the process of fetching a resource, returning a promise."
         );
+        let mut answer = hit("https://stackoverflow.com/questions/42/example", 0);
+        answer.title = "Orion configuration".into();
+        answer.snippet =
+            "Accepted answer: Orion configuration:\nserver:\n    timeout: 42\n    retries: 3"
+                .into();
+        let quoted = merge(
+            &[("stackexchange".into(), vec![answer.clone()])],
+            "Orion configuration",
+            Intent::Code,
+            &trust,
+            &Families::default(),
+            12,
+        );
+        assert_eq!(quoted[0].snippet, answer.snippet);
+        assert!(super::super::evidence::quote(&answer.snippet, 55).contains("\nserver:"));
+        assert!(!super::super::evidence::quote(&answer.snippet, 55).contains("timeout: 4"));
     }
 
     #[test]
@@ -812,7 +1379,7 @@ mod tests {
             ("ddg".to_string(), vec![real]),
         ];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "x", Intent::Web, &trust, 10);
+        let out = merge(&per, "x", Intent::Web, &trust, &Families::default(), 10);
         assert_eq!(
             out[0].snippet,
             "a genuinely longer and more informative snippet"
@@ -830,7 +1397,7 @@ mod tests {
             ("ddg".to_string(), vec![clean]),
         ];
         let trust = std::collections::HashMap::new();
-        let out = merge(&per, "rust", Intent::Web, &trust, 10);
+        let out = merge(&per, "rust", Intent::Web, &trust, &Families::default(), 10);
         assert_eq!(out[0].title, "Rust - Wikipedia");
     }
 }

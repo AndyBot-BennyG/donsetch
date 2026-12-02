@@ -94,7 +94,15 @@ fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").expect("no target os");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("no target arch");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("no manifest dir"));
-    let vendored = manifest.join("vendor").join("pdfium");
+    // `vendor/pdfium` holds whatever archive the last host build downloaded, so a
+    // cross build (an aarch64 binary from an x86_64 machine) would link the
+    // host's objects and fail with "incompatible with aarch64linux". The override
+    // gives that target its own directory, fetched and verified like the default.
+    println!("cargo:rerun-if-env-changed=DONSETCH_PDFIUM_DIR");
+    let vendored = env::var_os("DONSETCH_PDFIUM_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("vendor").join("pdfium"));
     let libdir = vendored.join("lib");
 
     let is_windows = os == "windows";
@@ -211,33 +219,40 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=src/display_name.rs");
 
-    // ── LLD auto-detection (Linux) ────────────────────────────
+    // ── Linker selection (Linux) ──────────────────────────────
     //
-    // The PDFium static archives are produced by LLVM/Clang. GNU ld
-    // on some versions/architectures can't parse the ELF machine type
-    // of LLVM-generated archive members — notably aarch64 with GNU
-    // ld 2.42+ reports "architecture: UNKNOWN!" and skips them as
-    // incompatible. Newer GNU binutils (2.44+) on x86_64 also reject
-    // LLVM CREL relocations in the same archives.
+    // The PDFium static archives are produced by LLVM/Clang with CREL
+    // (compact relocation) sections. A linker that does not know CREL does not
+    // always say so: GNU ld before 2.44 and lld before 20 skip the unknown
+    // section type, the link succeeds, and every relocation in those objects is
+    // silently left unapplied. libc++'s `iostream` init is one: its
+    // `.init_array` slot stays zero, so the binary calls a null constructor
+    // before `main` and dies with SIGSEGV at address 0 (linux-aarch64 CI,
+    // 2026-11-07, where apt's lld 18 was the linker). Newer GNU ld (2.44+)
+    // rejects CREL outright; aarch64 GNU ld also skips LLVM members as
+    // "architecture: UNKNOWN".
     //
-    // LLD handles both correctly. If ld.lld is available, we inject
-    // -fuse-ld=lld into the link step so the compiler driver (cc/gcc)
-    // uses LLD instead of GNU ld. This is transparent to the user —
-    // no RUSTFLAGS or .cargo/config.toml needed.
+    // So the link must be done by an lld of LLVM 20 or later. The toolchain's
+    // own `rust-lld` is always as new as rustc's LLVM and needs no install, so it
+    // is preferred; `ld.lld` from PATH is the fallback when it is at least that new.
+    // Both are handed to the compiler driver (`-fuse-ld=lld` plus `-B` for where
+    // the driver finds `ld.lld`), so an older `ld.lld` earlier in PATH cannot win.
     if os == "linux" || os == "android" {
-        let lld_available = Command::new("ld.lld")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if lld_available {
-            println!("cargo:rustc-link-arg=-fuse-ld=lld");
-        } else if arch == "aarch64" {
-            eprintln!(
-                "warning: donsetch: LLD not found. GNU ld on aarch64 may fail \
-                 to link LLVM-produced PDFium archives. \
-                 Install lld (e.g., apt install lld / pkg install lld) and rebuild."
-            );
+        match crel_capable_lld() {
+            Some(dir) => {
+                println!("cargo:rustc-link-arg=-fuse-ld=lld");
+                if let Some(dir) = dir {
+                    println!("cargo:rustc-link-arg=-B{}", dir.display());
+                }
+            }
+            None if user_chose_a_linker() => {}
+            None => println!(
+                "cargo:warning=donsetch: no lld of LLVM 20 or later found. The PDFium \
+                 static archives use CREL relocations, which an older linker skips \
+                 without an error, producing a binary that crashes before main. \
+                 Use a Rust toolchain that ships rust-lld, install lld 20+, or name \
+                 a CREL-capable linker (mold 2.38+) in RUSTFLAGS."
+            ),
         }
     }
 
@@ -274,9 +289,9 @@ fn main() {
     // ONNX Runtime is now dynamically loaded (ort load-dynamic).
     // The C++ global constructor deadlock that affected aarch64
     // with static linking no longer occurs at process start.
-    // ONNX is dlopen'd at runtime only when OCR/rerank is used.
+    // ONNX is dlopen'd at runtime only when OCR is used.
     // The aarch64 ONNX prebuilt is not available from pyke, so
-    // aarch64 builds simply lack OCR/rerank (reported at runtime).
+    // aarch64 builds simply lack OCR (reported at runtime).
 
     // ── ONNX Runtime shared library (dynamic loading) ────────
     //
@@ -289,9 +304,8 @@ fn main() {
     // linked. Instead, we build a shared library (.so/.dylib/.dll)
     // from the prebuilt static archive at build time, and dlopen it
     // at runtime after an AVX check. Non-AVX CPUs get a working binary
-    // (minus OCR/rerank) instead of SIGILL.
-    let has_onnx =
-        env::var_os("CARGO_FEATURE_OCR").is_some() || env::var_os("CARGO_FEATURE_RERANK").is_some();
+    // (minus OCR) instead of SIGILL.
+    let has_onnx = env::var_os("CARGO_FEATURE_OCR").is_some();
     if has_onnx {
         if let Some(info) = onnx_target_info(&os, &arch) {
             // Every ONNX target fetches Microsoft's shared library
@@ -302,9 +316,7 @@ fn main() {
             // Anything without a pinned prebuilt (aarch64 Linux's
             // loader deadlocks; Android is unsupported): the
             // features compile and report unavailable at runtime.
-            eprintln!(
-                "donsetch build: OCR/rerank enabled, no pinned ONNX prebuilt for {os}-{arch}"
-            );
+            eprintln!("donsetch build: OCR enabled, no pinned ONNX prebuilt for {os}-{arch}");
         }
     }
 
@@ -435,6 +447,159 @@ fn target_pair(os: &str, arch: &str) -> &'static str {
     }
 }
 
+/// The oldest LLVM whose lld reads CREL relocations without an experimental flag.
+const LLD_WITH_CREL: u32 = 20;
+
+/// `Some(None)`: the `ld.lld` the driver already finds is new enough.
+/// `Some(Some(dir))`: pass `-B<dir>` so the driver finds the `ld.lld` in `dir`.
+/// `None`: no lld that reads CREL.
+fn crel_capable_lld() -> Option<Option<PathBuf>> {
+    // The toolchain's own lld, as new as rustc's LLVM.
+    if let Some(dir) = toolchain_lld_dir()
+        && lld_major(&dir.join("ld.lld")).is_some_and(|major| major >= LLD_WITH_CREL)
+    {
+        return Some(Some(dir));
+    }
+    // Otherwise the newest `ld.lld` on PATH, if it is new enough.
+    let path = env::var_os("PATH")?;
+    let mut best: Option<(u32, PathBuf)> = None;
+    let mut first: Option<PathBuf> = None;
+    for dir in env::split_paths(&path) {
+        let candidate = dir.join("ld.lld");
+        if let Some(major) = lld_major(&candidate) {
+            first.get_or_insert_with(|| dir.clone());
+            if best.as_ref().is_none_or(|(have, _)| major > *have) {
+                best = Some((major, dir));
+            }
+        }
+    }
+    let (major, dir) = best?;
+    if major < LLD_WITH_CREL {
+        return None;
+    }
+    // The first `ld.lld` in PATH is the one the driver would pick on its own.
+    Some((first.as_ref() != Some(&dir)).then_some(dir))
+}
+
+/// `<sysroot>/lib/rustlib/<host>/bin/gcc-ld`: the directory where the toolchain
+/// keeps an `ld.lld` for a compiler driver to find through `-B`.
+fn toolchain_lld_dir() -> Option<PathBuf> {
+    let rustc = env::var_os("RUSTC")?;
+    let host = env::var("HOST").ok()?;
+    let out = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    let sysroot = String::from_utf8(out.stdout).ok()?;
+    let dir = PathBuf::from(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join("gcc-ld");
+    dir.join("ld.lld").is_file().then_some(dir)
+}
+
+/// The LLVM major version of the lld at `path`, from "LLD 22.1.8 (...)" (a distro
+/// prefixes its name: "Debian LLD 18.1.3 (...)").
+fn lld_major(path: &Path) -> Option<u32> {
+    let out = Command::new(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut words = text.split_whitespace().skip_while(|word| *word != "LLD");
+    words.next()?;
+    words.next()?.split('.').next()?.parse().ok()
+}
+
+/// True when RUSTFLAGS already names a linker or a `-fuse-ld`, which is the
+/// user's decision (this repo's own mold config is one).
+fn user_chose_a_linker() -> bool {
+    env::var("CARGO_ENCODED_RUSTFLAGS")
+        .map(|flags| flags.contains("fuse-ld") || flags.contains("linker="))
+        .unwrap_or(false)
+}
+
+/// Download one pinned release asset to `dest`, returning whether it landed.
+///
+/// GitHub's `releases/download` transfer path answers 504 under load while the
+/// same asset is healthy through the REST API (measured 2026-11-08: every
+/// platform leg of the v5.1.0 release failed on that 504). So: the plain path
+/// first, then the authenticated API asset URL. Both land in `dest` and every
+/// caller verifies a pinned sha256 afterwards, so the fallback cannot change
+/// what a build ends up using.
+fn download_release_asset(dest: &Path, url: &str) -> bool {
+    let try_curl = |target: &str| {
+        Command::new("curl")
+            .args([
+                "-fSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--retry",
+                "3",
+                "-o",
+            ])
+            .arg(dest)
+            .arg(target)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or_else(|e| panic!("download: failed to spawn curl ({e}) — install curl"))
+    };
+    if try_curl(url) {
+        return true;
+    }
+    // https://github.com/<owner>/<repo>/releases/download/<tag>/<name>
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let Some(name) = rest.rsplit('/').next() else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let Some(&tag) = parts.get(4) else {
+        return false;
+    };
+    let (Some(owner), Some(repo)) = (parts.first(), parts.get(1)) else {
+        return false;
+    };
+    // The tag segment is URL-encoded: pdfium-static tags a release
+    // `chromium/7809`, and a raw slash in the path answers 404, which then
+    // reads as "no such asset" when the asset is right there.
+    let tag = tag.replace('/', "%2F");
+    let api = Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{owner}/{repo}/releases/tags/{tag}"),
+            "--jq",
+            &format!(".assets[]|select(.name==\"{name}\")|.url"),
+        ])
+        .output();
+    let Ok(out) = api else { return false };
+    let asset_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || asset_url.is_empty() {
+        eprintln!("download: no API asset URL for {name} ({url})");
+        return false;
+    }
+    eprintln!("download: retrying {name} through the API asset URL");
+    Command::new("curl")
+        .args([
+            "-fSL",
+            "--retry",
+            "3",
+            "-H",
+            "Accept: application/octet-stream",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(&asset_url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Download the pinned PDFium release into `vendored` when missing.
 ///
 /// Linux/macOS: static archive from kognitos/pdfium-static.
@@ -480,26 +645,11 @@ fn fetch_pdfium(os: &str, arch: &str, vendored: &Path) {
     let tgz = vendored.join(&tgz_name);
     let _ = fs::create_dir_all(vendored);
 
+    // Same rule as ONNX: a stale or partial tarball is deleted, never reused.
+    let _ = fs::remove_file(&tgz);
     eprintln!("donsetch build: fetching pdfium {pair} from {url}");
-    let status = Command::new("curl")
-        .args([
-            "-fSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--retry",
-            "3",
-            "-o",
-        ])
-        .arg(&tgz)
-        .arg(&url)
-        .status()
-        .unwrap_or_else(|e| {
-            panic!("pdfium: failed to spawn curl ({e}) — install curl: apt install curl")
-        });
-    if !status.success() {
-        panic!("pdfium: curl download failed for {url}");
+    if !download_release_asset(&tgz, &url) {
+        panic!("pdfium: download failed for {url}");
     }
 
     let mut f = fs::File::open(&tgz).expect("pdfium: cannot open downloaded tarball");
@@ -543,24 +693,35 @@ fn fetch_pdfium(os: &str, arch: &str, vendored: &Path) {
 /// Linux/Windows (the prebuilt shared library; built against older
 /// glibc than the pyke archive relink we used before, GLIBC_2.27 max
 /// required vs 2.38, and free of `__isoc23_*`/2.38-only imports, so
-/// OCR/rerank work on every distro from Ubuntu 18.04 onward), and
+/// OCR work on every distro from Ubuntu 18.04 onward), and
 /// v1.23.2 for macOS (#316: the last Developer-ID-signed macOS build;
 /// 1.24.2+ mac tarballs are ad-hoc signed and raise the minimum to
 /// macOS 14, while 1.23.2 asks 13.4). SHA256 pins verified at download.
 struct OnnxTarget {
     url: &'static str,
     sha256: &'static str,
-    /// Path of the real shared library inside the archive.
+    /// Path of the real shared library inside the GitHub release archive.
     inner_lib: &'static str,
+    /// Official Microsoft NuGet `.nupkg` carrying the identical signed binary
+    /// (`microsoft/onnxruntime` on GitHub returned 404 across CI on 2026-11-18).
+    nuget_url: &'static str,
+    /// Inclusive byte range (`start-end`) of the raw DEFLATE stream for
+    /// `nuget_inner_lib` inside the immutable `.nupkg` (5–11 MB vs 124 MB).
+    nuget_range: &'static str,
+    /// Entry path inside the `.nupkg` zip if a proxy ignores `Range`.
+    nuget_inner_lib: &'static str,
+    /// Pinned SHA-256 of the extracted shared library itself (identical across
+    /// Microsoft's NuGet `.nupkg` and GitHub release archives).
+    lib_sha256: &'static str,
     /// File name we ship it as, next to the binary.
     shared_name: &'static str,
-    /// How Microsoft packaged this target's release.
+    /// How Microsoft packaged this target's GitHub release.
     archive: OnnxArchive,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnnxArchive {
-    /// `.tgz` (Linux): a gzip'd tar.
+    /// `.tgz` (Linux/macOS): a gzip'd tar.
     Tgz,
     /// `.zip` (Windows).
     Zip,
@@ -572,24 +733,35 @@ enum OnnxArchive {
 /// Linux aarch64 is deliberately absent (the official aarch64 prebuilt
 /// deadlocks in the loader; see the NOTE in the match below).
 fn onnx_target_info(os: &str, arch: &str) -> Option<OnnxTarget> {
-    let (url, sha256, inner_lib, shared_name, archive) = match (os, arch) {
-        ("linux", "x86_64") => (
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-linux-x64-1.24.2.tgz",
-            "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
-            "onnxruntime-linux-x64-1.24.2/lib/libonnxruntime.so.1.24.2",
-            "libonnxruntime.so",
-            OnnxArchive::Tgz,
-        ),
+    const NUGET_1242: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg";
+    const NUGET_1232: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg";
+
+    match (os, arch) {
+        ("linux", "x86_64") => Some(OnnxTarget {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-linux-x64-1.24.2.tgz",
+            sha256: "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
+            inner_lib: "onnxruntime-linux-x64-1.24.2/lib/libonnxruntime.so.1.24.2",
+            nuget_url: NUGET_1242,
+            nuget_range: "96401271-104317083",
+            nuget_inner_lib: "runtimes/linux-x64/native/libonnxruntime.so",
+            lib_sha256: "ffc84d48e845cf0b562ba4ea5ca32aaafc0d4069019fef4f63095b307d0270ad",
+            shared_name: "libonnxruntime.so",
+            archive: OnnxArchive::Tgz,
+        }),
         // Windows x64: the same release, Microsoft's CPU-only build
         // (no DirectML import). Loaded at runtime like the Linux .so
         // (#277, #298); the exe no longer links ONNX statically.
-        ("windows", "x86_64") => (
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip",
-            "8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0",
-            "onnxruntime-win-x64-1.24.2/lib/onnxruntime.dll",
-            "onnxruntime.dll",
-            OnnxArchive::Zip,
-        ),
+        ("windows", "x86_64") => Some(OnnxTarget {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip",
+            sha256: "8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0",
+            inner_lib: "onnxruntime-win-x64-1.24.2/lib/onnxruntime.dll",
+            nuget_url: NUGET_1242,
+            nuget_range: "119169064-124414267",
+            nuget_inner_lib: "runtimes/win-x64/native/onnxruntime.dll",
+            lib_sha256: "114947d633e6844ce3c4b51ef6678f776628571d08a5763859c61642c8dcca9c",
+            shared_name: "onnxruntime.dll",
+            archive: OnnxArchive::Zip,
+        }),
         // macOS (#316), both arches: Microsoft's last signed mac
         // builds. 1.24.2+ mac tarballs exist but are ad-hoc signed
         // only and raise the minimum to macOS 14; 1.23.2 is the last
@@ -597,36 +769,158 @@ fn onnx_target_info(os: &str, arch: &str) -> Option<OnnxTarget> {
         // review: CMS blob, Microsoft Corporation UBF8T346G9). The
         // crate's api-23 floor serves it, the GetApi table is
         // append-only.
-        ("macos", "aarch64") => (
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-arm64-1.23.2.tgz",
-            "b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856",
-            "onnxruntime-osx-arm64-1.23.2/lib/libonnxruntime.1.23.2.dylib",
-            "libonnxruntime.dylib",
-            OnnxArchive::Tgz,
-        ),
-        ("macos", "x86_64") => (
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-x86_64-1.23.2.tgz",
-            "d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6",
-            "onnxruntime-osx-x86_64-1.23.2/lib/libonnxruntime.1.23.2.dylib",
-            "libonnxruntime.dylib",
-            OnnxArchive::Tgz,
-        ),
+        ("macos", "aarch64") => Some(OnnxTarget {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-arm64-1.23.2.tgz",
+            sha256: "b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856",
+            inner_lib: "onnxruntime-osx-arm64-1.23.2/lib/libonnxruntime.1.23.2.dylib",
+            nuget_url: NUGET_1232,
+            nuget_range: "90931007-100752057",
+            nuget_inner_lib: "runtimes/osx-arm64/native/libonnxruntime.dylib",
+            lib_sha256: "d306d2bc768540766c7ed8a1e0ff05d2870c77a934ebeee4a7bafa1b732ef299",
+            shared_name: "libonnxruntime.dylib",
+            archive: OnnxArchive::Tgz,
+        }),
+        ("macos", "x86_64") => Some(OnnxTarget {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-x86_64-1.23.2.tgz",
+            sha256: "d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6",
+            inner_lib: "onnxruntime-osx-x86_64-1.23.2/lib/libonnxruntime.1.23.2.dylib",
+            nuget_url: NUGET_1232,
+            nuget_range: "100752132-112250237",
+            nuget_inner_lib: "runtimes/osx-x64/native/libonnxruntime.dylib",
+            lib_sha256: "8c9c78de65ea3786f987c0d980e9c1b13a3a5fbc6b3e2965ba05b450e6e4c054",
+            shared_name: "libonnxruntime.dylib",
+            archive: OnnxArchive::Tgz,
+        }),
         // NOTE: onnxruntime-linux-aarch64-1.24.2 exists but dlopen'ing
         // it from this binary deadlocks inside the loader on native
         // aarch64 (proven by the CI payload probe timing out at its
         // exact 15s guard in the v3.4.2 arm64 experiment). Same
         // family as pykeio/ort #579. ARM64 therefore ships without
-        // OCR/rerank (doctor reports "not compiled"; the honest
+        // OCR (doctor reports "not compiled"; the honest
         // guard message explains it where relevant).
-        _ => return None,
-    };
-    Some(OnnxTarget {
-        url,
-        sha256,
-        inner_lib,
-        shared_name,
-        archive,
-    })
+        _ => None,
+    }
+}
+
+/// Acquire the pinned ONNX Runtime shared library bytes, trying:
+///   1. Official Microsoft NuGet `.nupkg` byte-range slice (5–11 MB DEFLATE),
+///   2. Full Microsoft NuGet `.nupkg` zip download if a proxy strips `Range`,
+///   3. Official `microsoft/onnxruntime` GitHub Releases archive.
+///
+/// Every path verifies `info.lib_sha256` on the extracted library.
+fn acquire_onnx_lib_bytes(info: &OnnxTarget, vendored: &Path) -> Vec<u8> {
+    let slice_path = vendored.join("onnx.nuget.slice");
+    let _ = fs::remove_file(&slice_path);
+
+    // 1. Fast byte-range fetch of just the target's compressed ZIP entry from NuGet.
+    eprintln!(
+        "donsetch build: fetching ONNX Runtime ({}) from {}",
+        info.shared_name, info.nuget_url
+    );
+    let range_ok = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "3",
+            "-r",
+            info.nuget_range,
+            "-o",
+        ])
+        .arg(&slice_path)
+        .arg(info.nuget_url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if range_ok && let Ok(raw) = fs::read(&slice_path) {
+        let _ = fs::remove_file(&slice_path);
+        let decoded = if raw.starts_with(b"PK\x03\x04") {
+            extract_zip_entry(&raw, info.nuget_inner_lib)
+        } else {
+            let mut out = Vec::with_capacity(24 * 1024 * 1024);
+            flate2::read::DeflateDecoder::new(&raw[..])
+                .read_to_end(&mut out)
+                .ok()
+                .map(|_| out)
+        };
+        if let Some(entry) = decoded
+            && sha256_hex(&entry) == info.lib_sha256
+        {
+            return entry;
+        }
+        eprintln!(
+            "donsetch build: NuGet range slice did not match expected digest; trying full package"
+        );
+    }
+    let _ = fs::remove_file(&slice_path);
+
+    // 2. Full NuGet `.nupkg` fallback (when an intermediate proxy strips Range).
+    let nupkg_path = vendored.join("onnx.nupkg");
+    let _ = fs::remove_file(&nupkg_path);
+    let full_ok = Command::new("curl")
+        .args([
+            "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "3",
+            "-o",
+        ])
+        .arg(&nupkg_path)
+        .arg(info.nuget_url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if full_ok && let Ok(raw) = fs::read(&nupkg_path) {
+        let _ = fs::remove_file(&nupkg_path);
+        if let Some(entry) = extract_zip_entry(&raw, info.nuget_inner_lib)
+            && sha256_hex(&entry) == info.lib_sha256
+        {
+            return entry;
+        }
+    }
+    let _ = fs::remove_file(&nupkg_path);
+
+    // 3. GitHub Releases fallback (`microsoft/onnxruntime`).
+    let tarball = vendored.join(match info.archive {
+        OnnxArchive::Tgz => "onnx.tgz",
+        OnnxArchive::Zip => "onnx.zip",
+    });
+    let _ = fs::remove_file(&tarball);
+    eprintln!(
+        "donsetch build: falling back to GitHub release {}",
+        info.url
+    );
+    if !download_release_asset(&tarball, info.url) {
+        panic!(
+            "ONNX: download failed from both NuGet ({}) and GitHub ({})",
+            info.nuget_url, info.url
+        );
+    }
+
+    let mut f = fs::File::open(&tarball).expect("ONNX: cannot open tarball");
+    let mut buf = Vec::with_capacity(16 * 1024 * 1024);
+    f.read_to_end(&mut buf).expect("ONNX: cannot read tarball");
+    let _ = fs::remove_file(&tarball);
+    let got = sha256_hex(&buf);
+    assert_eq!(
+        got, info.sha256,
+        "ONNX: archive sha256 mismatch (expected {}, got {})",
+        info.sha256, got
+    );
+
+    match info.archive {
+        OnnxArchive::Tgz => extract_tarball_entry(&buf, info.inner_lib),
+        OnnxArchive::Zip => extract_zip_entry(&buf, info.inner_lib),
+    }
+    .unwrap_or_else(|| panic!("ONNX: {} not found in archive", info.inner_lib))
 }
 
 /// Download the official ONNX Runtime prebuilt, verify its SHA256, and
@@ -650,48 +944,13 @@ fn fetch_onnx_prebuilt(info: OnnxTarget, manifest: &Path) {
         return;
     }
 
-    // 1. Download the archive.
-    let tarball = vendored.join(match info.archive {
-        OnnxArchive::Tgz => "onnx.tgz",
-        OnnxArchive::Zip => "onnx.zip",
-    });
-    eprintln!("donsetch build: fetching ONNX Runtime from {}", info.url);
-    let status = Command::new("curl")
-        .args([
-            "-fSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--retry",
-            "3",
-            "-o",
-        ])
-        .arg(&tarball)
-        .arg(info.url)
-        .status()
-        .unwrap_or_else(|e| panic!("ONNX: failed to spawn curl ({e})"));
-    if !status.success() {
-        panic!("ONNX: curl download failed for {}", info.url);
-    }
-
-    // 2. Verify SHA-256.
-    let mut f = fs::File::open(&tarball).expect("ONNX: cannot open tarball");
-    let mut buf = Vec::with_capacity(16 * 1024 * 1024);
-    f.read_to_end(&mut buf).expect("ONNX: cannot read tarball");
-    let got = sha256_hex(&buf);
+    let entry = acquire_onnx_lib_bytes(&info, &vendored);
+    let got_lib = sha256_hex(&entry);
     assert_eq!(
-        got, info.sha256,
-        "ONNX: sha256 mismatch (expected {}, got {})",
-        info.sha256, got
+        got_lib, info.lib_sha256,
+        "ONNX: extracted shared lib sha256 mismatch (expected {}, got {})",
+        info.lib_sha256, got_lib
     );
-
-    // 3. Extract the shared library from the archive.
-    let entry = match info.archive {
-        OnnxArchive::Tgz => extract_tarball_entry(&buf, info.inner_lib),
-        OnnxArchive::Zip => extract_zip_entry(&buf, info.inner_lib),
-    }
-    .unwrap_or_else(|| panic!("ONNX: {} not found in archive", info.inner_lib));
     fs::write(&shared_path, &entry).expect("ONNX: cannot write shared lib");
 
     // 4. Sanity: the file must be a plausible shared library of its
@@ -719,8 +978,6 @@ fn fetch_onnx_prebuilt(info: OnnxTarget, manifest: &Path) {
         _ => &entry[..4] == b"\x7fELF",
     };
     assert!(magic_ok, "ONNX: extracted file is not a shared library");
-
-    let _ = fs::remove_file(&tarball);
 
     // 5. Copy to output directories.
     copy_onnx_shared_lib(&shared_path);

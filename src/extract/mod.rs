@@ -1,13 +1,15 @@
 //! DonSift : the extraction engine of DonSeTch.
 //!
 //! HTML bytes in → agent-native markdown out. Block model, not
-//! article text: typed blocks with heading breadcrumbs power BM25
-//! focus, stable pagination, and token-war rendering policies.
+//! article text: typed blocks with heading breadcrumbs power crawl's
+//! BM25 focus, stable pagination, and token-war rendering policies.
+//! `web_fetch` views the extracted markdown through [`view`].
 //!
 //! Pipeline: decode charset → parse once (no mutation) → metadata →
-//! scope (selector or density-scored main) → segment blocks →
-//! focus filter → render markdown → paginate.
+//! density-scored main → segment blocks → focus filter → render
+//! markdown → paginate.
 
+mod amount;
 pub mod blocks;
 pub mod charset;
 pub mod fallback;
@@ -25,72 +27,71 @@ pub mod quality;
 pub mod reddit;
 pub mod render;
 pub mod score;
+pub mod view;
+
+/// Rows of identifiers and numbers with almost no prose: a metrics/config
+/// table (a WAF quota reply), not a document. A page of records carries names,
+/// sentences or repeated prose; this does not.
+pub(crate) fn metric_table(markdown: &str) -> bool {
+    let mut prose_chars = 0usize;
+    let mut keys = 0usize;
+    for line in markdown.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('|') {
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            // A vertical key/value table: `| user_id | <uuid> |`, one snake_case
+            // metric per row. A record table has a header row and more columns.
+            if cells.len() == 2
+                && cells[0]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && cells[0].chars().any(|c| c == '_')
+            {
+                keys += 1;
+            }
+        } else if !line.starts_with('-') {
+            // A blockquote (`>`) is prose too; it just is not a list item.
+            prose_chars += line.chars().count();
+        }
+    }
+    // A page may carry a metrics table beside its prose (a profile's stats next
+    // to a WAF quota blob); only a table that is the document is refused.
+    keys >= 4 && prose_chars < 120 && markdown.chars().count() < 1_200
+}
 
 #[cfg(test)]
 mod tests;
 
 use scraper::Html;
 
+/// How to extract a document. `web_fetch`'s views (outline, section, focus
+/// passages, must_contain) project the extracted markdown afterwards, in
+/// [`view`]; crawl narrows each page with `focus` here.
 #[derive(Default, Clone)]
 pub struct ExtractOptions {
     /// BM25 relevance query: keep only blocks matching, with context.
     pub focus: Option<String>,
-    /// CSS selector: extract only from matching subtrees.
-    pub selector: Option<String>,
     /// Max chars of markdown to return (default 16_000).
     pub max_chars: Option<usize>,
     /// Resume offset into the (post-focus) markdown.
     pub offset: usize,
     /// Keep [text](url) links; default strips to text (token saver).
     pub include_links: bool,
-    /// Keep ![alt](src) media lines; default drops them.
-    pub include_media: bool,
-    /// Outline only: heading tree, no body text. Lets an
-    /// agent read structure first, then target a section.
-    pub toc: bool,
-    /// Scope to one heading section (substring, case-
-    /// insensitive). Pairs with toc.
-    pub section: Option<String>,
-    /// Probe (v3): verification query : when set, the extraction
-    /// runs in full but the output is reduced to hit/no-hit plus
-    /// short context excerpts around matches. The page never
-    /// enters the agent's context wholesale. Case-insensitive
-    /// substring; `/re/` syntax = regex.
-    pub must_contain: Option<String>,
-}
-
-impl ExtractOptions {
-    /// A regex probe: `must_contain` wrapped in slashes.
-    pub fn probe_is_regex(&self) -> bool {
-        self.must_contain.as_deref().is_some_and(|m| {
-            if !m.starts_with('/') || m.len() < 3 {
-                return false;
-            }
-            let inner = &m[1..];
-            match inner.rfind('/') {
-                Some(pos) if pos >= 1 => inner[pos + 1..].chars().all(char::is_alphabetic),
-                _ => false,
-            }
-        })
-    }
-
-    /// The probe pattern with regex slashes and trailing flags stripped.
-    pub fn probe_pattern(&self) -> &str {
-        match &self.must_contain {
-            Some(m) if self.probe_is_regex() => {
-                let inner = &m[1..];
-                let at = inner.rfind('/').unwrap_or(inner.len());
-                &inner[..at]
-            }
-            Some(m) => m,
-            None => "",
-        }
-    }
+    /// Keep links as their real addresses. The default hands the caller
+    /// short handles in their place, once the document is rendered.
+    pub link_urls: bool,
+    /// The fetch layer verified this body as content: bot-wall markers in it
+    /// (an interstitial's words, a vendor script) are not a wall. Login walls
+    /// and paywalls are still reported.
+    pub verified: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
 pub struct PartialContent {
-    pub reason: &'static str,
+    pub reason: std::borrow::Cow<'static, str>,
     pub items_found: usize,
     pub items_total: Option<usize>,
 }
@@ -115,12 +116,25 @@ pub struct Extracted {
     pub focus_omitted: bool,
     /// Rough token estimate (chars / 4) of the returned markdown.
     pub tokens_est: usize,
-    /// True when the page was large but almost no content
-    /// extracted : a JS shell. Tier 2's job.
+    /// True when the read is not the page's content: an app shell, a
+    /// sign-in gate, a loading placeholder or a notice standing in for
+    /// it. For an HTML document this is the substance verdict in `page`,
+    /// never a size: a short page with real content is not thin.
     pub thin: bool,
+    /// The substance verdict for the HTML document this read came from
+    /// (`detect::substance`). None when the text did not come from the
+    /// document's DOM: a PDF, a feed, an adapter or embedded data.
+    pub page: Option<crate::detect::substance::Verdict>,
     /// Best-guess content kind from block composition.
     /// Conservative: only non-Page when confident.
     pub content_kind: ContentKind,
+    /// Where `lang` came from: "html_lang" or "meta" (a declaration, which
+    /// can be wrong), or None when the page declared nothing. Without a
+    /// declaration `lang` is "unknown" rather than a guess from the script.
+    pub lang_source: Option<&'static str>,
+    /// Dominant writing script actually observed in the text, independent of
+    /// any declaration (drives tokenization: CJK, Devanagari, Latin).
+    pub script: Option<language::Script>,
     /// Detected language (BCP-47 code: "en", "zh", "ja", etc.).
     #[allow(dead_code)]
     pub lang: String,
@@ -150,24 +164,21 @@ pub struct Extracted {
     pub partial: Option<PartialContent>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContentKind {
     Article,
     Listing,
     Forum,
     Docs,
     Table,
+    Json,
+    Text,
     Page, // unsure
 }
 
 #[derive(Debug)]
 pub enum ExtractError {
     Wall(crate::detect::walls::Verdict),
-    BadSelector(String),
-    SelectorNoMatch {
-        selector: String,
-        inspected: usize,
-    },
     /// The body was refused (nesting gate) or the parse did not finish off the worker (budget, or the task died).
     Failed(String),
 }
@@ -176,14 +187,6 @@ impl std::fmt::Display for ExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExtractError::Wall(v) => write!(f, "access wall: {v:?}"),
-            ExtractError::BadSelector(s) => write!(f, "invalid CSS selector: {s}"),
-            ExtractError::SelectorNoMatch {
-                selector,
-                inspected,
-            } => write!(
-                f,
-                "CSS selector {selector:?} matched no elements ({inspected} inspected)"
-            ),
             ExtractError::Failed(s) => write!(f, "{s}"),
         }
     }
@@ -389,21 +392,11 @@ pub fn extract(
     let max_chars = opts.max_chars.unwrap_or(16_000).max(200);
 
     // Non-HTML passthrough (json/text/xml): no extraction lies.
-    let ct = content_type.to_lowercase();
+    let ct = content_type.trim().to_lowercase();
     let is_pdf = body.len() >= 5 && body.starts_with(b"%PDF-") || ct.contains("pdf");
 
-    if let Some(selector) = &opts.selector {
-        scraper::Selector::parse(selector)
-            .map_err(|_| ExtractError::BadSelector(selector.clone()))?;
-        if is_pdf || (!ct.contains("html") && !body_starts_with_html(body)) {
-            return Err(ExtractError::SelectorNoMatch {
-                selector: selector.clone(),
-                inspected: 0,
-            });
-        }
-    }
-
     if !is_pdf
+        && !opts.verified
         && body_starts_with_html(body)
         && let Some(vendor) = crate::detect::walls::detect_interstitial(body)
     {
@@ -412,7 +405,7 @@ pub fn extract(
         ));
     }
 
-    if opts.selector.is_none() && !is_pdf && (ct.contains("xml") || body.starts_with(b"<?xml")) {
+    if !is_pdf && (ct.contains("xml") || body.starts_with(b"<?xml")) {
         let text = charset::decode(body, content_type);
         let mut entries = Vec::new();
         crate::crawl::sitemap::parse_sitemap(&text, &mut entries, 10_000);
@@ -431,10 +424,9 @@ pub fn extract(
     // Feeds (RSS/Atom/JSON Feed): structured rendering, never a
     // raw XML blob. Checked BEFORE passthrough : feed content
     // types (text/xml, application/rss+xml…) never say "html".
-    if opts.selector.is_none()
-        && !is_pdf
+    if !is_pdf
         && feed::is_feed(&ct, body)
-        && let Some(ex) = feed::extract(body, url, opts)
+        && let Some(ex) = feed::extract(body, content_type, url, opts)
     {
         return Ok(ex);
     }
@@ -443,57 +435,32 @@ pub fn extract(
     // registry's URL rewrites (reddit .json, package APIs) render
     // structured : BEFORE the non-HTML passthrough so adapter JSON
     // never dumps raw.
-    if opts.selector.is_none()
-        && !is_pdf
-        && let Some(ex) = crate::adapters::extract_json(body, &ct, url, opts)
-    {
+    if !is_pdf && let Some(ex) = crate::adapters::extract_json(body, &ct, url, opts) {
         return Ok(ex);
     }
 
-    // A "text/plain" body that is actually HTML (misconfigured
-    // servers, raw git URLs): parse it as HTML, not as literal
-    // text full of angle brackets.
-    let plain_is_html =
-        !ct.is_empty() && !ct.contains("html") && !is_pdf && body_starts_with_html(body);
+    // A non-HTML or missing Content-Type body that actually starts with HTML
+    // (misconfigured servers, raw git URLs, S3 buckets omitting Content-Type):
+    // parse it as HTML; otherwise preserve plain text / markdown structure
+    // rather than flattening lines through the HTML pipeline (#466).
+    let is_html_ct = ct.contains("html");
+    let sniffed_html = !is_html_ct && !is_pdf && body_starts_with_html(body);
 
-    if !ct.is_empty() && !ct.contains("html") && !is_pdf && !plain_is_html {
-        // Probe applies to non-HTML bodies too. A must_contain on a
-        // text/plain or json/xml response returns MATCH/NO-MATCH plus
-        // excerpts like the HTML path, never the full document.
-        let text = String::from_utf8_lossy(body);
-        if let Some(v) = crate::detect::walls::text_wall(&text) {
+    if !is_html_ct && !is_pdf && !sniffed_html {
+        let text = charset::decode_declared(body, content_type);
+        if let Some(v) = crate::detect::walls::text_wall(&text)
+            && !(opts.verified && bot_wall(v))
+        {
             return Err(ExtractError::Wall(v));
         }
-        if let Some(pattern) = &opts.must_contain
-            && !pattern.trim().is_empty()
-        {
-            let md = probe_render(&text, opts.probe_pattern(), opts.probe_is_regex());
-            return Ok(Extracted {
-                tokens_est: md.len() / 4,
-                total_chars: text.len(),
-                markdown: md,
-                title: None,
-                byline: None,
-                published: None,
-                site: None,
-                next_offset: None,
-                thin: false,
-                content_kind: ContentKind::Page,
-                blocks_total: 1,
-                blocks_shown: 1,
-                focus_omitted: false,
-                lang: "unknown".to_string(),
-                quality: 1.0,
-                pdf_pages: None,
-                images: vec![],
-                fingerprint: None,
-                via: Some("format:text"),
-                partial: None,
-            });
-        }
         let (slice, next) = paginate(&text, opts.offset, max_chars);
+        let trimmed_text = text.trim();
+        let is_json = ct.contains("json")
+            || ((trimmed_text.starts_with('{') || trimmed_text.starts_with('['))
+                && serde_json::from_str::<serde_json::Value>(trimmed_text).is_ok());
 
         return Ok(Extracted {
+            page: None,
             tokens_est: slice.len() / 4,
             total_chars: text.len(),
             markdown: slice,
@@ -506,13 +473,24 @@ pub fn extract(
             blocks_shown: 1,
             focus_omitted: false,
             thin: false,
-            content_kind: ContentKind::Page,
+            content_kind: if is_json {
+                ContentKind::Json
+            } else {
+                ContentKind::Text
+            },
             lang: "unknown".to_string(),
+
+            lang_source: None,
+            script: None,
             quality: 0.0,
             pdf_pages: None,
             images: Vec::new(),
             fingerprint: None,
-            via: Some("format:text"),
+            via: Some(if is_json {
+                "format:json"
+            } else {
+                "format:text"
+            }),
             partial: None,
         });
     }
@@ -533,6 +511,7 @@ pub fn extract(
                     url,
                     opts,
                     max_chars,
+                    None,
                     None,
                 );
             }
@@ -594,7 +573,10 @@ pub fn extract(
     }
 
     let doc = Html::parse_document(&html_text);
-    let base = metadata::base_url(&doc).unwrap_or_else(|| url.to_string());
+    // What the document carries, read once from its structure: the thin
+    // verdict for every read of it below.
+    let page = crate::detect::substance::assess(&doc, url);
+    let base = metadata::base_url(&doc, url);
     let mut meta = metadata::metadata(&doc);
     if url::Url::parse(url)
         .ok()
@@ -608,7 +590,7 @@ pub fn extract(
     let lang_info = language::detect(&doc);
 
     // A large page that yields almost nothing is a JS
-    // shell (Medium, SPAs) : flag it for tier 2 routing.
+    // shell (Medium, SPAs) : flag it.
     let thin_flag = raw_len > 50_000;
 
     // Skeleton/SPA loading detection. Only use aria-busy :
@@ -620,39 +602,29 @@ pub fn extract(
     // to_lowercase() allocation just to count three markers.
     let has_skeletons = count_ascii_ci(&html_text, "aria-busy=\"true\"", 3) >= 3;
 
-    // Explicit scopes never widen, including when a selected region is tiny.
-    let roots: Vec<scraper::ElementRef<'_>> = match &opts.selector {
-        Some(sel) => {
-            let parsed = scraper::Selector::parse(sel)
-                .map_err(|_| ExtractError::BadSelector(sel.clone()))?;
-            let matched: Vec<scraper::ElementRef<'_>> = doc.select(&parsed).collect();
-            if matched.is_empty() {
-                return Err(ExtractError::SelectorNoMatch {
-                    selector: sel.clone(),
-                    inspected: doc
-                        .root_element()
-                        .descendants()
-                        .filter_map(scraper::ElementRef::wrap)
-                        .count(),
-                });
-            } else {
-                matched
-            }
-        }
-        None => score::find_main(&doc).into_iter().collect(),
-    };
+    let roots: Vec<scraper::ElementRef<'_>> = score::find_main(&doc).into_iter().collect();
 
     // Segment into typed blocks.
     let mut all_blocks = Vec::new();
     for root in &roots {
         blocks::segment(*root, &base, opts, &mut all_blocks);
     }
+    // A site that answers script-less clients in <noscript> ("NO", "NOPE.")
+    // has said its content there; when that is the only substance, it is
+    // the page.
+    let noscript_only = page.substance > 0 && page.substance == page.noscript_text.len();
+    if noscript_only {
+        for text in &page.noscript_text {
+            all_blocks.push(blocks::Block::Para {
+                md: text.clone(),
+                link_density: 0.0,
+                path: Vec::new(),
+            });
+        }
+    }
 
-    let neutral_identity = if opts.include_links || opts.include_media {
-        let neutral = ExtractOptions {
-            selector: opts.selector.clone(),
-            ..Default::default()
-        };
+    let neutral_identity = if opts.include_links {
+        let neutral = ExtractOptions::default();
         let mut neutral_blocks = Vec::new();
         for root in &roots {
             blocks::segment(*root, &base, &neutral, &mut neutral_blocks);
@@ -680,14 +652,8 @@ pub fn extract(
         opts,
         max_chars,
         neutral_identity,
+        Some(page.verdict),
     )?;
-
-    // A TOC is a complete projection, not a failed short extraction. Once
-    // downstream has built the outline, content-oriented rescue paths must
-    // not replace it with the page body.
-    if opts.toc || opts.selector.is_some() {
-        return Ok(extracted);
-    }
 
     // JSON-in-script rescue: SPAs (Next.js/React/YouTube) embed
     // their content as a JS-assigned JSON blob. DonSift sees an
@@ -707,6 +673,21 @@ pub fn extract(
         if js.images.is_empty() {
             js.images = extracted.images.clone();
         }
+        // A document already judged content stays content. Otherwise the
+        // recovered state is judged like the document: by its substance,
+        // never by its length.
+        let verdict = if page.verdict.is_content() {
+            page.verdict
+        } else {
+            match crate::detect::substance::assess_lines(js.markdown.lines()) {
+                v if v.is_content() => v,
+                _ => page.verdict,
+            }
+        };
+        // A table of ids and counters is not prose, whatever its line count:
+        // a WAF quota/config blob mined out of a page is not the page.
+        js.thin = !verdict.is_content() || metric_table(&js.markdown);
+        js.page = Some(verdict);
         return Ok(js);
     }
 
@@ -720,9 +701,12 @@ pub fn extract(
     // When focus is active, short content is intentional (the agent
     // asked for a filtered slice), not a sign of extraction failure.
     let needs_fallback = extracted.thin
-        || (extracted.total_chars < fallback::FALLBACK_MIN_TEXT && opts.focus.is_none());
+        || (opts.focus.is_none()
+            && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
+                || extracted.blocks_total == 0));
     if needs_fallback
         && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
         // scoped Media blocks (the actual content images) must
@@ -730,28 +714,53 @@ pub fn extract(
         if fb.images.is_empty() {
             fb.images = extracted.images.clone();
         }
+        // The fallback reads the same document: its verdict holds.
+        fb.thin = !page.verdict.is_content();
+        fb.page = Some(page.verdict);
         return Ok(fb);
     }
     Ok(extracted)
 }
 
-/// Does the body start (after BOM/whitespace) with an HTML
-/// doctype or `<html` tag? Used to catch HTML served as
-/// text/plain.
+/// Does the body start (after BOM, whitespace, and any leading HTML comments)
+/// with an HTML document root (`<!doctype html`, `<html`, `<head`, or `<body`)?
+/// Used to detect HTML served as `text/plain` or with no `Content-Type` header
+/// without misclassifying Markdown files that open with inline/block HTML tags
+/// like `<p align="center">` or `<details>`.
 fn body_starts_with_html(body: &[u8]) -> bool {
     let mut s = body;
     if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
         s = &s[3..];
     }
-    let s = String::from_utf8_lossy(&s[..s.len().min(256)]);
-    let t = s.trim_start().to_lowercase();
-    t.starts_with("<!doctype html") || t.starts_with("<html")
+    let decoded = String::from_utf8_lossy(&s[..s.len().min(1024)]);
+    let lower = decoded.to_ascii_lowercase();
+    let mut rest = lower.trim_start();
+    while let Some(after) = rest.strip_prefix("<!--") {
+        let Some(end) = after.find("-->") else {
+            return false;
+        };
+        rest = after[end + 3..].trim_start();
+    }
+    fn has_tag(s: &str, prefix: &str) -> bool {
+        s.strip_prefix(prefix).is_some_and(|tail| {
+            tail.is_empty()
+                || tail
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        })
+    }
+    has_tag(rest, "<!doctype html")
+        || has_tag(rest, "<html")
+        || has_tag(rest, "<head")
+        || has_tag(rest, "<body")
 }
 
 /// Honest stub for PDFs that could not be parsed.
 fn empty_pdf(url: &str, reason: &str) -> Extracted {
     let md = format!("{url}\n\n*[pdf: {reason}]*\n");
     Extracted {
+        page: None,
         tokens_est: md.len() / 4,
         total_chars: md.len(),
         markdown: md,
@@ -766,6 +775,9 @@ fn empty_pdf(url: &str, reason: &str) -> Extracted {
         thin: false,
         content_kind: ContentKind::Page,
         lang: "unknown".to_string(),
+
+        lang_source: None,
+        script: None,
         quality: 0.0,
         pdf_pages: None,
         images: Vec::new(),
@@ -773,6 +785,11 @@ fn empty_pdf(url: &str, reason: &str) -> Extracted {
         via: None,
         partial: None,
     }
+}
+
+fn bot_wall(verdict: crate::detect::walls::Verdict) -> bool {
+    use crate::detect::walls::Verdict;
+    matches!(verdict, Verdict::Challenge(_) | Verdict::Blocked)
 }
 
 /// Shared downstream: TOC → section scope → focus BM25 → render →
@@ -793,6 +810,7 @@ fn downstream(
     opts: &ExtractOptions,
     max_chars: usize,
     neutral_identity: Option<String>,
+    page: Option<crate::detect::substance::Verdict>,
 ) -> Result<Extracted, ExtractError> {
     let identity = neutral_identity.unwrap_or_else(|| {
         render::render(
@@ -804,115 +822,10 @@ fn downstream(
     });
     if pdf_pages.is_none()
         && let Some(v) = crate::detect::walls::text_wall(&identity)
+        && !(opts.verified && bot_wall(v))
     {
         return Err(ExtractError::Wall(v));
     }
-    // TOC mode: heading tree only, with stable section IDs and
-    // per-section size labels so the agent can target and budget
-    // before reading anything.
-    if opts.toc {
-        let mut md = String::new();
-        if let Some(t) = &meta.title {
-            md.push_str(&format!("# {t}\n\n"));
-        }
-        let mut shown = 0usize;
-        let sizes = section_sizes(&all_blocks);
-        for b in &all_blocks {
-            if let blocks::Block::Heading { level, text, .. } = b {
-                let indent = "  ".repeat((*level as usize).saturating_sub(1));
-                let size = sizes.get(shown).copied().unwrap_or(0);
-                md.push_str(&format!(
-                    "{indent}- [s{}] {} · {}\n",
-                    shown + 1,
-                    text,
-                    size_label(size)
-                ));
-                shown += 1;
-            }
-        }
-        if shown == 0 {
-            md.push_str("*(no headings : flat page)*\n");
-        } else {
-            md.push_str("\n*fetch with section=\"sN\" (or a heading name) to read that part*\n");
-        }
-        let total_chars = md.len();
-        let (slice, next) = paginate_public(&md, opts.offset, max_chars);
-        return Ok(Extracted {
-            tokens_est: slice.len() / 4,
-            total_chars,
-            markdown: slice,
-            title: meta.title.clone(),
-            byline: meta.byline.clone(),
-            published: meta.published.clone(),
-            site: meta.site.clone(),
-            next_offset: next,
-            blocks_total: all_blocks.len(),
-            blocks_shown: shown,
-            focus_omitted: false,
-            thin: false,
-            content_kind: ContentKind::Page,
-            lang: lang_info.code.clone(),
-            quality: 0.0,
-            pdf_pages: None,
-            images: Vec::new(),
-            fingerprint: None,
-            via: None,
-            partial: None,
-        });
-    }
-
-    // Section scope: keep blocks under a matching heading.
-    // v3: "sN" (case-insensitive) targets the Nth heading exactly
-    // as the toc numbered it; anything else is a substring match
-    // on heading text.
-    let mut section_missed = false;
-    let mut section_hit = false;
-    if let Some(sec) = &opts.section {
-        let needle = sec.to_lowercase();
-        let by_id: Option<usize> = needle
-            .strip_prefix('s')
-            .filter(|_| needle.len() >= 2 && needle[1..].chars().all(|c| c.is_ascii_digit()))
-            .and_then(|n| n.parse::<usize>().ok())
-            .map(|n| n.saturating_sub(1));
-        let mut heading_idx = 0usize;
-        let mut in_section = false;
-        let mut section_level = 0u8;
-        let mut kept_idx: Vec<usize> = Vec::new();
-        for (i, b) in all_blocks.iter().enumerate() {
-            if let blocks::Block::Heading { level, text, .. } = b {
-                if in_section && *level <= section_level {
-                    // Section ends at the next heading
-                    // of same-or-higher level.
-                    in_section = false;
-                }
-                if !in_section {
-                    let matched = match by_id {
-                        Some(id) => heading_idx == id,
-                        None => text.to_lowercase().contains(&needle),
-                    };
-                    if matched {
-                        in_section = true;
-                        section_level = *level;
-                    }
-                }
-                heading_idx += 1;
-            }
-            if in_section {
-                kept_idx.push(i);
-            }
-        }
-        if !kept_idx.is_empty() {
-            section_hit = true;
-            all_blocks = kept_idx
-                .into_iter()
-                .map(|i| all_blocks[i].clone())
-                .collect();
-        } else {
-            // No match → full page, but SIGNAL it.
-            section_missed = true;
-        }
-    }
-
     // Code block fission: split large code blocks into sub-blocks
     // so focus can score and select relevant parts of structured
     // content (JSON schemas, large code listings) instead of
@@ -969,25 +882,22 @@ fn downstream(
     // Render markdown (frontmatter + blocks) then paginate.
     let mut full = render::render(meta, url, &kept, opts);
 
+    // Empty page → silence looks like a bug. Judged on the render
+    // alone, before the engine notes go on top: a document that
+    // yields nothing keeps the notes that say why.
+    if !focus_fell_back && (full.trim().is_empty() || (blocks_total == 0 && meta.title.is_none())) {
+        full = format!("{url}\n\n*(no extractable content)*\n");
+    }
+
     // Engine notes first (PDF scan flags etc.) : they frame any
     // other trust signal that follows.
     for note in &notes {
         full = format!("*[pdf: {note}]*\n\n{full}");
     }
 
-    // Agent-trust signals, inline in the content:
-    // - focus miss → agent must not quote wrong content
-    // - empty page → silence looks like a bug
-    if focus_fell_back {
-        if let Some(q) = &opts.focus {
-            full = format!("*[focus \"{q}\": no matches : showing full content]*\n\n{full}");
-        }
-    } else if section_missed {
-        if let Some(s) = &opts.section {
-            full = format!("*[section \"{s}\": not found : showing full content]*\n\n{full}");
-        }
-    } else if full.trim().is_empty() || (blocks_total == 0 && meta.title.is_none()) {
-        full = format!("{url}\n\n*(no extractable content)*\n");
+    // Focus miss → agent must not quote wrong content.
+    if focus_fell_back && let Some(q) = &opts.focus {
+        full = format!("*[focus \"{q}\": no matches : showing full content]*\n\n{full}");
     }
 
     // The manifest goes after the fell-back/missed notices (which
@@ -1004,10 +914,9 @@ fn downstream(
     // omission manifest are included. Preserve explicit miss/engine notes.
     let neutral = ExtractOptions {
         include_links: opts.include_links,
-        include_media: opts.include_media,
         ..Default::default()
     };
-    let unfocused = if opts.focus.is_some() && (opts.include_links || opts.include_media) {
+    let unfocused = if opts.focus.is_some() && opts.include_links {
         std::borrow::Cow::Owned(render::render(
             meta,
             url,
@@ -1019,8 +928,6 @@ fn downstream(
     };
     if opts.focus.is_some()
         && !focus_fell_back
-        && !section_missed
-        && !section_hit
         && notes.is_empty()
         && full.len().saturating_mul(5) > unfocused.len().saturating_mul(4)
     {
@@ -1032,10 +939,10 @@ fn downstream(
         focus_omitted = false;
         kept = all_blocks.iter().collect();
     }
-    // JS-shell warning: agent must know the content
-    // below is likely incomplete. On tier=auto the MCP
-    // fetch escalates to the browser itself : this note
-    // only surfaces on an explicit tier=1 request.
+    // JS-shell warning: the agent must know the content
+    // below is likely incomplete : the local engine could
+    // not hydrate this page. Thin reads keep the note;
+    // the fetch tool fails this class honestly instead.
     //
     // Thinness: the extraction yield is the truth. Any page over
     // 5KB that yields < 800 chars is a shell (the 27KB-challenge-
@@ -1059,7 +966,7 @@ fn downstream(
     // small section on a 400KB page used to escalate to ghost and
     // return the full page instead of the section).
     // Shell detection measures source yield, never the deliberately narrowed
-    // focus projection. Otherwise a successful focus triggers browser recovery.
+    // focus projection. Otherwise a successful focus would read as a shell.
     let source_len = identity.len();
     let density = if raw_len > 0 {
         source_len as f64 / raw_len as f64
@@ -1071,16 +978,41 @@ fn downstream(
     // from a complete binary document, so HTML shell heuristics must never
     // label a short PDF as a JS-rendered page.
     let is_pdf = pdf_pages.is_some();
+    // An HTML document carries its substance verdict: thin is what the
+    // document says, never its size (a three-word page with a date and a
+    // count is content; a 3 KB navigation frame is not). Text without a
+    // document (embedded data) keeps the yield rule.
     let thin = !is_pdf
-        && opts.selector.is_none()
-        && !section_hit
-        && ((source_len < 800 && (thin_flag || raw_len > 5_000 || blocks_total == 0))
-            || (thin_flag && has_skeletons && source_len < 4000)
-            || is_shell);
+        && match page {
+            Some(verdict) => !verdict.is_content(),
+            None => {
+                (source_len < 800 && (thin_flag || raw_len > 5_000 || blocks_total == 0))
+                    || (thin_flag && has_skeletons && source_len < 4000)
+                    || is_shell
+            }
+        };
     if thin {
-        full = format!(
-            "*[note: large page rendered almost no content : likely JS-rendered (SPA). Content below may be a shell; use tier=auto to render with a real browser.]*\n\n{full}"
-        );
+        let note = match page {
+            Some(crate::detect::substance::Verdict::AuthGate) => {
+                "the page is a sign-in page; the text below is its prompts, not the content"
+            }
+            Some(crate::detect::substance::Verdict::Loading) => {
+                "the page shows a loading placeholder; its content renders in a browser"
+            }
+            Some(crate::detect::substance::Verdict::Notice) => {
+                "the page shows a notice in place of its content"
+            }
+            Some(crate::detect::substance::Verdict::Empty) => {
+                "the document has no visible text; the page is built by scripts in a browser"
+            }
+            Some(_) => {
+                "the page is a client-rendered frame (navigation, labels, legal lines); its content renders in a browser"
+            }
+            None => {
+                "large page rendered almost no content : likely JS-rendered (SPA). Content below may be a shell."
+            }
+        };
+        full = format!("*[note: {note}]*\n\n{full}");
     }
     let (slice, next) = paginate(&full, opts.offset, max_chars);
     let tokens_est = slice.len() / 4;
@@ -1088,39 +1020,8 @@ fn downstream(
     let content_kind = classify(&kept);
     let quality = quality_score(meta, &kept, blocks_total, raw_len, &lang_info);
 
-    // Probe mode (v3): the page resolved fully (tiers, walls and
-    // all) but the agent only asked a verification question. The
-    // output collapses to a verdict + short context excerpts :
-    // the page itself never enters the agent's context.
-    if let Some(pattern) = &opts.must_contain
-        && !pattern.trim().is_empty()
-    {
-        let md = probe_render(&full, opts.probe_pattern(), opts.probe_is_regex());
-        return Ok(Extracted {
-            tokens_est: md.len() / 4,
-            total_chars: full.len(),
-            markdown: md,
-            next_offset: None,
-            thin: false,
-            content_kind: ContentKind::Page,
-            title: meta.title.clone(),
-            byline: meta.byline.clone(),
-            published: meta.published.clone(),
-            site: meta.site.clone(),
-            blocks_total,
-            blocks_shown,
-            focus_omitted,
-            lang: lang_info.code.clone(),
-            quality,
-            pdf_pages,
-            images,
-            fingerprint: None,
-            via: None,
-            partial: None,
-        });
-    }
-
     Ok(Extracted {
+        page,
         markdown: slice,
         title: meta.title.clone(),
         byline: meta.byline.clone(),
@@ -1135,6 +1036,9 @@ fn downstream(
         thin,
         content_kind,
         lang: lang_info.code.clone(),
+
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality,
         pdf_pages,
         images,
@@ -1142,129 +1046,6 @@ fn downstream(
         via: None,
         partial: None,
     })
-}
-
-/// Probe rendering (v3): verdict + up to three context excerpts
-/// around matches, whitespace-collapsed to one line each. The
-/// honest answer to "does this page mention X?" at ~3 lines of
-/// output instead of 16k chars.
-pub fn probe_render(text: &str, pattern: &str, is_regex: bool) -> String {
-    let total = text.chars().count();
-    let report = |hits: Option<Vec<(usize, usize)>>| -> String {
-        match hits {
-            None => format!("probe: invalid regex /{pattern}/ : use a plain substring instead"),
-            Some(v) if v.is_empty() => {
-                format!("probe: NO MATCH for {pattern:?} in {total} chars of content")
-            }
-            Some(v) => {
-                let mut out = format!(
-                    "probe: MATCH : {} hit{} for {pattern:?}\n",
-                    v.len(),
-                    if v.len() == 1 { "" } else { "s" }
-                );
-                for (i, (s, e)) in v.iter().take(3).enumerate() {
-                    let ctx = context_around(text, *s, *e, 90);
-                    out.push_str(&format!("[{}] {ctx}\n", i + 1));
-                }
-                if v.len() > 3 {
-                    out.push_str(&format!("(+{} more)\n", v.len() - 3));
-                }
-                out
-            }
-        }
-    };
-
-    // Both modes go through one case-insensitive regex so every hit
-    // is a byte offset into `text` itself. The old substring path
-    // searched a separately lowercased copy, whose offsets drift
-    // from the real text as soon as case folding changes a byte
-    // length ('İ' -> "i̇"); and both paths then fed those BYTE
-    // offsets to a context window that treated them as CHAR indices,
-    // so on any page with non-ASCII text before the hit the excerpt
-    // landed after the match and did not contain it.
-    let source = if is_regex {
-        std::borrow::Cow::Borrowed(pattern)
-    } else {
-        std::borrow::Cow::Owned(regex::escape(pattern))
-    };
-    match regex::RegexBuilder::new(&source)
-        .case_insensitive(true)
-        .size_limit(1 << 20)
-        .build()
-    {
-        Ok(re) => {
-            let hits: Vec<(usize, usize)> = re
-                .find_iter(text)
-                .map(|m| (m.start(), m.end()))
-                .take(50)
-                .collect();
-            report(Some(hits))
-        }
-        // A literal can only fail to build by blowing the size
-        // limit (a multi-KB pattern under (?i) expands into Unicode
-        // classes); it is never "invalid", so search it as bytes
-        // instead. ASCII case-insensitive is the honest fallback:
-        // non-ASCII bytes must match exactly, which also keeps every
-        // hit on a char boundary.
-        Err(_) if !is_regex => report(Some(literal_hits(text, pattern))),
-        Err(_) => report(None),
-    }
-}
-
-/// Byte-window search for a literal `needle` in `text`, ASCII
-/// case-insensitive. Non-ASCII bytes compare exactly, so a match
-/// start is always a char boundary (a UTF-8 lead byte or ASCII, never
-/// a continuation byte) and `start + needle.len()` is too.
-fn literal_hits(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    let (hay, nb) = (text.as_bytes(), needle.as_bytes());
-    if nb.is_empty() || nb.len() > hay.len() {
-        return Vec::new();
-    }
-    let mut hits = Vec::new();
-    let mut from = 0;
-    while from + nb.len() <= hay.len() {
-        match hay[from..]
-            .windows(nb.len())
-            .position(|w| w.eq_ignore_ascii_case(nb))
-        {
-            Some(pos) => {
-                let start = from + pos;
-                hits.push((start, start + nb.len()));
-                from = start + nb.len();
-                if hits.len() >= 50 {
-                    break;
-                }
-            }
-            None => break,
-        }
-    }
-    hits
-}
-
-/// One-line context window around a match, ellipsized and
-/// whitespace-collapsed. `start`/`end` are BYTE offsets into `text`
-/// (char boundaries, as regex matches are); `pad` is in chars.
-fn context_around(text: &str, start: usize, end: usize, pad: usize) -> String {
-    let byte_lo = if pad == 0 {
-        start
-    } else {
-        text[..start]
-            .char_indices()
-            .rev()
-            .nth(pad - 1)
-            .map(|(b, _)| b)
-            .unwrap_or(0)
-    };
-    let byte_hi = text[end..]
-        .char_indices()
-        .nth(pad)
-        .map(|(b, _)| end + b)
-        .unwrap_or(text.len());
-    let window = &text[byte_lo..byte_hi];
-    let collapsed: String = window.split_whitespace().collect::<Vec<_>>().join(" ");
-    let prefix = if byte_lo > 0 { "…" } else { "" };
-    let suffix = if byte_hi < text.len() { "…" } else { "" };
-    format!("{prefix}{collapsed}{suffix}")
 }
 
 /// One-line accounting of what the focus filter dropped: block
@@ -1314,42 +1095,6 @@ fn dropped_manifest(all: &[blocks::Block], kept: &[&blocks::Block]) -> Option<St
     Some(line)
 }
 
-/// Compact char-count label for toc lines: "1.2k", "840".
-fn size_label(chars: usize) -> String {
-    if chars >= 1000 {
-        format!("{:.1}k", chars as f64 / 1000.0)
-    } else {
-        chars.to_string()
-    }
-}
-
-/// Per-heading content size, in heading order: the heading's own
-/// chars plus every following block until the next heading of
-/// same-or-higher level (subsections included). Powers the toc's
-/// size labels : the agent's fetch-cost signal before it reads.
-fn section_sizes(all: &[blocks::Block]) -> Vec<usize> {
-    let mut sizes = Vec::new();
-    let mut i = 0;
-    while i < all.len() {
-        if let blocks::Block::Heading { level, .. } = &all[i] {
-            let mut size = all[i].chars();
-            let mut j = i + 1;
-            while j < all.len() {
-                if let blocks::Block::Heading { level: l2, .. } = &all[j]
-                    && *l2 <= *level
-                {
-                    break;
-                }
-                size += all[j].chars();
-                j += 1;
-            }
-            sizes.push(size);
-        }
-        i += 1;
-    }
-    sizes
-}
-
 /// Char-budget slice at a UTF-8 boundary, preferring a block
 /// boundary ("\n\n") near the cut. Returns (slice, next_offset).
 fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usize>) {
@@ -1378,8 +1123,11 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
     if end < text.len() {
         // Prefer a block boundary within the last quarter of the window.
         let window_start = ceil_char_boundary(text, start + (end - start) * 3 / 4);
-        if let Some(pos) = text[window_start..end].rfind("\n\n") {
-            end = window_start + pos;
+        // A page always advances: a boundary at the very start of a tiny
+        // window would hand back the same offset forever.
+        let cut = window_start + soft_cut(&text[window_start..end]);
+        if cut > start {
+            end = cut;
         }
     }
     let next = if end < text.len() { Some(end) } else { None };
@@ -1394,6 +1142,53 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
         }
     }
     (slice, next)
+}
+
+/// Where to end a page inside its last quarter `tail`: a block break, else
+/// a line break (a table row stays whole), else a space that is not inside
+/// a link, else the hard cut. Returns a byte offset into `tail`; the next
+/// page resumes there, so nothing is skipped whichever boundary is chosen.
+fn soft_cut(tail: &str) -> usize {
+    if let Some(pos) = tail.rfind("\n\n").or_else(|| tail.rfind('\n')) {
+        return pos;
+    }
+    // A cut inside `[text](url` leaves a link that goes nowhere: end the
+    // page before the link instead.
+    let mut limit = tail.len();
+    if let Some(open) = tail.rfind("](")
+        && !tail[open..].contains(')')
+        && let Some(label) = tail[..open].rfind('[')
+    {
+        limit = label;
+    }
+    tail[..limit].rfind(' ').unwrap_or(limit)
+}
+
+/// One element's content as markdown blocks (headings, paragraphs, lists,
+/// code, tables, quotes), with no page frontmatter: for an adapter that lays
+/// out a post or comment body inside its own page. Falls back to the
+/// element's inline rendering when the block walk finds nothing.
+pub(crate) fn element_markdown(
+    root: scraper::ElementRef<'_>,
+    base: &str,
+    opts: &ExtractOptions,
+) -> String {
+    let mut found = Vec::new();
+    blocks::segment(root, base, opts, &mut found);
+    let meta = metadata::Meta {
+        title: None,
+        byline: None,
+        published: None,
+        site: None,
+        description: None,
+        canonical: None,
+    };
+    let md = render::render(&meta, "", &found.iter().collect::<Vec<_>>(), opts);
+    let md = md.trim();
+    if md.is_empty() {
+        return inline::markdown(root, base, opts).0.trim().to_string();
+    }
+    md.to_string()
 }
 
 /// Shared pagination for dedicated extractors (reddit, hn).

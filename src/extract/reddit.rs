@@ -21,13 +21,8 @@ use super::{ContentKind, ExtractOptions, Extracted, inline};
 const MAX_DEPTH: usize = 100;
 
 pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
-    // Respect explicit selectors and TOC : let DonSift handle.
-    if opts.selector.is_some()
-        || opts.toc
-        || opts.focus.is_some()
-        || opts.section.is_some()
-        || opts.must_contain.is_some()
-    {
+    // Crawl's block focus belongs to the generic pipeline.
+    if opts.focus.is_some() {
         return None;
     }
 
@@ -159,7 +154,9 @@ fn extract_listing(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extra
 
     let total = md.len();
     let (slice, next) = paginate(&md, opts);
+    let lang_info = crate::extract::language::detect(doc);
     Some(Extracted {
+        page: None,
         tokens_est: slice.len() / 4,
         markdown: slice,
         title: Some(format!("r/{subreddit}")),
@@ -173,7 +170,9 @@ fn extract_listing(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extra
         focus_omitted: false,
         thin: false,
         content_kind: ContentKind::Listing,
-        lang: "en".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.9,
         pdf_pages: None,
         images: Vec::new(),
@@ -249,7 +248,9 @@ fn extract_thread(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extrac
     let _ = comment_sel; // suppress unused warning
     let total = md.len();
     let (slice, next) = paginate(&md, opts);
+    let lang_info = crate::extract::language::detect(doc);
     Some(Extracted {
+        page: None,
         tokens_est: slice.len() / 4,
         markdown: slice,
         title: Some(title),
@@ -263,7 +264,9 @@ fn extract_thread(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extrac
         focus_omitted: false,
         thin: false,
         content_kind: ContentKind::Forum,
-        lang: "en".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.95,
         pdf_pages: None,
         images: Vec::new(),

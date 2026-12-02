@@ -188,11 +188,17 @@ pub fn assemble(page: PageChars) -> PageLines {
         // with overlapping x-ranges (print overlays/shadow layers) zip
         // when x-sorted. Split bi-modal-size clusters into sub-lines.
         let subclusters = split_duplicate_layers(cluster);
-        for mut cluster in subclusters {
-            cluster.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
-            let line = build_line(&cluster, page.index);
-            if !line.text.trim().is_empty() {
-                out.lines.push(line);
+        for cluster in subclusters {
+            // Layers drawn on top of each other at one baseline (a figure
+            // label over its caption, fake bold) are separated before the
+            // x-sort: sorting merges them into one interleaved line.
+            let layers = dedupe_exact_layers(split_overlaid_layers(cluster));
+            for mut layer in layers {
+                layer.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
+                let line = build_line(&layer, page.index);
+                if !line.text.trim().is_empty() {
+                    out.lines.push(line);
+                }
             }
         }
     }
@@ -275,17 +281,48 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
     //    (word boundary : Korean, Devanagari, CJK↔Latin junctions)
     //  - decorations: near-zero-width run markers, invisible.
     // Distinguisher is measured WIDTH, not presence.
-    let space_width_real = |c: &&PdfChar| (c.x1 - c.x0) > 0.18 * c.size.max(2.0);
+    let space_width_real =
+        |c: &&PdfChar| (c.spacing_x().1 - c.spacing_x().0) > 0.18 * c.size.max(2.0);
     let reals: Vec<&&PdfChar> = cluster
         .iter()
         .filter(|c| c.cp != ' ' || space_width_real(c))
         .collect();
     for w in reals.windows(2) {
-        g.push(w[1].x0 - w[0].x1);
+        g.push(w[1].spacing_x().0 - w[0].spacing_x().1);
     }
     g.retain(|x| *x > 0.01);
     g.sort_by(|a, b| a.total_cmp(b));
-    let med_gap = g.get(g.len() / 2).copied().unwrap_or(0.0);
+    // The median baseline samples ink-box gaps, where glyphs inside a word
+    // keep positive side-bearing gaps. Loose boxes of adjacent glyphs abut
+    // (gap ~0, dropped above), which would leave only word and column gaps
+    // in the sample and lift `1.4 * med_gap` above them. The per-line
+    // word-space estimate and the break decision stay on loose gaps.
+    let mut ink_gaps: Vec<f32> = reals
+        .windows(2)
+        .map(|w| w[1].x0 - w[0].x1)
+        .filter(|x| *x > 0.01)
+        .collect();
+    ink_gaps.sort_by(|a, b| a.total_cmp(b));
+    let med_gap = ink_gaps.get(ink_gaps.len() / 2).copied().unwrap_or(0.0);
+    // The gap a word space makes on THIS line (see `word_space_threshold`):
+    // a font-size fraction alone splits numbers and citations apart
+    // ("[1 8]", "41 .8") in LaTeX-set PDFs, where a kern gap inside a
+    // token is wider than 0.16 em.
+    let dominant_size = {
+        let mut votes: Vec<(u32, f32, usize)> = Vec::new();
+        for c in &reals {
+            let q = (c.size * 4.0).round() as u32;
+            match votes.iter_mut().find(|(v, _, _)| *v == q) {
+                Some(e) => e.2 += 1,
+                None => votes.push((q, c.size, 1)),
+            }
+        }
+        votes
+            .into_iter()
+            .max_by_key(|(_, _, n)| *n)
+            .map(|(_, s, _)| s)
+    };
+    let space_gap = dominant_size.map(|s| word_space_threshold(&g, s));
 
     // Decoration-space x-positions within this line (Chromium prints
     // these at font-run boundaries; used as break evidence for small
@@ -305,6 +342,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
 
     let mut word_x0 = f32::NAN;
     let mut prev_x1 = 0f32;
+    let mut prev_spacing_x1 = 0f32;
     let mut prev_size = 10f32;
     let mut prev_cp = '\0';
     let mut glyph_count = 0usize;
@@ -318,9 +356,21 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         // Space insertion: script-aware + statistics-aware (real glyph
         // gaps only : decorations are out of `reals`).
         if i > 0 {
-            let gap = c.x0 - prev_x1;
+            let gap = c.spacing_x().0 - prev_spacing_x1;
             let widen = 0.16 * prev_size;
             let adaptive = (1.4 * med_gap).max(widen);
+            // The line's own word-space width, when it is measurable.
+            let spaced = space_gap.unwrap_or(adaptive).max(adaptive);
+            // A narrow glyph (full stop, comma, bracket) carries most of its
+            // advance as side bearing, so the ink gap beside it is wider than
+            // the geometry means. Discount the bearing before comparing, or
+            // "google.com" reads as "google . com" and "41.8" as "41 .8".
+            let bearing = if small_ink(prev_cp) || small_ink(c.cp) {
+                0.08 * prev_size.max(c.size)
+            } else {
+                0.0
+            };
+            let ink = gap - bearing;
             // Script-aware pairing. "Spaceless pairs" never break inside a
             // run: Han/Kana (and Yi) have no word spaces at all;
             // Devanagari words are conjunct clusters where font-run
@@ -331,17 +381,21 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
             let mix_cjk = is_han_kana(prev_cp) || is_han_kana(c.cp);
             let decor = decor_spaces
                 .iter()
-                .any(|&sx| sx > prev_x1 - 0.5 && sx < c.x0 + 0.5);
+                .any(|&sx| sx > prev_spacing_x1 - 0.5 && sx < c.spacing_x().0 + 0.5);
             // A real space glyph reaching this position is a hard break.
             let real_space = prev_cp == ' ' && space_width_real(reals[i - 1]);
-            let break_here = if pair_cjk {
-                real_space
+            let break_here = if real_space {
+                // Loose bounds can touch after an actual space. Its
+                // advance still separates words and their table geometry.
+                true
+            } else if pair_cjk {
+                false
             } else if pair_deva {
                 gap > (2.0 * med_gap).max(0.06 * prev_size)
             } else if mix_cjk {
                 gap > 0.55 * prev_size || (decor && gap > 0.10 * prev_size)
             } else {
-                gap > adaptive || (decor && gap > 0.10 * prev_size) || (real_space && gap > 0.02)
+                ink > spaced || (decor && ink > 0.10 * prev_size)
             };
             if break_here {
                 // Close the current word.
@@ -385,6 +439,11 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
             word_x0 = c.x0;
         }
         prev_x1 = c.x1.max(prev_x1);
+        prev_spacing_x1 = if i == 0 {
+            c.spacing_x().1
+        } else {
+            c.spacing_x().1.max(prev_spacing_x1)
+        };
         prev_size = c.size;
         prev_cp = c.cp;
     }
@@ -439,6 +498,175 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
     }
 }
 
+/// Split a baseline cluster into the separate text layers drawn on top of
+/// one another: a figure label over its caption, a shadowed headline, fake
+/// bold (the same string inked several times a hair apart).
+///
+/// The stream is the evidence. A line of text advances to the right as the
+/// stream emits it; the same baseline starting again well to the LEFT of the
+/// last glyph means a second run was drawn over the first, and sorting the
+/// whole cluster by x zips the two into one interleaved line
+/// ("AInttpenutito-nI nVipsuuatli…"). Parts whose spans do not overlap are
+/// not layers (a kern-back inside one run): they are rejoined.
+fn split_overlaid_layers(cluster: Vec<&PdfChar>) -> Vec<Vec<&PdfChar>> {
+    if cluster.len() < 4 {
+        return vec![cluster];
+    }
+    let mut by_order = cluster;
+    by_order.sort_by_key(|c| c.order);
+    let mut parts: Vec<Vec<&PdfChar>> = Vec::new();
+    let mut cur: Vec<&PdfChar> = Vec::new();
+    for c in by_order {
+        if let Some(prev) = cur.last() {
+            let size = prev.size.max(c.size).max(2.0);
+            if c.x0 < prev.x0 - 1.5 * size {
+                parts.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.len() < 2 {
+        return parts;
+    }
+    let span = |p: &[&PdfChar]| {
+        p.iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.x0), b.max(c.x1)))
+    };
+    let (x0, x1) = span(&parts[0]);
+    let overlapping = parts
+        .iter()
+        .filter(|p| {
+            let (a, b) = span(p);
+            a < x1 && b > x0 && p.len() >= 2
+        })
+        .count();
+    if overlapping < 2 {
+        // Not layers: hand the cluster back whole, in stream order.
+        return vec![parts.into_iter().flatten().collect()];
+    }
+    parts
+}
+
+/// Fake bold inks the same string several times a fraction of a hair apart;
+/// only one copy is text. Exact repeats of a layer are dropped, keeping the
+/// widest copy.
+fn dedupe_exact_layers(parts: Vec<Vec<&PdfChar>>) -> Vec<Vec<&PdfChar>> {
+    let text = |p: &[&PdfChar]| -> String {
+        p.iter()
+            .map(|c| c.cp)
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let mut out: Vec<Vec<&PdfChar>> = Vec::new();
+    for part in parts {
+        let t = text(&part);
+        if !t.is_empty()
+            && out.iter().any(|kept| {
+                let k = text(kept);
+                k == t && kept.len() >= part.len()
+            })
+        {
+            continue;
+        }
+        out.push(part);
+    }
+    out
+}
+
+/// The gap (in points) above which a gap separates two words on this line.
+///
+/// A fixed fraction of the font size cannot tell a kern gap from a word
+/// space: LaTeX sets "41.8" and "[18]" with gaps of 0.15–0.16 em, while its
+/// word spaces measure 0.25–0.60 em — and a letterspaced heading inverts
+/// that. The line's own gaps are a two-class sample, so split them with a
+/// one-dimensional k-means seeded at the 10th and 90th percentiles, and take
+/// the class boundary only when the two classes are clearly distinct (the
+/// upper class at least twice the lower, and at least a real space wide).
+/// A line with no word spaces does not qualify, and falls back to the
+/// typographic norm: a word space is about a fifth of the em.
+fn word_space_threshold(sorted_gaps: &[f32], size: f32) -> f32 {
+    let floor = 0.14 * size;
+    let ceil = 0.55 * size;
+    let fallback = (0.20 * size).clamp(floor, ceil);
+    if sorted_gaps.len() < 12 {
+        return fallback;
+    }
+    let (mut lo, mut hi) = (
+        sorted_gaps[sorted_gaps.len() / 10],
+        sorted_gaps[sorted_gaps.len() * 9 / 10],
+    );
+    if hi <= lo {
+        return fallback;
+    }
+    let mut nh = 0usize;
+    for _ in 0..10 {
+        let (mut sl, mut sh, mut nl) = (0f32, 0f32, 0usize);
+        nh = 0;
+        for &g in sorted_gaps {
+            if (g - lo).abs() <= (g - hi).abs() {
+                sl += g;
+                nl += 1;
+            } else {
+                sh += g;
+                nh += 1;
+            }
+        }
+        if nl == 0 || nh == 0 {
+            return fallback;
+        }
+        lo = sl / nl as f32;
+        hi = sh / nh as f32;
+    }
+    // A handful of wide gaps is not a word-space class: `nh >= 3` keeps a
+    // table row's column gaps (which are not spaces) out of the estimate.
+    if nh >= 3 && hi >= 2.0 * lo && hi >= floor {
+        // Anchor on the space class rather than the midpoint: a kern gap can
+        // come within a hair of a squeezed word space (LaTeX's "41.8" kerns
+        // at 0.16 em, its spaces at 0.25), so the boundary has to sit below
+        // the smallest real space, not halfway to the kern mean.
+        let mut upper: Vec<f32> = sorted_gaps
+            .iter()
+            .copied()
+            .filter(|g| *g >= (lo + hi) / 2.0)
+            .collect();
+        upper.sort_by(|a, b| a.total_cmp(b));
+        let space = upper.get(upper.len() / 2).copied().unwrap_or(hi);
+        let t = lo + 0.85 * (space - lo);
+        if t > floor && t < ceil {
+            return t;
+        }
+    }
+    fallback
+}
+
+/// Glyphs whose ink is a small mark inside a wide advance: the space
+/// around them is mostly side bearing, not word spacing.
+fn small_ink(cp: char) -> bool {
+    matches!(
+        cp,
+        '.' | ','
+            | ':'
+            | ';'
+            | '!'
+            | '?'
+            | '\''
+            | '"'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '\u{2026}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+    )
+}
+
 /// Han + Kana + fullwidth CJK forms (no word spaces in these scripts).
 fn is_han_kana(cp: char) -> bool {
     let c = cp as u32;
@@ -451,12 +679,6 @@ fn is_han_kana(cp: char) -> bool {
 /// Devanagari (Hindi, Nepali, Sanskrit, Marathi) + Vedic extensions.
 fn is_devanagari(cp: char) -> bool {
     matches!(cp as u32, 0x0900..=0x097F | 0x1CD0..=0x1CFF | 0xA800..=0xA8FF)
-}
-
-/// Back-compat name for legacy callers (includes Hangul)
-#[allow(dead_code)]
-fn is_cjk(cp: char) -> bool {
-    is_han_kana(cp) || matches!(cp as u32, 0x1100..=0x11FF | 0xAC00..=0xD7AF)
 }
 
 /// Split off the last whitespace-separated word. Read-only on `text`:

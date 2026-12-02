@@ -6,9 +6,9 @@
 //! need manual intervention.
 //!
 //! The browser path must be BORING to install (50-case report):
-//! doctor proves Chromium presence, Xvfb, a REAL browser launch
-//! with fingerprint selftest, and model availability. A tier-2
-//! feature that only works when the user guesses a hidden
+//! doctor proves Chromium presence, a REAL browser launch with a
+//! CDP round-trip, and model availability. A feature that
+//! only works when the user guesses a hidden
 //! prerequisite is not finished, and doctor is where that
 //! prerequisite surfaces.
 
@@ -41,15 +41,69 @@ fn check_counts(checks: &[(String, String, String, String)]) -> (u32, u32, u32) 
         })
 }
 
+pub fn help() {
+    cli::init();
+    cli::print_header(
+        &format!("{DISPLAY_NAME} Doctor"),
+        "health diagnostics & safe auto-repair",
+    );
+    println!();
+    println!(
+        "  {} {}",
+        cli::dim("Usage:"),
+        cli::bold("donsetch doctor [--deep] [--fix] [--json] [--improve] [--mcp]")
+    );
+    println!();
+    println!("  Options");
+    cli::print_opt(
+        "--deep",
+        "Run live egress-lane, captive-portal, and provider zone probes",
+    );
+    cli::print_opt(
+        "--fix",
+        "Apply safe local repairs (directories, permissions, corrupt state)",
+    );
+    cli::print_opt(
+        "--mcp",
+        "Print ready-to-paste MCP client snippets with absolute binary path",
+    );
+    cli::print_opt(
+        "--improve",
+        "Explain local adaptive route/search learning and live receipts",
+    );
+    cli::print_opt(
+        "--json",
+        "Append structured JSON summary for scripts and agents",
+    );
+    println!();
+    cli::print_nav(&[
+        ("donsetch status", "quick overview"),
+        ("donsetch proxy check", "verify proxy pool"),
+    ]);
+}
+
 fn render_checks(checks: &[(String, String, String, String)]) {
-    cli::print_title(&format!("{DISPLAY_NAME} Doctor"));
-    let width = std::env::var("COLUMNS")
-        .ok()
-        .and_then(|w| w.parse::<usize>().ok())
-        .unwrap_or(96)
-        .clamp(60, 140);
+    cli::print_header(
+        &format!("{DISPLAY_NAME} Doctor"),
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+    );
+    let width = cli::term_width().clamp(60, 140);
     let (passed, warnings, failed) = check_counts(checks);
-    println!("  {passed} passed   {warnings} warnings   {failed} failed");
+    let bar = cli::meter_bar(passed, warnings, failed, 24);
+    println!(
+        "\n  {bar}  {} passed  \u{00B7}  {} warnings  \u{00B7}  {} failed",
+        cli::green(&passed.to_string()),
+        if warnings > 0 {
+            cli::yellow(&warnings.to_string())
+        } else {
+            cli::dim("0")
+        },
+        if failed > 0 {
+            cli::red(&failed.to_string())
+        } else {
+            cli::dim("0")
+        },
+    );
     let groups: &[(&str, &[&str])] = &[
         (
             "Runtime & browser",
@@ -57,13 +111,13 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Binary integrity",
                 "Installation",
                 "Chrome/Chromium",
-                "Xvfb",
                 "Browser launch",
-                "Ghost profile",
+                "Browser tier (tier 2)",
+                "Auth profile",
                 "ONNX Runtime",
                 "PDFium",
                 "OCR models",
-                "Rerank model",
+                "Search model",
             ],
         ),
         (
@@ -79,6 +133,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Captive portal",
                 "Bright Data SERP",
                 "Bypass unlocker",
+                "SearXNG",
                 "Search plugins",
                 "Search health",
             ],
@@ -89,8 +144,9 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Cache directory",
                 "Auth sessions",
                 "State permissions",
-                "Ghost state",
+                "State store",
                 "Config posture",
+                "MCP output",
                 "Local rules",
                 "Clearance stores",
                 "Crawl stores",
@@ -99,7 +155,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
         ),
     ];
     for (label, names) in groups {
-        println!("\n  {}", cli::bold(label));
+        cli::print_section(label);
         // Put failures and warnings first within each stable group.
         for severity in ["fail", "warn", "fixed", "pass"] {
             for (name, status, detail, hint) in checks
@@ -116,7 +172,9 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 } else {
                     detail.clone()
                 };
-                let lines = wrap_detail(&detail, width - 30);
+                // Keep ONNX Runtime's summary line intact on one line for payload gates.
+                let max_detail = (width.saturating_sub(30)).max(42);
+                let lines = wrap_detail(&detail, max_detail);
                 println!(
                     "  {icon} {name:<24}  {}",
                     cli::dim(lines.first().map(String::as_str).unwrap_or(""))
@@ -125,7 +183,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                     println!("{:30}{}", "", cli::dim(line));
                 }
                 if status == "fail" && !hint.is_empty() {
-                    for line in wrap_detail(hint, width - 6) {
+                    for line in wrap_detail(hint, width.saturating_sub(6)) {
                         println!("      {}", cli::yellow(&line));
                     }
                 }
@@ -136,14 +194,16 @@ fn render_checks(checks: &[(String, String, String, String)]) {
         println!(
             "\n  {}",
             cli::bold(
-                "Next: donsetch doctor --fix (safe repairs), then follow any remaining instructions."
+                "Repair: run `donsetch doctor --fix` for automatic fixes, then follow any hints above."
             )
         );
     }
-    println!(
-        "\n  {}",
-        cli::dim("More: --deep for live probes · --mcp for client setup · --json for agents")
-    );
+    println!();
+    cli::print_nav(&[
+        ("donsetch doctor --deep", "live probes"),
+        ("donsetch doctor --mcp", "client setup"),
+        ("donsetch doctor --json", "agent output"),
+    ]);
 }
 
 fn wrap_detail(text: &str, width: usize) -> Vec<String> {
@@ -273,9 +333,9 @@ pub async fn run(args: &[String]) {
         std::process::exit(0);
     }
 
-    // --stealth / --stealth-record: the drift scorecard (v4 phase
-    // 0.4). Standalone mode: skips the general check battery.
-    // --parity (with --stealth, v4 phase 1.1): diff tier-1 against
+    // --stealth / --stealth-record: the drift scorecard. Standalone
+    // mode: skips the general check battery.
+    // --parity (with --stealth): diff the local fetch against
     // the REAL local browser instead of the fixture.
     if stealth || stealth_record {
         let code = stealth_scorecard(stealth_record, json, parity).await;
@@ -284,9 +344,17 @@ pub async fn run(args: &[String]) {
 
     // (name, status, detail, hint) collected for --json and --fix.
     let mut collected: Vec<(String, String, String, String)> = Vec::new();
+    let progress = (!json && !only_mcp)
+        .then(|| cli::Spinner::new_tty_only("Diagnosing · Binary & installation\u{2026}"));
+    let step_msg = |label: &str, count: usize| {
+        if let Some(ref s) = progress {
+            s.set_message(&format!("Diagnosing [{}] · {label}\u{2026}", count + 1));
+        }
+    };
 
     macro_rules! report {
-        ($name:expr, $r:expr) => {
+        ($name:expr, $r:expr) => {{
+            step_msg($name, collected.len());
             match $r {
                 CheckResult::Pass(d) => {
                     collected.push(($name.to_string(), "pass".into(), d.clone(), String::new()));
@@ -301,7 +369,7 @@ pub async fn run(args: &[String]) {
                     collected.push(($name.to_string(), "fixed".into(), d.clone(), String::new()));
                 }
             }
-        };
+        }};
     }
 
     // 1. Binary integrity.
@@ -350,15 +418,13 @@ pub async fn run(args: &[String]) {
     // 4. Chrome/Chromium.
     report!("Chrome/Chromium", check_chrome().await);
 
-    // 5. Xvfb (Linux headful stealth prerequisite).
-    report!("Xvfb", check_xvfb());
-
-    // 6. Ghost profile.
-    report!("Ghost profile", check_ghost_profile());
+    // 5. Auth profile.
 
     // Browser availability means a real launch and selftest, including in
     // default mode. Deep adds network/provider probes.
     report!("Browser launch", check_browser_launch().await);
+    // Tier 2: the browser that renders a page the local engine cannot read.
+    report!("Browser tier (tier 2)", check_browser_tier());
     if deep {
         // Captive portal: generate_204 must stay 204. A hotel/airport
         // login page answering 200/302 is the classic "TLS works but
@@ -372,9 +438,6 @@ pub async fn run(args: &[String]) {
     // 8. Cache directory.
     report!("Cache directory", check_cache_dir());
 
-    // 8b. Auth sessions (donsetch login).
-    report!("Auth sessions", check_auth_sessions());
-
     // 9. State permissions.
     report!("State permissions", check_state_permissions());
 
@@ -384,14 +447,14 @@ pub async fn run(args: &[String]) {
     // 11. OCR models.
     report!("OCR models", check_ocr_models());
 
-    // 12. Rerank model.
-    report!("Rerank model", check_rerank_model());
+    // 12. Search model: a positive assertion that the search path carries none.
+    report!("Search model", check_search_model());
 
     // 13. ONNX Runtime / AVX.
     report!("ONNX Runtime", check_onnx());
 
     // 14. Ghost state.
-    report!("Ghost state", check_ghost_state());
+    report!("State store", check_state_store());
 
     // 15. Bright Data account keys (SERP + unlocker): the paid
     // layer gets more than a y/n. Default mode validates locally
@@ -399,6 +462,9 @@ pub async fn run(args: &[String]) {
     // adds a free account-zone check (no target request).
     report!("Bright Data SERP", check_brightdata(deep));
     report!("Bypass unlocker", check_bypass(deep));
+
+    // 15.4 Direct SearXNG / SearXNG-compatible (Degoog) search endpoint (#476).
+    report!("SearXNG", check_searxng(deep).await);
 
     // 15.5 BYOK plugins (user-registered executable adapters).
     report!("Search plugins", check_plugins());
@@ -423,11 +489,6 @@ pub async fn run(args: &[String]) {
     // 20. Network reality: DNS + optional captive-portal probe.
     report!("DNS", check_dns());
 
-    // 21. MCP client registration (detect + print blocks).
-    if only_mcp {
-        print_mcp_section();
-    }
-
     // 22. Legacy env vars (the pre-v4 names): still honored, but
     // each one active in this shell gets ONE warning naming its
     // config key. Cut at the v4 release.
@@ -446,6 +507,15 @@ pub async fn run(args: &[String]) {
             "Legacy env vars",
             CheckResult::Warn(format!("{} (deprecated, cut at v4)", names.join(", ")))
         );
+    }
+
+    if let Some(s) = progress {
+        s.stop();
+    }
+
+    // 21. MCP client registration (detect + print blocks).
+    if only_mcp {
+        print_mcp_section();
     }
 
     // ── Self-healing pass (--fix) ───────────────────────────
@@ -555,7 +625,7 @@ async fn check_network(fetcher: &Fetcher) -> CheckResult {
         }
     };
     // The tool lane is a SEPARATE call chain into the same dialer:
-    // fetch_persona, the tier-1 navigation identity that every MCP
+    // fetch_persona, the navigation identity that every MCP
     // web_fetch and CLI fetch rides. Probing it here is what makes this
     // line a prediction of tool behaviour instead of a prediction of the
     // update check: a bug that broke only the persona lane once had this
@@ -563,7 +633,7 @@ async fn check_network(fetcher: &Fetcher) -> CheckResult {
     // misdiagnosis sent the report to the deployment instead of here.
     // fetch_persona reports no timing of its own (elapsed is zero on that
     // path), so only the generic lane's RTT is quoted.
-    match fetcher.fetch_persona("https://example.com", None).await {
+    match fetcher.fetch_persona("https://example.com").await {
         Ok(t) if t.status == 200 => CheckResult::Pass(format!(
             "example.com 200 OK ({:.0}ms, generic and tool lanes)",
             generic.elapsed.as_secs_f64() * 1000.0,
@@ -591,7 +661,7 @@ fn check_fetch_egress() -> CheckResult {
     // unconditionally so the doctor's view matches the daemon's
     // (a TOML proxy with from_environment = false used to be
     // reported as direct egress).
-    let resolved = match crate::transport::proxy::from_env_for("https://example.com") {
+    let resolved = match crate::egress::proxy::from_env_for("https://example.com") {
         Ok(proxy) => proxy,
         Err(error) => {
             return CheckResult::Fail(
@@ -600,8 +670,20 @@ fn check_fetch_egress() -> CheckResult {
             );
         }
     };
-    let (sys_roots, env_roots) = crate::transport::tls::trust_store_report();
-    let cert_bundle = std::env::var_os("SSL_CERT_FILE").map(|p| p.to_string_lossy().into_owned());
+    let (sys_roots, env_roots) = crate::egress::trust::trust_store_report();
+    let cert_bundle = std::env::var_os("SSL_CERT_FILE")
+        .filter(|v| !v.is_empty())
+        .map(|p| p.to_string_lossy().into_owned());
+    let cert_dir_env = std::env::var_os("SSL_CERT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|p| p.to_string_lossy().into_owned());
+    let tls = &crate::config::cfg().tls;
+    let tls_configured = !tls.cert_file.trim().is_empty() || !tls.cert_dir.trim().is_empty();
+    let tls_roots = if tls_configured {
+        crate::egress::trust::configured_root_count()
+    } else {
+        0
+    };
 
     let mut bits = Vec::new();
     if let Some(p) = resolved {
@@ -615,24 +697,55 @@ fn check_fetch_egress() -> CheckResult {
                 .into()
         });
     }
-    match cert_bundle {
-        Some(b) => {
+    let mut warn = false;
+    let mut trust = match (cert_bundle, cert_dir_env) {
+        (Some(b), Some(d)) => {
             if env_roots > 0 {
-                bits.push(format!(
-                    "trust: {sys_roots} system roots + {env_roots} from {b}"
-                ));
-                CheckResult::Pass(bits.join(" · "))
+                format!("trust: {sys_roots} system roots + {env_roots} from {b} / {d}")
             } else {
-                bits.push(format!("trust: {sys_roots} system roots; {b} set but yielded no parseable certs (the interception CA will NOT be trusted)"));
-                CheckResult::Warn(bits.join(" · "))
+                warn = true;
+                format!(
+                    "trust: {sys_roots} system roots; {b} / {d} set but yielded no parseable certs (the interception CA will NOT be trusted)"
+                )
             }
         }
-        None => {
-            bits.push(format!(
-                "trust: {sys_roots} system roots; SSL_CERT_FILE unset"
-            ));
-            CheckResult::Pass(bits.join(" · "))
+        (Some(b), None) => {
+            if env_roots > 0 {
+                format!("trust: {sys_roots} system roots + {env_roots} from {b}")
+            } else {
+                warn = true;
+                format!(
+                    "trust: {sys_roots} system roots; {b} set but yielded no parseable certs (the interception CA will NOT be trusted)"
+                )
+            }
         }
+        (None, Some(d)) => {
+            if env_roots > 0 {
+                format!("trust: {sys_roots} system roots + {env_roots} from {d}")
+            } else {
+                warn = true;
+                format!(
+                    "trust: {sys_roots} system roots; {d} set but yielded no parseable certs (the interception CA will NOT be trusted)"
+                )
+            }
+        }
+        (None, None) => format!("trust: {sys_roots} system roots; SSL_CERT_FILE unset"),
+    };
+    if tls_configured {
+        if tls_roots > 0 {
+            trust.push_str(&format!(" + {tls_roots} from [tls]"));
+        } else {
+            warn = true;
+            trust.push_str(
+                "; [tls] cert_file/cert_dir set but yielded no parseable certs (configured CA will NOT be trusted)",
+            );
+        }
+    }
+    bits.push(trust);
+    if warn {
+        CheckResult::Warn(bits.join(" · "))
+    } else {
+        CheckResult::Pass(bits.join(" · "))
     }
 }
 
@@ -647,9 +760,9 @@ fn check_proxy_pool() -> CheckResult {
     // added proxies with the CLI "pool empty ... direct-only egress" while
     // their lanes were live and in use, and left the all-benched warning
     // below unable to fire for them at all.
-    let (file_proxies, file_skipped) = crate::transport::proxy::load_config_verbose();
+    let (file_proxies, file_skipped) = crate::egress::proxy::load_config_verbose();
     let from_config_n = proxy.pool.iter().filter(|s| !s.trim().is_empty()).count();
-    let lane_n = crate::transport::proxy::load_all().len();
+    let lane_n = crate::egress::proxy::load_all().len();
     let persist = proxy.egress_persist && !crate::config::cfg().state.no_disk_state;
     let mut bits = Vec::new();
     if lane_n == 0 {
@@ -661,7 +774,7 @@ fn check_proxy_pool() -> CheckResult {
         bits.push(format!(
             "{lane_n} proxy lane(s) ({} from {}, {from_config_n} from [proxy] pool/DONSEEK_PROXIES)",
             file_proxies.len(),
-            crate::transport::proxy::config_path().display()
+            crate::egress::proxy::config_path().display()
         ));
     }
     // A file line that did not parse is a proxy the user believes is
@@ -728,7 +841,7 @@ fn print_improve_loop() {
     println!("  Nothing leaves the box. No telemetry, no cloud model.");
     println!();
     println!("  What it remembers");
-    println!("    · per-host walls, cookie freshness, solve cooldowns");
+    println!("    · per-host walls, cookie freshness, wall cooldowns");
     println!("    · per-(engine, intent) search trust EWMAs");
     println!("    · domain quality from enrich success (tiny rank prior)");
     println!("    · agent-outcome demotes (must_contain miss / thin pages)");
@@ -736,18 +849,18 @@ fn print_improve_loop() {
     println!("    · crawl host ladders (429 storms, robots delays)");
     println!();
     println!("  What it does with that");
-    println!("    · skips doomed tier-1 hits and dead egress lanes");
+    println!("    · skips doomed retries and dead egress lanes");
     println!("    · orders engines by what worked for THIS intent");
     println!("    · nudges ranking toward hosts that historically enrich clean");
     println!("    · soft-demotes hosts that failed your own verification");
     println!("    · warms top results so your next web_fetch is near-instant");
-    println!("    · fails fast (honest) instead of burning a browser cycle");
+    println!("    · fails fast (honest) when a wall cannot be passed");
     println!();
-    let state = crate::ghost::cache::GhostState::load();
+    let state = crate::state::GhostState::load();
     let (hosts, walled, warm, cooldowns, flaky) = state.route_stats();
     let (t, ti, f) = crate::search::persist_load_for_status();
     let low = t.values().filter(|&&x| x < 0.5).count() + ti.values().filter(|&&x| x < 0.5).count();
-    let warm_hits = state.pool_served_total + state.prewarmed_served_total;
+    let warm_hits = state.prewarmed_served_total;
     let (q_hosts, q_high, q_low) = crate::search::persist_load_quality_for_status();
     let (o_keys, o_demoted) = crate::search::persist_load_outcome_for_status();
     cli::print_kv("receipts", "");
@@ -929,30 +1042,31 @@ async fn check_tls(fetcher: &Fetcher) -> CheckResult {
 }
 
 async fn check_chrome() -> CheckResult {
-    let result = tokio::task::spawn_blocking(crate::ghost::resolve_browser).await;
+    if let Some(cdp_url) = crate::browser::configured_cdp_url() {
+        let masked = crate::config::mask_url_credentials(&cdp_url);
+        return CheckResult::Pass(format!("external CDP configured ({masked})"));
+    }
+    let result = tokio::task::spawn_blocking(crate::browser::resolve_browser).await;
     match result {
         Ok(Ok(browser)) => {
             // Full dotted build, not just the major: probing the
-            // exact binary we resolved (backed identical for
-            // chromium and cloak) costs one spawn and is the only
-            // number that matters for debugging detection issues.
+            // exact binary we resolved costs one spawn and is the
+            // only number that matters for debugging detection issues.
             // A padded "151.0.0.0" was honest but vague.
             let version =
                 crate::profile::probe_version_string_at_path(&browser.path.to_string_lossy())
                     .or_else(|| browser.version.clone())
                     .unwrap_or_else(|| "unknown version".into());
             CheckResult::Pass(format!(
-                "{} at {} ({}; {})",
+                "{} at {} ({})",
                 version,
                 browser.path.display(),
-                browser.backend.as_str(),
                 browser.source
             ))
         }
         Ok(Err(error)) => CheckResult::Fail(
             error.to_string(),
-            "Install Chromium, set DONGHOST_CHROME, or set CLOAKBROWSER_BINARY_PATH. ".to_string()
-                + "Set DONSETCH_CLOAK_AUTO_DOWNLOAD=1 to fetch the signed CloakBrowser binary.",
+            "Install Chromium, set DONGHOST_CHROME, or set browser.cdp_url for an external CDP browser.".into(),
         ),
         Err(error) => CheckResult::Fail(
             format!("browser resolution task failed: {error}"),
@@ -961,143 +1075,67 @@ async fn check_chrome() -> CheckResult {
     }
 }
 
-/// Xvfb: the Linux headful-stealth prerequisite. Missing Xvfb
-/// does NOT disable tier 2 : ghost falls back to off-screen
-/// headful on the real display (a window may flash briefly) or
-/// headless on Wayland-only sessions (more detectable). Warn,
-/// not fail : but the user deserves to know.
-fn check_xvfb() -> CheckResult {
-    #[cfg(linux_like)]
-    {
-        // A forced headless backend deliberately does not need Xvfb.
-        if crate::ghost::cloak::headless_mode_requested() {
-            return CheckResult::Pass("not needed (headless backend)".into());
-        }
-        // Termux (Android) has no X11 by default. Xvfb is not
-        // needed : Ghost uses --headless=new mode.
-        if std::env::var_os("PREFIX")
-            .map(|p| p.to_string_lossy().contains("com.termux"))
-            .unwrap_or(false)
-        {
-            return CheckResult::Pass("not needed (Termux : headless mode)".into());
-        }
-        if crate::ghost::xvfb::is_available() {
-            // :99 socket alive = daemon's Xvfb will be reused.
-            let reuse = std::path::Path::new("/tmp/.X11-unix/X99").exists();
-            CheckResult::Pass(if reuse {
-                "available, display :99 alive (reused)".into()
-            } else {
-                "available (starts on demand)".into()
-            })
-        } else {
-            CheckResult::Warn(
-                "not installed : tier 2 falls back to headless/off-screen (less stealthy)".into(),
-            )
-        }
-    }
-    #[cfg(not(linux_like))]
-    {
-        CheckResult::Pass("not needed on this platform".into())
-    }
-}
-/// The REAL browser test: launch Chromium exactly as tier 2
-/// would (same flags, same Xvfb dance), run the fingerprint
-/// selftest page, kill. Bounded to 40s. This is what turns
-/// the 50-case report's "a feature that works only when the
-/// user guesses the hidden prerequisite is not finished".
+/// The REAL browser test: launch the resolved Chromium headless (or connect to
+/// the configured external CDP browser) exactly as web_screenshot would, probe
+/// it over CDP, close. Bounded to 40s.
 async fn check_browser_launch() -> CheckResult {
-    let manager = crate::ghost::manager::GhostManager::new().await;
+    let remote = crate::browser::configured_cdp_url();
+    if remote.is_none()
+        && let Err(e) = crate::browser::resolve_browser()
+    {
+        return CheckResult::Fail(
+            format!("launch failed: {e}"),
+            "Browser-backed features (screenshot) will not work. Install Chromium, set DONGHOST_CHROME, or set browser.cdp_url.".into(),
+        );
+    }
     let inner = async {
-        let profile = BrowserProfile::host_default();
         let t0 = std::time::Instant::now();
-        let mut ghost = match manager.acquire(&profile).await {
-            Ok(g) => g,
+        let session = match crate::browser::open_capture_session().await {
+            Ok(s) => s,
             Err(e) => {
                 return CheckResult::Fail(
                     format!("launch failed: {e}"),
-                    "Tier 2 browser fallback will not work. Install Chromium/Xvfb, set DONGHOST_CHROME, or configure CloakBrowser with CLOAKBROWSER_BINARY_PATH.".into(),
+                    "Browser-backed features (screenshot) will not work. Install Chromium, set DONGHOST_CHROME, or verify browser.cdp_url.".into(),
                 );
             }
         };
         let launch_ms = t0.elapsed().as_millis();
-
-        let fp = crate::ghost::ops::selftest(&mut ghost).await;
-        drop(ghost);
-        match fp {
-            Ok(json_str) => {
-                let v: serde_json::Value = serde_json::from_str(&json_str).unwrap_or_default();
-                // Real-Chrome parity: webdriver must be false VIA THE
-                // NATIVE ACCESSOR with no own property on the
-                // navigator instance (an injected own property is a
-                // tell). undefined was pre-Chrome-89 behavior.
-                let webdriver = v.get("webdriver").and_then(|w| w.as_bool());
-                let no_own_prop =
-                    v.get("webdriverOwnProp").and_then(|w| w.as_bool()) == Some(false);
-                // WebGL null is a headless-only signature: it fires
-                // when the host cannot provide any GL (common on
-                // GPU-less Linux + a Chromium build without a
-                // working software rasterizer). Windows/macOS and
-                // GPU Linux report a real renderer and clear this.
-                // Warn, do not fail: the browser still works, and
-                // the SwiftShader launch flags enable it whenever
-                // the host can.
-                let gl_ok = v
-                    .get("webglRenderer")
-                    .and_then(|w| w.as_str())
-                    .is_some_and(|r| !r.is_empty() && r != "?" && r != "err" && r != "undefined");
-                let deep_clean = webdriver == Some(false)
-                    && no_own_prop
-                    && v.get("hasChrome").and_then(|x| x.as_bool()) == Some(true)
-                    && v.get("plugins")
-                        .and_then(|x| x.as_u64())
-                        .is_some_and(|n| n > 0)
-                    && v.get("ua")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|ua| !ua.contains("HeadlessChrome"));
-                let gl_note = if gl_ok {
-                    format!(
-                        "webgl={}",
-                        v.get("webglRenderer")
-                            .and_then(|w| w.as_str())
-                            .unwrap_or("ok")
-                    )
-                } else {
-                    "webgl=null (host provides no GL; software renderer unavailable in this Chromium build)"
-                        .to_string()
-                };
-                if deep_clean && gl_ok {
-                    CheckResult::Pass(format!(
-                        "launched in {launch_ms}ms, deep fingerprint clean (webdriver=false native, no own prop, {gl_note})"
-                    ))
-                } else if deep_clean {
-                    CheckResult::Warn(format!(
-                        "launched in {launch_ms}ms, fingerprint clean EXCEPT {gl_note}"
-                    ))
-                } else {
-                    CheckResult::Warn(format!(
-                        "launched in {launch_ms}ms, deep fingerprint incomplete: webdriver={webdriver:?} ownProp={:?}, gl={:?}, chrome={:?}, plugins={:?}",
-                        v.get("webdriverOwnProp"),
-                        v.get("webglRenderer"),
-                        v.get("hasChrome"),
-                        v.get("plugins")
-                    ))
-                }
+        // One CDP round-trip on the page target: the session must
+        // answer a trivial evaluate.
+        let probe = session
+            .cdp()
+            .call(
+                session.session_id(),
+                "Runtime.evaluate",
+                serde_json::json!({"expression": "1+1", "returnByValue": true}),
+            )
+            .await;
+        session.close().await;
+        match probe {
+            Ok(v)
+                if v.pointer("/result/value")
+                    .and_then(|v| v.as_f64())
+                    == Some(2.0) =>
+            {
+                CheckResult::Pass(format!("launched in {launch_ms}ms, CDP responded"))
             }
-            Err(e) => CheckResult::Warn(format!(
-                "launched in {launch_ms}ms, deep fingerprint selftest failed: {e}"
+            Ok(_) => CheckResult::Warn(format!(
+                "launched in {launch_ms}ms, CDP evaluate returned an unexpected shape"
             )),
+            Err(e) => CheckResult::Fail(
+                format!("launched in {launch_ms}ms, CDP probe failed: {e}"),
+                "The browser started but its DevTools endpoint did not answer. Check for a conflicting remote-debugging port or a broken browser build.".into(),
+            ),
         }
     };
     // Hard bound: a wedged browser here must not hang doctor.
-    let result = match tokio::time::timeout(std::time::Duration::from_secs(40), inner).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(40), inner).await {
         Ok(r) => r,
         Err(_) => CheckResult::Fail(
             "launch timed out after 40s".into(),
-            "Run doctor --fix and inspect the browser/display checks. Close only a confirmed stale DonGhost process; preserve other browser sessions and live display sockets.".into(),
+            "Run doctor --fix and inspect the browser check. Close only a confirmed stale DonSeTch browser process; preserve other browser sessions and live display sockets.".into(),
         ),
-    };
-    manager.shutdown().await;
-    result
+    }
 }
 
 /// Sets every regular file under `root` that others can read to
@@ -1259,53 +1297,10 @@ fn check_state_permissions() -> CheckResult {
     }
 }
 
-/// Cross-encoder rerank model cache (semantic search reranking
-/// + focus filter). Missing = downloads on first search.
-fn check_rerank_model() -> CheckResult {
-    #[cfg(not(feature = "rerank"))]
-    {
-        CheckResult::Warn("not compiled (build with --features rerank to enable)".into())
-    }
-    #[cfg(feature = "rerank")]
-    {
-        let dir = paths::cache_dir().join("rerank");
-        if !dir.exists() {
-            return CheckResult::Warn("not cached (downloads on first search)".into());
-        }
-        let models = std::fs::read_dir(&dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .is_some_and(|ext| ext == "onnx" || ext == "json" || ext == "txt")
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if models > 0 {
-            CheckResult::Pass(format!("{models} model files cached"))
-        } else {
-            CheckResult::Warn("not cached (downloads on first search)".into())
-        }
-    }
-}
-
-fn check_ghost_profile() -> CheckResult {
-    let dir = crate::ghost::profile_dir();
-
-    if !dir.exists() {
-        return match std::fs::create_dir_all(&dir) {
-            Ok(()) => CheckResult::Fixed("created profile directory".into()),
-            Err(e) => CheckResult::Fail("not found".into(), format!("Cannot create: {e}")),
-        };
-    }
-
-    match probe_writable(&dir) {
-        Ok(()) => CheckResult::Pass("writable; profile locks preserved".into()),
-        Err(e) => CheckResult::Fail("not writable".into(), format!("Check permissions: {e}")),
-    }
+/// Search carries no model (5.3.0 §8): no weights, no download, no ONNX, so
+/// there is nothing to fetch and nothing to check.
+fn check_search_model() -> CheckResult {
+    CheckResult::Pass("not used: search runs no model".into())
 }
 
 // Probe only a newly created file owned by this check. A fixed filename can
@@ -1328,36 +1323,35 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-fn check_auth_sessions() -> CheckResult {
-    let reg = crate::auth::AuthRegistry::load();
-    if reg.domains.is_empty() {
-        return CheckResult::Pass(
-            "no stored logins (use `donsetch login <domain>` to fetch gated sites)".into(),
-        );
+/// Tier 2: is there a browser to render a walled page, and is it allowed?
+/// A missing driver is not a failure — the local engine is then the whole
+/// system — so it reports a warning that says exactly that.
+fn check_browser_tier() -> CheckResult {
+    let cfg = &crate::config::cfg().browser;
+    if cfg.tier == crate::config::BrowserTier::Off {
+        return CheckResult::Pass("off: the local engine is the whole system".into());
     }
-    let t = crate::ghost::cache::now();
-    let mut unverified = Vec::new();
-    let mut expiring = Vec::new();
-    for (d, s) in &reg.domains {
-        if s.verified == Some(false) {
-            unverified.push(d.clone());
+    match crate::fetch::browser::tier() {
+        Some(tier) => {
+            let version = tier.version().unwrap_or_else(|| "version unknown".into());
+            let lanes: Vec<String> = (0..tier.lanes())
+                .map(|id| match tier.lane_warmth(id) {
+                    crate::fetch::browser::LaneWarmth::Warm => format!("lane{id} warm"),
+                    crate::fetch::browser::LaneWarmth::Idle => format!("lane{id} idle"),
+                    crate::fetch::browser::LaneWarmth::Cold => format!("lane{id} cold"),
+                })
+                .collect();
+            CheckResult::Pass(format!(
+                "{version} · {} · {} lane(s) {}",
+                tier.binary().display(),
+                tier.lanes(),
+                lanes.join(", ")
+            ))
         }
-        // Session cookies (no expiry) never trip the near-expiry warn.
-        if let Some(min) = s.expires_min
-            && min > t
-            && min < t + 86_400
-        {
-            expiring.push(format!("{d} ({})", crate::auth::fmt_expiry(Some(min))));
-        }
+        None => CheckResult::Warn(
+            "bladebro not installed yet — auto-installs on first walled fetch, or run `donsetch browser install`".into(),
+        ),
     }
-    let mut note = format!("{} domain(s) with stored sessions", reg.domains.len());
-    if !unverified.is_empty() {
-        note.push_str(&format!("; unverified: {}", unverified.join(", ")));
-    }
-    if !expiring.is_empty() {
-        note.push_str(&format!("; expiring soon: {}", expiring.join(", ")));
-    }
-    CheckResult::Pass(note)
 }
 
 fn check_cache_dir() -> CheckResult {
@@ -1375,13 +1369,10 @@ fn check_cache_dir() -> CheckResult {
             let total = dir_size(&dir);
 
             // Breakdown by component : helps users understand what's
-            // using space. The ghost-profile (Chrome's own cache) is
-            // typically the largest; ghost-state.json (self-improvement)
-            // should be < 1MB after cookie filtering.
-            let ghost_profile = dir.join("ghost-profile");
+            // using space. ghost-state.json (self-improvement) should be
+            // < 1MB after cookie filtering.
             let ghost_state = dir.join("ghost-state.json");
             let ocr = dir.join("ocr");
-            let rerank = dir.join("rerank");
             let search_cache = dir.join("search-cache.json");
 
             let parts = [
@@ -1393,23 +1384,7 @@ fn check_cache_dir() -> CheckResult {
                         0
                     },
                 ),
-                (
-                    "ghost-profile",
-                    if ghost_profile.exists() {
-                        dir_size(&ghost_profile)
-                    } else {
-                        0
-                    },
-                ),
                 ("ocr-models", if ocr.exists() { dir_size(&ocr) } else { 0 }),
-                (
-                    "rerank-models",
-                    if rerank.exists() {
-                        dir_size(&rerank)
-                    } else {
-                        0
-                    },
-                ),
                 (
                     "search-cache",
                     if search_cache.exists() {
@@ -1506,11 +1481,11 @@ fn check_ocr_models() -> CheckResult {
 }
 
 fn check_onnx() -> CheckResult {
-    #[cfg(not(any(feature = "ocr", feature = "rerank")))]
+    #[cfg(not(feature = "ocr"))]
     {
-        CheckResult::Warn("not compiled (build with --features ocr,rerank to enable)".into())
+        CheckResult::Warn("not compiled (build with --features ocr to enable)".into())
     }
-    #[cfg(any(feature = "ocr", feature = "rerank"))]
+    #[cfg(feature = "ocr")]
     {
         // Real probe, not a cfg constant: initialize the ONNX
         // environment and surface the result. A build whose runtime
@@ -1551,23 +1526,34 @@ fn check_onnx() -> CheckResult {
             // workflow's no-AVX doctor run assert nothing about the
             // runtime (review of #300). Same payload probe on every
             // platform.
-            match crate::onnx::ensure_loaded() {
-                Ok(()) => CheckResult::Pass(format!("{cpu}, shared library present")),
-                Err(e) if e.contains("not found") => CheckResult::Warn(format!(
-                    "{cpu} but shared library missing : reinstall donsetch"
-                )),
-                Err(e) => CheckResult::Fail("ONNX payload probe failed".into(), e),
-            }
+            onnx_probe_verdict(cpu, crate::onnx::ensure_loaded())
         }
     }
 }
 
-fn check_ghost_state() -> CheckResult {
+/// The ONNX Runtime check's verdict on a load `outcome`, with `cpu`
+/// leading the line. A runtime that is not found is a warning; any
+/// other load error fails the check with that error's own text.
+#[cfg(feature = "ocr")]
+fn onnx_probe_verdict(cpu: &str, outcome: Result<(), String>) -> CheckResult {
+    match outcome {
+        Ok(()) => CheckResult::Pass(format!("{cpu}, shared library present")),
+        // The exact message, not any "not found": a loader error can
+        // say it too ("version `GLIBCXX_3.4.32' not found"), and then
+        // the runtime is present and reinstalling does not help.
+        Err(e) if e == crate::onnx::ONNX_NOT_FOUND_MSG => CheckResult::Warn(format!(
+            "{cpu} but shared library missing : reinstall donsetch"
+        )),
+        Err(e) => CheckResult::Fail("ONNX payload probe failed".into(), e),
+    }
+}
+
+fn check_state_store() -> CheckResult {
     let path = paths::cache_dir().join("ghost-state.json");
     if path.exists() {
         match std::fs::read(&path) {
             Ok(body) => {
-                if let Err(e) = serde_json::from_slice::<crate::ghost::cache::GhostState>(&body) {
+                if let Err(e) = serde_json::from_slice::<crate::state::GhostState>(&body) {
                     return CheckResult::Fail(format!("invalid state: {e}"), "Run `donsetch doctor --fix` to preserve the corrupt file as a backup and rebuild route memory.".into());
                 }
             }
@@ -1579,10 +1565,36 @@ fn check_ghost_state() -> CheckResult {
             }
         }
     }
-    let state = crate::ghost::cache::GhostState::load();
+    let state = crate::state::GhostState::load();
     let domains = state.profiles.len();
-    let renders = state.renders.len();
-    CheckResult::Pass(format!("{domains} domains, {renders} renders cached"))
+    CheckResult::Pass(format!("{domains} domains known"))
+}
+
+/// Direct SearXNG / Degoog HTTP search config (#476). Default mode reports
+/// configuration without hitting the network; `--deep` probes `?format=json`.
+async fn check_searxng(deep: bool) -> CheckResult {
+    let Some(url) = crate::search::byok::searxng::configured_url() else {
+        return CheckResult::Pass(
+            "not configured (optional: set `[search] searxng_url` or `DONSETCH_SEARCH__SEARXNG_URL`)"
+                .to_string(),
+        );
+    };
+    let masked = crate::config::mask_url_credentials(&url);
+    if !deep {
+        return CheckResult::Pass(format!(
+            "configured ({masked}); run `doctor --deep` to probe"
+        ));
+    }
+    match crate::search::byok::searxng::probe(&url).await {
+        Ok(n) if n > 0 => CheckResult::Pass(format!("reachable at {masked} ({n} result(s))")),
+        Ok(_) => CheckResult::Warn(format!(
+            "reachable at {masked}, but probe query returned 0 results (check upstream engines in SearXNG)"
+        )),
+        Err(err) => CheckResult::Fail(
+            format!("{masked}: {err}"),
+            "Verify search.searxng_url is reachable from DonSeTch and has `json` enabled under `search.formats` in SearXNG settings.yml (or SearXNG-compatible API enabled in Degoog).".into(),
+        ),
+    }
 }
 
 /// BYOK plugins: registration state only. Never probes the
@@ -1817,8 +1829,6 @@ fn check_clearance_stores() -> CheckResult {
         bits.push("handles none".into());
     }
 
-    let vault = onoff(crate::config::cfg().state.cookie_vault);
-    bits.push(format!("cookie_vault {vault}"));
     CheckResult::Pass(bits.join(" · "))
 }
 
@@ -1983,7 +1993,7 @@ fn check_bypass(deep: bool) -> CheckResult {
     let bc = crate::fetch::bypass::BypassConfig::from_env();
     if !bc.enabled {
         return CheckResult::Warn(
-            "integration disabled by DONSETCH_BYPASS=0 : walled sites will end on the tier-2 path instead of the solver"
+            "integration disabled by DONSETCH_BYPASS=0 : walled sites will fail honestly instead of reaching the unlocker"
                 .to_string(),
         );
     }
@@ -2156,7 +2166,7 @@ async fn bright_zone_probe_async(
     zone: &str,
     product: &str,
 ) -> ZoneProbeOut {
-    let client = match reqwest::Client::builder()
+    let client = match crate::egress::trust::with_trusted_roots(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(10))
         .build()
     {
@@ -2278,85 +2288,79 @@ fn print_json_summary(
 }
 
 /// Detect installed MCP clients and print ready-to-paste
-/// registration blocks. Clients manage their own process model,
-/// so the block is the stdio form; donsetch's own supervisor
-/// (--supervised) is the recommended argv for every client.
+/// registration blocks plus one-command auto-setup guidance.
 fn print_mcp_section() {
+    use crate::cli::mcp_setup::harnesses::{self, CommandStyle, EnvPaths, HarnessId, Scope};
+
     println!();
     println!("  {}", cli::bold("MCP client registration"));
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "donsetch".to_string());
-    let npm_install =
-        exe.contains("node_modules/donsetch/") || exe.contains("node_modules\\donsetch\\");
-    let command = &exe;
-    let found = detect_mcp_clients();
-    if found.is_empty() {
-        cli::check_dim("MCP clients", "none detected; generic stdio block below");
-    } else {
-        for (client, path) in &found {
+    let env = EnvPaths::detect();
+    let statuses = harnesses::inspect_all(&env, Scope::Global);
+    let cmd = harnesses::resolve_mcp_command(&CommandStyle::Absolute);
+    let npm_install = cmd.program.contains("node_modules/donsetch/")
+        || cmd.program.contains("node_modules\\donsetch\\");
+
+    let mut any_found = false;
+    for st in &statuses {
+        if st.connected {
+            any_found = true;
             cli::check_pass(
-                &format!("{client} (detected)"),
-                &format!("config at {}", path.display()),
+                &format!("{} (connected)", st.name),
+                &format!("config at {}", st.config_path.display()),
+            );
+        } else if st.detected {
+            any_found = true;
+            cli::check_dim(
+                &format!("{} (detected)", st.name),
+                &format!(
+                    "not connected yet — run `donsetch setup connect {}`",
+                    st.slug
+                ),
             );
         }
     }
+    if !any_found {
+        cli::check_dim(
+            "MCP clients",
+            "none auto-detected — run `donsetch setup` to set up any agent interactively",
+        );
+    }
+    println!();
+    println!(
+        "      {} Run {} for interactive agent setup (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex).",
+        cli::cyan("Tip:"),
+        cli::bold("donsetch setup")
+    );
     let generic = format!(
         "{{\"mcpServers\": {{\"donsetch\": {{\"command\": {}, \
          \"args\": [\"mcp\", \"--supervised\"]}}}}}}",
-        json_escape(command)
+        json_escape(&cmd.program)
     );
-    println!("      Add to an MCP client (Claude Desktop, OpenCode, .mcp.json):");
+    println!("      Standard JSON (Claude Desktop, Claude Code, Oh My Pi, Cursor, .mcp.json):");
     println!("      {generic}");
-    println!("      Hermes (~/.hermes/config.yaml):");
-    println!("        mcp_servers:");
-    println!("          donsetch:");
-    println!("            command: {command}");
-    println!("            args: [\"mcp\", \"--supervised\"]");
-    println!("            transport: stdio");
-    if npm_install {
-        println!("      For npm installs, use `npx donsetch` if `donsetch` is not on PATH.");
+    println!("      OpenCode (~/.config/opencode/opencode.json):");
+    for line in harnesses::manual_snippet(HarnessId::OpenCode, &cmd, None).lines() {
+        println!("        {line}");
     }
-    println!("      Supervised mode restarts donsetch if it is ever killed,",);
-    println!("      which is why the blocks above prefer it.");
+    println!("      Hermes (~/.hermes/config.yaml):");
+    for line in harnesses::manual_snippet(HarnessId::Hermes, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    println!("      Codex CLI & Desktop (~/.codex/config.toml):");
+    for line in harnesses::manual_snippet(HarnessId::Codex, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    if npm_install {
+        println!(
+            "      Without a global PATH entry, use `donsetch setup --npx` or `npx -y donsetch mcp --supervised`."
+        );
+    }
+    println!("      Supervised mode restarts donsetch if it is ever killed,");
+    println!("      which is why the configs above prefer it.");
 }
 
 fn json_escape(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-/// Known MCP client config locations. Only these small fixed files
-/// are probed: detection is cheap and never scans the filesystem.
-fn detect_mcp_clients() -> Vec<(String, std::path::PathBuf)> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let mut out = Vec::new();
-    let mut add = |id: &str, p: std::path::PathBuf| {
-        if p.exists() {
-            out.push((id.to_string(), p));
-        }
-    };
-    if let Some(h) = &home {
-        add(
-            "Claude Desktop (macOS)",
-            h.join("Library/Application Support/Claude/claude_desktop_config.json"),
-        );
-        add(
-            "Claude Desktop (Windows)",
-            h.join("AppData/Roaming/Claude/claude_desktop_config.json"),
-        );
-        add("OpenCode", h.join(".config/opencode/opencode.json"));
-        add("OpenCode", h.join(".config/opencode/opencode.jsonc"));
-        add("Hermes", h.join(".hermes/config.yaml"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        add(".mcp.json", cwd.join(".mcp.json"));
-        if let Some(h) = &home {
-            add(".mcp.json (home)", h.join(".mcp.json"));
-        }
-    }
-    out
 }
 
 /// Apply safe, reversible repairs for the mechanical failure
@@ -2373,13 +2377,12 @@ fn apply_fixes(collected: &mut [(String, String, String, String)]) {
             "Cache directory" => std::fs::create_dir_all(crate::paths::cache_dir())
                 .map(|_| check_cache_dir())
                 .map_err(|e| e.to_string()),
-            "Ghost state" => {
+            "State store" => {
                 let path = crate::paths::cache_dir().join("ghost-state.json");
                 let corrupt = std::fs::read(&path)
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| {
-                        if serde_json::from_slice::<crate::ghost::cache::GhostState>(&bytes).is_ok()
-                        {
+                        if serde_json::from_slice::<crate::state::GhostState>(&bytes).is_ok() {
                             Err("state is valid; repair its access permissions manually".into())
                         } else {
                             Ok(())
@@ -2394,7 +2397,7 @@ fn apply_fixes(collected: &mut [(String, String, String, String)]) {
                 ));
                 corrupt
                     .and_then(|_| std::fs::rename(&path, &backup).map_err(|e| e.to_string()))
-                    .map(|_| check_ghost_state())
+                    .map(|_| check_state_store())
             }
             _ => continue,
         };
@@ -2419,11 +2422,11 @@ fn apply_fixes(collected: &mut [(String, String, String, String)]) {
     }
 }
 
-/// The stealth drift scorecard (v4 phase 0.4). Exit codes: 0 all
+/// The stealth drift scorecard. Exit codes: 0 all
 /// layers match the baseline, 1 drift or capture failure
 /// (--stealth-record writes the fixture and exits 0 on success).
-/// --parity (v4 phase 1.1) instead diffs the live tier-1 capture
-/// against the REAL local browser (ghost): the evergreen check,
+/// --parity instead diffs the live local fetch
+/// against the REAL local browser: the evergreen check,
 /// no fixture involved. It cannot go stale; it fails when the
 /// profile and the floor diverge.
 async fn stealth_scorecard(record: bool, json: bool, parity: bool) -> i32 {
@@ -2449,24 +2452,23 @@ async fn stealth_scorecard(record: bool, json: bool, parity: bool) -> i32 {
     };
 
     if parity {
-        let mgr = crate::ghost::manager::GhostManager::new().await;
-        return match scorecard::capture_via_ghost(&mgr).await {
-            Ok(ghost) => {
-                let report = scorecard::diff(&ghost, &live);
+        return match scorecard::capture_via_browser().await {
+            Ok(browser) => {
+                let report = scorecard::diff(&browser, &live);
                 let bad = report.iter().filter(|v| !v.same).count();
-                println!("  parity scope: tier-1 vs LOCAL BROWSER (fixtureless, evergreen)");
+                println!("  parity scope: local fetch vs LOCAL BROWSER (fixtureless, evergreen)");
                 println!();
                 for v in &report {
                     let mark = if v.same { "ok  " } else { "DIFF" };
                     println!("  [{mark}] {:<8}", v.layer);
                     if !v.same {
-                        println!("       tier1:   {}", v.live);
+                        println!("       fetch:   {}", v.live);
                         println!("       browser: {}", v.baseline);
                     }
                 }
                 println!();
                 if bad == 0 {
-                    println!("  parity: tier 1 matches the local browser. Evergreen.");
+                    println!("  parity: local fetch matches the local browser. Evergreen.");
                     0
                 } else {
                     crate::diag!("  {bad} layer(s) diverged from the local browser.");
@@ -2474,8 +2476,8 @@ async fn stealth_scorecard(record: bool, json: bool, parity: bool) -> i32 {
                 }
             }
             Err(e) => {
-                crate::diag!("  ghost parity unavailable: {e}");
-                crate::diag!("  (need a local Chrome: ghost must render the echo once)");
+                crate::diag!("  browser parity unavailable: {e}");
+                crate::diag!("  (need a local Chrome: the browser must render the echo once)");
                 // Parity is best-effort evergreen, not the fixture gate.
                 1
             }
@@ -2485,7 +2487,7 @@ async fn stealth_scorecard(record: bool, json: bool, parity: bool) -> i32 {
     if record {
         let mut fixture = live.clone();
         fixture.source = format!(
-            "tier1 fetcher, profile {}, recorded via --stealth-record",
+            "local fetcher, profile {}, recorded via --stealth-record",
             fetcher.profile().name
         );
         fixture.captured_at = "operator-recorded".to_string();
@@ -2588,9 +2590,9 @@ mod doctor_ultra_tests {
         let corrupt = b"{not json";
         std::fs::write(cache.dir.join("ghost-state.json"), corrupt).unwrap();
         std::fs::write(cache.dir.join("keep-model.bin"), b"valid unrelated model").unwrap();
-        assert!(matches!(check_ghost_state(), CheckResult::Fail(_, _)));
+        assert!(matches!(check_state_store(), CheckResult::Fail(_, _)));
         let mut checks = vec![(
-            "Ghost state".into(),
+            "State store".into(),
             "fail".into(),
             "corrupt".into(),
             "repair".into(),
@@ -2611,7 +2613,7 @@ mod doctor_ultra_tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), corrupt);
         assert!(matches!(
-            check_ghost_state(),
+            check_state_store(),
             CheckResult::Pass(_) | CheckResult::Warn(_)
         ));
         apply_fixes(&mut checks);
@@ -2633,36 +2635,6 @@ mod doctor_ultra_tests {
                 .join("")
                 .contains('\u{1b}')
         );
-    }
-
-    #[test]
-    fn wave450_doctor_preserves_profile_locks_and_existing_probe_file() {
-        let _cache = isolated_cache();
-        let profile = crate::ghost::profile_dir();
-        std::fs::create_dir_all(&profile).unwrap();
-        for name in [
-            "SingletonLock",
-            "SingletonSocket",
-            "SingletonCookie",
-            ".doctor-write-test",
-        ] {
-            std::fs::write(profile.join(name), b"owned by another process").unwrap();
-        }
-        assert!(matches!(
-            check_ghost_profile(),
-            CheckResult::Pass(_) | CheckResult::Warn(_)
-        ));
-        for name in [
-            "SingletonLock",
-            "SingletonSocket",
-            "SingletonCookie",
-            ".doctor-write-test",
-        ] {
-            assert_eq!(
-                std::fs::read(profile.join(name)).unwrap(),
-                b"owned by another process"
-            );
-        }
     }
 
     mod tempfile_dir {
@@ -2770,7 +2742,7 @@ mod doctor_ultra_tests {
         // part of the pool: doctor must not call the pool empty while the CLI
         // says "3 proxies configured" (and its all-benched warning has to be
         // able to fire for a file-configured pool).
-        let path = crate::transport::proxy::config_path();
+        let path = crate::egress::proxy::config_path();
         std::fs::write(
             &path,
             "socks5://127.0.0.1:1080\nhttp://user:pass@proxy.example:3128\n",
@@ -3146,5 +3118,74 @@ mod bright_probe_tests {
     fn json_escape_handles_windows_paths() {
         let path = r#"C:\Users\A "B"\donsetch.exe"#;
         assert_eq!(json_escape(path), serde_json::to_string(path).unwrap());
+    }
+
+    #[test]
+    fn check_fetch_egress_reports_valid_tls_cert_file() {
+        let cert = rcgen::generate_simple_self_signed(vec!["corp.example".into()]).unwrap();
+        let bundle = crate::paths::cache_dir().join("doctor-tls-valid.pem");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, cert.cert.pem()).unwrap();
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.tls.cert_file = bundle.to_string_lossy().into_owned();
+        crate::config::install(config).unwrap();
+        unsafe {
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::remove_var("SSL_CERT_DIR");
+        }
+        match super::check_fetch_egress() {
+            super::CheckResult::Pass(msg) => assert!(msg.contains("+ 1 from [tls]"), "{msg}"),
+            other => panic!("expected Pass with [tls] count, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_fetch_egress_warns_on_unreadable_tls_cert_file() {
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.tls.cert_file = "/nonexistent/donsetch-missing-ca.pem".into();
+        crate::config::install(config).unwrap();
+        unsafe {
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::remove_var("SSL_CERT_DIR");
+        }
+        match super::check_fetch_egress() {
+            super::CheckResult::Warn(msg) => {
+                assert!(msg.contains("[tls] cert_file/cert_dir set"), "{msg}")
+            }
+            other => panic!("expected Warn on unreadable [tls] cert_file, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ocr"))]
+mod onnx_verdict_tests {
+    use super::{CheckResult, onnx_probe_verdict};
+
+    /// A loader error that says "not found" names a runtime that is
+    /// present: it fails the check with the loader's text.
+    #[test]
+    fn a_loader_error_that_says_not_found_fails_with_its_text() {
+        let e = "Failed to load ONNX Runtime from /opt/donsetch/libonnxruntime.so: \
+                 dlopen failed: /lib/x86_64-linux-gnu/libstdc++.so.6: version \
+                 `GLIBCXX_3.4.32' not found (required by /opt/donsetch/libonnxruntime.so)";
+        match onnx_probe_verdict("AVX detected", Err(e.to_string())) {
+            CheckResult::Fail(_, detail) => assert_eq!(detail, e),
+            other => panic!("expected a failed check with the loader's text, got {other:?}"),
+        }
+    }
+
+    /// A runtime that is not found is still the reinstall warning.
+    #[test]
+    fn a_runtime_that_is_not_found_warns_to_reinstall() {
+        let verdict = onnx_probe_verdict(
+            "AVX detected",
+            Err(crate::onnx::ONNX_NOT_FOUND_MSG.to_string()),
+        );
+        assert!(
+            matches!(&verdict, CheckResult::Warn(w) if w == "AVX detected but shared library missing : reinstall donsetch"),
+            "{verdict:?}"
+        );
     }
 }

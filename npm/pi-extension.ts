@@ -10,12 +10,10 @@
  * binary. When donsetch adds or changes tools, this extension picks
  * them up automatically : no code changes needed here.
  *
- * Auto-download: if the binary is missing (e.g. postinstall was
- * blocked by npm 10+), the extension resolves through
- * resolve-binary.js at session_start: the package binary gets
- * installed when possible, otherwise an existing donsetch
- * (DONSETCH_BINARY / PATH / cargo bin) is used (#361: system-wide
- * installs under a root-owned prefix).
+ * First run: resolve-binary.js prepares the verified binary at
+ * session_start without npm install scripts. DONSETCH_BINARY wins;
+ * read-only package directories use the user's versioned cache or
+ * an existing executable on PATH / cargo bin.
  *
  * Custom TUI: each tool has clean renderCall/renderResult showing
  * a compact summary card : not the full raw output. The LLM still
@@ -24,10 +22,8 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { resolveBinary } from "./resolve-binary.js";
 import { Text } from "@earendil-works/pi-tui";
 
 // ── Constants ──
@@ -102,62 +98,52 @@ const toolNames: string[] = [];
 
 // ── Binary resolution ──
 
-function getBinaryPath(): string {
-  const pkgDir = __dirname;
-  const binaryName = process.platform === "win32" ? "donsetch.exe" : "donsetch";
-  return join(pkgDir, "binaries", binaryName);
-}
+// The resolver installs in this process on first use (resolve-binary.js
+// imports install.js), so a compiled host's process.execPath is never
+// spawned as if it were a JS runtime (issue #450: Pi-Bolt is a
+// Bun-compiled pi and rejects `install.js --bin-dir` as its own
+// arguments). Concurrent callers share one installation: session_start
+// and a tool call must not both start a 19MB download.
+let ensuring: Promise<string> | null = null;
 
-function ensureBinary(): string {
-  const binaryPath = getBinaryPath();
-  if (existsSync(binaryPath)) return binaryPath;
-
-  const resolverScript = join(__dirname, "resolve-binary.js");
-  if (!existsSync(resolverScript)) {
-    throw new Error(
-      `donsetch binary not found at ${binaryPath} and resolve-binary.js is missing. ` +
-      `Run \`npm rebuild donsetch\` or \`npm install -g --allow-scripts=donsetch donsetch@latest\`.`
-    );
+function ensureBinary(): Promise<string> {
+  if (!ensuring) {
+    ensuring = resolveBinary({
+      pkgDir: __dirname,
+      onOutput: (chunk: string) => process.stderr.write(chunk),
+    })
+      .then((resolved) => {
+        if (resolved.notice) process.stderr.write(resolved.notice + "\n");
+        return resolved.path;
+      })
+      .finally(() => {
+        ensuring = null;
+      });
   }
-
-  // The shared resolver installs the package binary when it can and
-  // falls back to an existing donsetch when it cannot. stdio is
-  // inherited so first-run download progress stays visible; the path
-  // arrives via a temp file because stdout belongs to the terminal.
-  const outFile = join(tmpdir(), `donsetch-resolve-${process.pid}.txt`);
-  try {
-    execFileSync(
-      process.execPath,
-      [resolverScript, "--print-file", outFile, "--pkg-dir", __dirname],
-      { stdio: "inherit", cwd: __dirname, timeout: 300_000 }
-    );
-    const resolved = readFileSync(outFile, "utf8").trim();
-    if (!resolved) throw new Error("resolver returned no binary path");
-    return resolved;
-  } catch (err: any) {
-    throw new Error(
-      `Failed to resolve the donsetch binary. The resolver output above names the cause and the ways out (${err.message}).`
-    );
-  } finally {
-    try { rmSync(outFile, { force: true }); } catch { /* best effort */ }
-  }
+  return ensuring;
 }
 
 // ── MCP JSON-RPC 2.0 over stdio ──
 
-function startServer(): Promise<void> {
-  if (proc && initialized) return Promise.resolve();
-  if (proc && !initialized) return Promise.reject(new Error("donsetch MCP server is still initializing"));
+let starting: Promise<void> | null = null;
+
+async function startServer(): Promise<void> {
+  if (proc && initialized) return;
+  if (starting) return starting;
+  if (proc && !initialized) throw new Error("donsetch MCP server is still initializing");
+  starting = spawnServer().finally(() => {
+    starting = null;
+  });
+  return starting;
+}
+
+async function spawnServer(): Promise<void> {
+  // Resolution can install the binary on first run, which awaits I/O;
+  // it happens before the spawn so two concurrent callers share one
+  // `starting` promise instead of starting two servers.
+  const binaryPath = await ensureBinary();
 
   return new Promise((resolve, reject) => {
-    let binaryPath: string;
-    try {
-      binaryPath = ensureBinary();
-    } catch (err: any) {
-      reject(err);
-      return;
-    }
-
     try {
       // --supervised: crash-only daemon. If the MCP server is SIGKILLed
       // (OOM, crash), the supervisor respawns it and replays in-flight
@@ -199,8 +185,8 @@ function startServer(): Promise<void> {
       }
     });
 
-    // The daemon writes diagnostics to stderr (Xvfb warnings,
-    // fallback notices, ghost telemetry). Pi's TUI surfaces stderr
+    // The daemon writes diagnostics to stderr (config warnings,
+    // rerank and OCR notices). Pi's TUI surfaces stderr
     // as user-facing output: raw forwarding used to pop non-fatal
     // warnings up (issue #95). Gate it:
     // - DONSETCH_DEBUG / DEBUG set: forward everything (dev mode)
@@ -276,7 +262,13 @@ function startServer(): Promise<void> {
         initialized = true;
         resolve();
       })
-      .catch(reject);
+      .catch((err: any) => {
+        // A server that never finished the handshake is unusable, and
+        // leaving it alive would make every later call fail with
+        // "still initializing" instead of retrying the start.
+        killServer();
+        reject(err);
+      });
   });
 }
 
@@ -449,14 +441,12 @@ function getSearchProvider(sc: any, dbg: any): string {
 }
 
 /**
- * Extract the fetch source label from model state with a
- * client-only diagnostics fallback. Compact MCP contracts keep
- * transport telemetry in _meta["com.donsetch/fetch-debug"], so the
- * tier can live there; older servers still expose it on
- * structuredContent.
- * Returns "cache" when tier is "1(warm)" (warm cookies, not a
- * fresh fetch), "ghost" when tier starts with "2" (browser
- * escalation), or "" for a normal tier-1 fetch.
+ * Extract the fetch source label from the `tier` field that servers
+ * before 5.0 report, in _meta["com.donsetch/fetch-debug"] or on
+ * structuredContent. Returns "cache" when tier is "1(warm)" (warm
+ * cookies, not a fresh fetch), "ghost" when tier starts with "2"
+ * (their browser tier), or "" otherwise. A 5.x server sends no
+ * tier and has no browser tier, so the result is always "".
  */
 function getFetchSource(sc: any, dbg: any): string {
   const tier = String(

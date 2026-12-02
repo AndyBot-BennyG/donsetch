@@ -70,10 +70,12 @@ pub fn text_fallback(
     // thin=true when < 800 chars: a JS shell with 300 chars of
     // visible text (script filenames, noscript messages, meta
     // descriptions) is NOT real content. The MCP layer must
-    // escalate to ghost. Only pages with >= 800 chars of real
+    // not serve it as content. Only pages with >= 800 chars of real
     // visible text are non-thin : those are genuinely complex
     // DOMs where block extraction failed but text is real.
+    let lang_info = crate::extract::language::detect(&doc);
     Some(Extracted {
+        page: None,
         markdown: slice,
         title: meta.title.clone(),
         byline: meta.byline.clone(),
@@ -87,7 +89,9 @@ pub fn text_fallback(
         tokens_est,
         thin: total_text < FALLBACK_THIN_TEXT,
         content_kind: ContentKind::Page,
-        lang: "unknown".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.3, // lower quality than block-based extraction
         pdf_pages: None,
         images: Vec::new(),
@@ -142,6 +146,30 @@ fn heading_level(tag: &str) -> Option<usize> {
 /// panic=abort turns into a one-request remote abort.
 const MAX_DEPTH: usize = 300;
 
+fn is_hidden_fallback_el(e: &scraper::node::Element) -> bool {
+    if e.attr("hidden").is_some() || e.attr("aria-hidden") == Some("true") {
+        return true;
+    }
+    if let Some(style) = e.attr("style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    if let Some(class) = e.attr("class")
+        && class
+            .split_whitespace()
+            .any(|c| matches!(c, "sr-only" | "visually-hidden" | "screen-reader-text"))
+    {
+        return true;
+    }
+    false
+}
+
 fn collect_fallback_text(
     el: scraper::ElementRef,
     paragraphs: &mut Vec<String>,
@@ -164,7 +192,7 @@ fn collect_fallback_text(
             }
             Node::Element(e) => {
                 let name = e.name();
-                if SKIP_FALLBACK_TAGS.contains(&name) {
+                if SKIP_FALLBACK_TAGS.contains(&name) || is_hidden_fallback_el(e) {
                     continue;
                 }
                 let Some(child_el) = scraper::ElementRef::wrap(child) else {

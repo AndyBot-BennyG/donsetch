@@ -1,9 +1,1596 @@
 # Changelog
 
+## [5.7.7] - 2026-12-02
+
+### Fixed
+
+- **Prevent background photo galleries and low-coverage widgets from hijacking pages as `# replay <host>` (#498):**
+  - **Grounded, coverage-gated contract mining (`crates/fetch/src/mine.rs`):** restricted link matching to actual navigational links (`a[href], area[href]`, ignoring `<img src>` / `<script src>` / `<iframe src>`), skipped script/style and telemetry/analytics transcript entries, required the chosen `title_field` to appear in visible text, enforced minimum visible-text coverage (`>= 25%` of `<main>` or document text and `>= 150` matched chars on pages `>= 400` chars, plus `>= 2` matched items on 4+ item arrays) for `Collection` contracts, and added proportional coverage / multi-field grounding gates for `HtmlFragment` and `EntityJson`.
+  - **Reject bare media galleries & auto-heal stale state:** refused linkless, detail-free photo-gallery / sponsored image-strip arrays (such as Unsplash/Getty creative strips or park media carousels) in both `mine.rs` and `synthesize.rs`, and auto-dropped any pre-existing media-gallery contract in `v5/state.json` inside `replay_contract` before making a network call.
+  - **Stop circular transcript-fusion self-confirmation (`crates/fetch/src/fetch.rs`):** verified the V8-rendered DOM first so `fuse_dom_and_transcript` no longer injects background widgets into pages that already pass the contract with `>= 600` chars, and mined against the real rendered DOM whenever it has `>= 400` chars of its own substance.
+  - **Preserve cookie-unlocked full HTML in Tier-2 browser harvest (`src/fetch/browser/harvest.rs`):** skipped mining a `route = "replay"` contract when harvested cookies alone already unlocked the full HTML document as `Class::Content` + `ContentOk`.
+  - **Contract shape & extraction polish:** expanded `parameter_segment` route-prefix exclusions (`articles`, `photos`, `images`, `products`, `categories`, `parks`, `campgrounds`, etc.) across all path depths, guarded empty `item_keys` intersections, fixed a leading-space typo in `synthesize.rs`'s `security_report` skip list, and fixed the `fuzz/fuzz_targets/extract.rs` `Cow<'_, str>` type mismatch that broke the nightly `fuzz (extract)` CI job.
+
+## [5.7.6] - 2026-12-02
+
+### Changed
+
+- **Separated `donsetch mcp` (server only) from `donsetch setup` (#497):**
+  - `donsetch mcp` now always starts the MCP server daemon (stdio or Streamable HTTP) — never opening the config editor on a terminal. When started in stdio mode on a terminal, it prints a single stderr hint (`serving MCP on stdio; press Ctrl-C to stop. To connect an AI agent, run \`donsetch setup\`.`) and keeps serving.
+  - `donsetch setup` is now the primary command for interactive agent setup and `connect` / `remove` / `status` / `snippet` / `test`, with separate, focused `donsetch mcp --help` and `donsetch setup --help` screens. Existing `donsetch mcp connect|remove|status|snippet|test|setup` commands remain as working aliases with a stderr deprecation notice (keeping `--json` stdout pure).
+
+### Added
+
+- **Safe, confirmed writes, customized-entry diff protection, and automatic backups in `donsetch setup` (#497):**
+  - **Every write in the setup TUI confirms first:** `Space` no longer writes on the agent list; `Enter` opens a scrollable confirmation modal naming the config path, whether `donsetch` is being added or replaced, and the exact entry to write (`y` confirms, `n`/`Esc` cancels; `Enter`/`Space` cannot confirm). `a` previews every affected agent and file in one batch confirmation modal, and `x`/`d`/`Delete` confirms before removing.
+  - **Customized-entry protection & true no-ops:** identical existing entries are a no-op (no prompt, no backup, no write; empty `"env": {}` objects matching identical command/args are treated as unchanged). When an existing `donsetch` entry differs across any of the 9 harnesses (JSON, OpenCode v1/v2 `environment`, Oh My Pi `disabledServers`, Hermes YAML, Codex TOML `[mcp_servers.donsetch.env]`/subtables, or Pi `settings.json`), the TUI shows the old vs new entry, flags binary changes (`This entry currently runs X; replace it with Y?`), and lists every dropped env var, extra arg, key, or subtable. Non-interactive `donsetch setup connect` leaves differing entries untouched, prints the full diff, and exits non-zero unless `--replace` (or `--force`) is passed.
+  - **Automatic per-session backups & symlink preservation:** before the first write to any existing config file in a session, DonSeTch copies it to a sibling `<name>.donsetch-backup-<YYYYMMDD-HHMMSS>` file (preserving `0600` permissions on sensitive configs, keeping dotfiles symlinks intact, flagging JSONC comment reformatting before write, and printing the backup path in CLI output, `--json`, TUI toasts, and post-TUI exit summary).
+
+### Fixed
+
+- **CLI safety & edge-case fixes across management commands:**
+  - `--help` / `-h` on any subcommand (`donsetch keys clear --help`, `donsetch proxy clear --help`, `donsetch settings reset --help`, `donsetch setup connect --help`, `donsetch mcp --http --help`) now prints help safely instead of executing destructive actions, starting the server, or failing on missing positionals.
+  - `donsetch mcp --stdio` and `--supervised` now override `[transport] kind = "http"` in `donsetch.toml` / `DONSETCH_TRANSPORT__KIND=http` (fixing `donsetch setup test` when HTTP transport is configured), and `donsetch setup test` now surfaces child stderr startup errors when a handshake fails.
+  - `donsetch setup --project` / `--npx` / `--use-path` / `--command` now pass flags to interactive setup instead of failing with `unknown subcommand`, `donsetch setup <agent>` shorthand validates flags through `cli::args::Spec`, and `donsetch setup connect all --json` always emits one valid JSON document even on partial conflicts/errors.
+  - Fixed Hermes YAML block editing swallowing trailing sibling/footer comments and Codex TOML stripping swallowing trailing `[[array_of_tables]]` sections or missing single-quoted `[mcp_servers.'donsetch'.*]` subtables.
+
+## [5.7.5] - 2026-12-01
+
+### Added
+
+- **Interactive Browser, Search, Fetch, and Proxy controls in `donsetch settings` TUI:**
+  - **Browser tab (`donsetch settings browser` / `donsetch browser manage`):** added live **Browser Controls & Lanes** (warm lane, stop lanes, install/update Bladebro, clear all replay contracts, reset all keeping cookies, full reset with safety confirmation modal) and an interactive **Learned Hosts** browser showing live per-host cookies, replay contracts, cached renders, and backoff status with a 3-choice reset modal (`Enter`), quick hotkeys (`c` clear contracts only, `x`/`K` reset host keeping cookies, `d` full reset confirmation, `r` refresh), and live `/` search.
+  - **Direct tab jumping:** `donsetch settings <tab>` and `donsetch settings --tab <tab>` jump straight to any tab (`search`, `fetch`, `providers`, `proxies`, `browser`, `server`, `rules`, `presets`, plus aliases like `keys`).
+  - **Interactive operational resets across remaining tabs:** added **Reset Search Engine Health & Backoff** on the Search tab, **Clear Fetch Page Cache (Keep Cookies)** on the Fetch tab, and **Reset Burned Proxy & Direct Health** on the Proxies tab, all also discoverable via `/` search.
+  - **Beginner-friendly `donsetch browser reset` TTY prompt & flags:** running `donsetch browser reset <host>` in an interactive terminal when `<host>` has harvested cookies now prompts with exact cookie/contract/render counts and a safe default (`[2] Reset host, keep cookies`), plus `[1]` contracts only, `[3]` full reset, `[4]` open Browser Settings TUI, and `[q]` cancel. Added `--interactive`/`-i` and `--yes`/`-y`; non-TTY scripts and explicit flags (`--contracts`, `--keep-cookies`, `--yes`) never prompt.
+- **Hard dual-surface TUI & documentation rules in `AGENTS.md`:** codified that every new config knob, CLI management flag, or operational action must ship both scriptable CLI flags and a beginner-friendly interactive control inside `donsetch settings`, and must be cleanly documented across CLI `--help`, in-TUI help, `README.md`, and the owning guides (updated top-level `--help`, `settings --help`, `browser --help`, `proxy`/`keys`/`rules`/`config` help pointers, `docs/setup.md`, and `docs/proxies.md`).
+
+## [5.7.4] - 2026-12-01
+
+### Added
+
+- **Selective `donsetch browser reset` flags (`--keep-cookies`, `--contracts`) (#496):**
+  - `donsetch browser reset [host] --keep-cookies` clears learned browser state, backoff, cached renders, and mined replay contracts while preserving harvested/session cookies in `v5/state.json`.
+  - `donsetch browser reset [host] --contracts` surgically clears only mined replay contracts (and `"contract"` harvest hints) while keeping cookies, cached renders, browser ledger, and warm lanes intact, and points out `www.`/apex sibling contracts when the passed host has none.
+  - All reset modes now report exact counts of removed vs preserved cookies, contracts, and cached renders.
+
+### Fixed
+
+- **Cross-process Tier-2 browser lane isolation and render ownership verification (#493):**
+  - Added per-lane cross-process OS advisory file locks (`<cache>/browser/laneN/.donsetch-lane.lock` via `File::try_lock` on Linux, macOS, and Windows) so concurrent DonSeTch processes (e.g. `donsetch mcp` alongside CLI `donsetch fetch`) automatically fan across free lanes or wait cleanly inside the caller's deadline instead of driving the same Bladebro tab simultaneously; `last_url` now reads from disk and `donsetch browser status` reports lanes held by another process.
+  - Added defense-in-depth render ownership verification (`verify_render_ownership`) combining main-frame CDP `Network.requestWillBeSent` redirect-chain tracking, Bladebro `navigate` vs post-wait `eval` URL consistency (even with `browser.harvest = off`), and cross-site guards in `browser::store::{put_verified,fresh}` so an unrelated or hijacked page can never be returned as `ContentOk` or written to/served from `browser:cache`.
+- **Yahoo Search HTTP/1.1, `/_bv/v.gif` verification beacon flow, and burned-direct proxy failover (#494):**
+  - Forced HTTP/1.1 (`http1_only`, HTTP/1.1 ALPN with no HTTP/2 ALPS) on Yahoo Search requests so Yahoo ATS no longer resets HTTP/2 connections with `ERR_HTTP2_PROTOCOL_ERROR` / empty 500s.
+  - Completed Yahoo's `/_bv/v.gif` verification beacon flow (`307 -> /_bv/v.gif` returning either a second `307` or a `200`/`204` pixel + `Set-Cookie`), forwarding accumulated hop cookies in a request-local `Cookie` header on the same egress lane and reissuing the search URL over HTTP/1.1.
+  - Registered configured `proxy.all` / `proxy.https` routes in `EgressPool`, attributed `env_proxy` requests to their actual proxy id, scoped SERP ledger lanes (`serp` vs `serp-proxy`), and rescued direct-burned engines through any unburned configured proxy (`proxy.pool` or `proxy.all`, including single-proxy sharing) before benching them.
+- **Paced search skips are not lane failures (merges PR #495) and search/state reliability polish:**
+  - Merged PR #495 adding `"paced"` (plus `"dead-proxy"` and `"invalid-config"`) to `ledger::classify`'s `None` arm so concurrent MCP search bursts never rest healthy engines for minutes; also excluded `"paced"` and `"skipped"` from `asked` request counts and `schedule::failed_initial_count`.
+  - Preserved Pass-1 `nav_url` across Tier-2 Pass-2 reloads, replaced panicking `Tier2::warm` lease with a bounded `lease_within` error, and switched concurrent search/crawl state saves (`egress-health.json`, `search-health.json`, `search-outcome.json`, `search-families.json`, `crawl-governor.json`) to unique per-write atomic temp paths (`write_private_atomic`).
+
+## [5.7.3] - 2026-11-30
+
+### Added
+
+- **Per-call Tier-2 retry budget, adaptive wait learning, and step-level escalation telemetry:**
+  - `BrowserMemory` now learns `clear_ms_ewma` (EWMA of challenge clear times), `reload_helped` / `reload_wasted` (so hosts where a Pass-2 reload never clears skip Pass 2 automatically on subsequent visits), and `shell_rescued` / `last_shell_rescue` (so SPA shells that required browser hydration go straight to Tier 2 with a 6-hour graduation recheck).
+  - Apex ↔ `www.` sibling intelligence sharing in `GhostState`: learned wall streaks, Tier-2 render outcomes, clear-time EWMAs, and reload history transfer automatically between `example.com` and `www.example.com`.
+  - Tier-2 escalation traces now report `pass1 <ms> + reload <ms>` when a bounded reload runs, giving callers clear visibility into retry latency.
+- **Zstd-compressed Reddit expanded-thread cache:**
+  - Bounded in-memory cache (`ExpandedCache`, 12 threads max, 5-minute TTL, 6 MiB compressed budget, keyed by canonical URL + `sort`) checked before Tier 1 so `offset=` pagination and repeat reads of expanded Reddit threads answer in ~190–290 ms instead of re-fetching 40–60 partial requests (bypassed on `since_last`).
+
+### Changed
+
+- **Fast, complete Reddit comment-tree expansion (merges PR #492 + concurrency, dedup, and O(N) HTML parsing):**
+  - Merged PR #492 (`fix(reddit): expand threads past the first page`) fixing missing `cursor` POST form payloads, prefix tag matching on `<shreddit-comment-tree-stats>` / `<shreddit-comment-action-row>`, and `login-step` continue-page checks.
+  - Added `Accept: text/vnd.reddit.partial+html` on `/svc/shreddit/more-comments/`, concurrent wave expansion (`WAVE_CONCURRENCY = 3` respecting the 10-request rate reserve, with transient stream-reset tolerance), base64 branch-cursor deduplication eliminating redundant no-JS `<a slot="more-comments-permalink">` sibling fetches and phantom `(+N more replies)` badges, SIMD `memchr` tag scanning, and a single-pass O(N) `reddit_html` extractor with `LazyLock<Selector>`.
+  - Live `dist-thin` proof: `r/camping/comments/1ble2u3` drops from ~19 s (120/169 comments) to **11.6 s (164/169 comments, 42/42 spliced, 0 unfollowed)** with page 2 (`offset=15000`) in **188 ms**; `r/toddlers/comments/10vbd93` serves **222/223 comments** in **13.9 s**.
+- **Major Tier 1 + Tier 2 speedups without weakening stealth (`bladebro audit`: 108/108 pass):**
+  - Tier 1 skips pointless `__cf_bm`-only cookie retries when `cf-mitigated: challenge` is returned without `cf_clearance`, cutting failed Tier-1 Cloudflare rounds from 3.44 s to **1.3–1.4 s**.
+  - Tier 2 tightens Pass-1 `READY` wait windows (4–7 s for challenges, 3–5 s for SPA shells, or learned `clear_ms_ewma`), exits immediately (`0 ms` wait) on non-auto-solving interactive captchas (DataDome `captcha-delivery`, hCaptcha, reCAPTCHA, `#px-captcha`), removes the fixed 5 s network-idle stall from `reload_plan`, caps Pass-2 reloads to 3–5 s with a per-call retry ceiling (16 s warm / 20 s cold), and skips blind reloads on DataDome/PerimeterX 403 walls and hosts with `reload_wasted > reload_helped`.
+  - Live `dist-thin` proof: ZoomInfo drops from **35.3–36 s** to **24.3 s** (cold #1) → **15.2 s** (warm #2, reload skipped) → **1.4 s** (#3 exhausted, 0 ms Tier 2); Yelp DataDome drops from **18.4 s** to **11.4 s**; Capterra **2.8 s**, Etsy **5.8 s**, Reuters `www` sibling **7.4 s**, Lviv Turnstile cache hit **22 ms**.
+- **Anti-bad-caching guards and bounded render cache:**
+  - `judge.rs` refuses to cache `auth_shell` walls, transient HTTP 200 outage/error/cookie-gate DOMs (< 600 chars), and thin < 120-char shells; `store.rs` bumps cache schema to `2` with an 8 MiB per-entry cap and a 64 MiB LRU disk budget; `note_browser_render_reused` debounces disk flushes in long-lived MCP processes.
+- **Smart RAM efficiency across both Rust and warm Chromium lanes (without lazy browser shutdown):**
+  - Shared a single `Arc<Fetcher>` across `Daemon::fetcher`, `Daemon::crawler`, and `Daemon::searcher`; capped idle HTTP worker runtimes (`MAX_IDLE_WORKERS = 4`), per-worker client wires (`MAX_WORKER_WIRES = 8`), idle connections per host (`2`, 45 s timeout), and actively evicted expired `PrewarmCache` entries (`donsetch mcp` starts at **19.8 MB RSS** and stays flat across repeated searches).
+  - After every Tier-2 render and CDP cookie capture, DonSeTch now clears navigation history (`Page.resetNavigationHistory`), parks the warm tab on `about:blank`, triggers V8 GC (`HeapProfiler.collectGarbage`), purges JS memory (`Memory.forciblyPurgeJavaScriptMemory`), and sends Chromium's native critical memory-pressure signal (`Memory.simulatePressureNotification`), reclaiming **24%–60% of Chrome PSS** (531–1,014 MB unparked → **405 MB parked**) while keeping Chrome 100% warm (0 ms relaunch, cookies/profile/stealth intact).
+
+## [5.7.2] - 2026-11-30
+
+### Added
+
+- **Interactive `donsetch mcp` setup TUI & one-command cross-platform agent auto-setup (`donsetch mcp`, alias `donsetch setup`):**
+  - Running `donsetch mcp` in an interactive terminal now launches a Crimson-Noir Agent Setup TUI instead of hanging silently on stdin, while piped MCP hosts (`stdin` not a TTY) and daemon flags (`--supervised`, `--stdio`, `--http`) continue to speak raw JSON-RPC on stdout with zero extra output.
+  - First-class automatic setup and clean removal across Linux, macOS, and Windows for **Hermes Agent** (`~/.hermes/config.yaml`, comment-preserving YAML), **OpenCode** (`~/.config/opencode/opencode.json`, auto-detecting both v2 `mcp.servers.<name>` and v1 `mcp.<name>` schemas), **Oh My Pi (`omp`)** (`~/.omp/agent/mcp.json`, clearing `disabledServers` entries), **Pi** (native extension `pi install npm:donsetch` with `~/.pi/agent/settings.json` fallback), **Claude Code (CLI)** (`~/.claude.json`), **Claude Desktop (App)** (including Windows Microsoft Store MSIX package paths), **Codex (CLI & Desktop App)** (`~/.codex/config.toml`, comment-preserving TOML), **Cursor** (`~/.cursor/mcp.json`), and project-local `.mcp.json`.
+  - Handles real-world config quirks safely: UTF-8 BOMs, JSONC comments and trailing commas, Windows `\\?\` verbatim paths and backslash quoting, Homebrew Cellar symlink resolution, atomic writes preserving file permissions (`0600` on sensitive files), and `--project`, `--use-path`, `--npx`, `--command <PATH>`, and `--dry-run` options.
+  - Scriptable subcommands: `donsetch mcp connect <agent|all>`, `donsetch mcp remove <agent>`, `donsetch mcp status [--json]`, `donsetch mcp snippet [agent] [--http]`, and `donsetch mcp test [--json]` (runs a live JSON-RPC `initialize` + `tools/list` self-test). Also wired directly into `donsetch settings` (Server tab) and `donsetch doctor --mcp`.
+  - Upgraded the npm installer completion card (`npm/install.js`), top-level help (`donsetch --help`), and unknown-command error suggestions to guide beginners straight to `donsetch mcp`, `donsetch doctor`, and `donsetch settings`, alongside complete automatic + manual setup documentation in `README.md`, `docs/setup.md`, and `npm/README.md`.
+- **Reddit comment-tree continuation in HTML reads (#489):**
+  - `web_fetch` / `donsetch fetch` on Reddit comment permalinks now expands `<faceplate-partial method="post" src="/svc/shreddit/more-comments/...">` and `"continue this thread"` / `"more replies"` branches within the caller's deadline using a per-host rate ledger (headerless decrement, 10-request reserve, `429` cooldown without retry, session-cookie guard, login-step refusal, `thingid` deduplication, 1,000-comment render cap, and honest served/stated stop-reason partial notices).
+
+### Changed
+
+- **`web_fetch` change notice names what is compared and this read's route (#491).** The one-line notice prepended to a changed read was `*[changed since last fetch (changed, 1023s ago) : since_last=true returns just the delta]*`, which agents took to mean the site had changed. The check compares the fingerprint of the returned markdown with that of this server's previous read of the URL, whichever route produced either, so a local read after a browser render of a script-filled page was marked changed while the site served the same content. The notice is now `*[differs vs donsetch read 1023s ago; this read: no browser; to get only changed sections: since_last=true]*`, where `this read` is mapped from `structuredContent.transport`: `browser cache`, `browser`, or `no browser` when the field is absent. Structured fields (`changed`, `changed_sections`, `transport`) and the `since_last` output are unchanged.
+
+### Fixed
+
+- **Restored `fetch_url_shape_error` diagnostic for malformed URLs (#488):** `resolve_fetch_url` in `web_fetch` now preserves the exact actionable shape diagnostic for scheme-less URLs, bad schemes, and malformed inputs instead of generic fallback errors.
+- **Filtered static Meta ServerJS lookup tables and MIME/accept lists in inline JS extraction (#490):** `jsdata` extraction no longer misreads Facebook/Meta `__bbox.define` module tuple arrays, ISO country/phone-code lookup maps, or comma-separated MIME/extension accept lists as page prose, returning honest `Incomplete` on `--tier2 off` and clean Page profile text on `--tier2 auto`.
+- **Removed unused `ed25519-dalek` dependency:** eliminated the unused `curve25519-dalek 4.1.3` transitive crate flagged by `RUSTSEC-2026-0620` in `cargo-deny`.
+
+## [5.7.1] - 2026-11-29
+
+### Added
+
+- **Per-call tier-2 and locale controls on `web_fetch`:**
+  - `tier2` (`--tier2 auto|force|off`): choose automatic escalation (default), force a direct owned-browser render (respecting the global `browser.tier = off` kill-switch), or forbid browser escalation for strictly local HTTP/V8 latency-critical calls.
+  - `lang` (`--lang <BCP-47>`): explicit per-call `Accept-Language` and Tier-2 browser locale emulation (`BLADE_LOCALE`), plus wiring `[persona] locale` and `[persona] timezone` (`BLADE_TZ`) across Tier 1 and Tier 2 (and stripping ambient `BLADE_PROXY`).
+- **Richer structured output for agents:**
+  - `ContentKind::Json` and `ContentKind::Text` for non-HTML JSON APIs and plain-text endpoints instead of lumping them under `Page`.
+  - `next_page_kind` (`"pagination"` vs `"navigation"`) alongside `next_page` (with `<base href>` support) so agents can distinguish multi-page articles from book/doc chapter navigation.
+  - `script` surfaced in `web_fetch` `[meta]` for non-Latin documents, `S`/`L` handle resolution in `web_screenshot`, and explicit `robots.txt` policy documentation for `web_fetch` vs `web_crawl`.
+
+### Fixed
+
+- **Authoritative HTTP status & transport error taxonomy (no more false bot walls on 204/5xx/EOF):**
+  - Empty `2xx` responses (`204 No Content`, `205`, 0-byte/whitespace `200`) now classify as `Class::Empty` / `Verdict::Empty` (`code: "content.empty"`, `errorKind: "permanent"`) on attempt 1 with zero identity retries and zero Tier-2/unlocker escalation.
+  - Upstream `5xx` errors (`500`, `502`, `504`, and plain origin `503` without vendor/WAF markers) now classify as `Verdict::ServerError` (`code: "server.error"`, `errorKind: "transient"`) instead of `wall.blocked` + `permanent`, never triggering Tier-2/unlocker escalation or crawl wall circuit breakers (while Cloudflare/vendor `503` challenges remain `Challenge`).
+  - Wired `classify_handshake_msg` into the v5 fetch layer and made `fetch_error_code` / `fetch_error_kind` exhaustive across `Tls`, `Io`, `Http`, `Timeout`, `TooManyRedirects`, `InvalidUrl`, and `Browser` so transport/EOF failures (e.g. `httpstat.us/500`) report honest `network.*` / `tls.*` transient codes instead of falling through to `content.extract`.
+- **Tier-2 Cloudflare stealth auto-clear, challenge reload, and reliability fixes:**
+  - Fixed Cloudflare managed JS / Turnstile challenges (verified live on `https://lviv.energy-ua.info/grupa/5-1`) that Bladebro cleared but DonSeTch failed: `READY` now waits on `"Performing security verification"`, `"checking if the site connection is secure"`, and active challenge iframes (up to 10 s when budget allows, still 0 ms on real pages and terminal hard blocks), `render::read` unwraps post-wait `SNAPSHOT_JS` (`location.href`, `navigation.responseStatus`, `outerHTML`) so cleared step-1 `⚠ blocked:`/`403` logs no longer reject solved pages, and Tier 2 performs one bounded `reload` + `wait(condition="network")` pass on transient challenges when budget permits.
+  - Fixed the `HarvestSlot` permanent per-host leak (and concurrent release deadlock) in MCP mode so background harvesting runs whenever needed instead of once per daemon lifetime.
+  - Moved `FailClass::Block` recording after Tier 2 so normal Tier-1 walls on 4-URL batches no longer arm the 15-minute Tier-2 IP-health lockout; removed the `try_bypass` early-skip so configured unlockers still run when Tier 2 renders and `judge` rejects the page; hardened `judge` to reject all HTTP `>= 400` statuses (never caching 500/502/504 error pages as `200 ContentOk`); fixed post-extraction Tier-2 rescue to recompute `login_redirected`, `auth_gate`, `not_the_page`, and `page_content`; stopped `tier2_first` failures on known-walled hosts from burning 20 s on doomed Tier-1 searches; improved tight-deadline `with_tier2_reserve` sharing and coalesced `rendered_age_ms` reporting; preserved mined `replay` routes across static HTML fetches and apex/`www.` host redirects; fixed `browser.idle_secs = 0` warmth detection, lane lease deadline timeouts, CDP `Sensor` cleanup on read errors, macOS Chrome cookie identity binding, `donsetch browser reset` (stopping lanes even when `tier = off` or `lanes` lowered, and clearing wall streaks/needs_tier2), and `donsetch browser warm` error reporting.
+- **Crawl + Tier-2 fixes:** prevented 204/5xx pages from tripping host wall circuit breakers, handled Cloudflare 503 challenges before the throttle loop, stopped `browser:cache` hits from burning host escalation caps or poisoning `"direct"` HTTP lane latency EWMA, reused cached seed renders in `full`/`run` mode instead of aborting with 0 pages, bounded crawl escalations by `deadline_at`, and fixed governor disk TTL expiration.
+- **Batching, screenshots, change tracking, and extraction fixes:**
+  - Fixed batch `web_fetch` `max_chars` double-charging slice markers, frontmatter/title accounting mismatches, and silent 0-char `ok: true` delivery (returning `code: "input.budget"` with recommended minimum `max_chars` when the budget leaves zero content).
+  - `web_screenshot` now classifies the captured page's DOM/title/HTTP status (including Cloudflare `"Sorry, you have been blocked"` and `chrome-error://`) and reports honest `ok: false`, `verdict`, `code`, and `next_action` alongside the PNG capture.
+  - `since_last` change reports now emit bounded new content/diffs directly (fixing unactionable `changed: (intro)` on single-block/JSON endpoints like `httpbin.org/uuid`), and `split_sections` ignores `#` inside fenced code blocks.
+  - Fixed non-Latin SPA extraction in `jsdata.rs` (`is_alphabetic()`), wired extracted document language into `view` `focus` stemming/stopwords, skipped hidden DOM elements in `fallback.rs`, cross-checked stale `<html lang="en">` against dominant non-Latin scripts and comma-separated `meta content-language`, and fixed split WSJ `"By"` + linked author lines and structured JSON-LD author parsing.
+- **Search quality, BYOK honesty, disambiguation, and locale:**
+  - Fixed single-provider BYOK searches unconditionally reporting `degraded: true`, `confidence: "medium"`, and `"limited independent evidence; retry for confirmation"` (`assess_byok`), recognized `"degraded"` engine reports properly, skipped caching `Confidence::Low` BYOK junk, and applied `-term` exclusions, coverage penalties, and official-domain lifting to BYOK results.
+  - Added lexical homonym sense disambiguation (demoting off-domain gaming/corrosion senses like `sulfur.gg`/Facepunch on programming queries like `"rust 2026 edition changes"` while preventing gaming/everyday queries from hijacking `official_domains`), fixed the dead `ddg_html` official-recall branch, extended `rank::source_type` to official/community/reference subdomains (`*.rust-lang.org`, `docs.rs`, `crates.io`, `rust-lang.github.io`, `*.wikipedia.org`), skipped dead BM25+/RM3 compute when `tie_window == 0.0`, wired Brave `lang`/`country` and `Accept-Language` on explicit `lang`, updated plugin `RESERVED_NAMES`, and eliminated quadratic rank lookup in `byok/parallel.rs`.
+
+## [5.7.0] - 2026-11-29
+
+### Added
+
+- **Tier 2: an owned browser that renders what the local engine cannot read.** When `web_fetch`/`donsetch fetch` gets only a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page and hands back the live DOM, which the existing extractor, wall detector and content contract judge exactly like a served document — a rendered challenge page, empty read, or blocking HTTP status (`401`/`403`/`429`/`503`) is still reported honestly as a wall, and nothing is trusted on the browser's own `ok`. The result names its transport (`browser:laneN`) and carries the escalation trace (`tier2 render` / `tier2 judge`), and `meta.rendered` tells a caller it is holding a snapshot.
+  - **Automatic native Bladebro installation across every install & update path:** every shipped release archive (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), the npm installer (`npm/install.js`), and the Docker image now bundle the SHA-256-verified native Bladebro (`v4.8.4`) companion binary right beside `donsetch(.exe)`, kept in sync across `donsetch update` and `donsetch rollback`. Existing users upgrading from `v5.6.x` (whose older updater skipped the new sibling) and source/`cargo install` users automatically download and SHA-256-verify native Bladebro on first tier-2 need (landing beside `donsetch` or in `<cache>/bin/`, outside `<cache>/browser/` so `donsetch browser reset` never deletes it) with zero restart, or on demand via `donsetch browser install [--force]`. `DONSETCH_NO_AUTO_BLADEBRO=1` or `donsetch browser off` opts out cleanly.
+  - **Tier 1 stays the default and never pays for it:** the browser starts only where the local engine failed, only inside the caller's remaining deadline (including lane ping/launch overhead), and a page the engine read as content is never escalated. Measured on `dist-thin` (13 defended sites, cold sandbox): **10/13 content on Pass 1** (with `example.com` 0.51 s and `wiki-rust` 0.66 s untouched on `local`), **7/7 rendered hosts served from `browser:cache` in 30–150 ms on Pass 2**, and Chewy (429), Home Depot (Akamai), and Yelp (DataDome) stay honest walls.
+  - **Capped tier 2 in `web_crawl`:** a direct crawl may escalate at most **once per host** (capped at 2 escalations per crawl job, persisted across resumes, never escalating auth/paywalls/429s or proxied lanes). One render unlocks the seed/page DOM and harvests state into the shared session so subsequent pages ride tier 1 — if the browser also walls or a later page still walls, the crawl stops immediately with `RunStop::Walled` and an honest `wall` report, surfacing `tier2_renders` in summaries and digests. Measured (`dist-thin`): clean docs spend 0 renders; `etsy.com` and `g2.com/categories/crm` crawl 3/3 pages on 1 render each; `homedepot.com` stops cleanly at `stop=walled` (`challenge(akamai)`) on 1 render.
+  - **True Bladebro stealth & fast failure (no nerfed navigation, no 20 s dead-wall stalls):** lanes seed Bladebro's `profile/`, `.warmed`, `.fingerprint.json`, `.template.guard`, and `knowledge/` (never `logins.json`), cutting cold lane start from 12.6 s to **3.4 s** and unlocking DataDome-protected pages like Yelp (15.9k chars). Plans pipe over stdin (`run - --json`) and navigate **natively without blocking images, fonts, or trackers**, prepend `about:blank` only when repeating the lane's exact last URL, cap post-navigate `wait` to 4–7 s, and exit in **0 ms** on terminal hard blocks (`429`/`404`/`5xx`, `Access Denied`, empty script-less pages). Tier 1 also stops rotating identities on empty-body `429` or repeated `429` rate limits, and tier 2 skips login redirects and sign-in pages — cutting Home Depot failure from 25.5 s to **4.5–4.9 s** (699–907 ms browser) and Chewy from 34.1 s to **9.2 s** (2.5 s on retry). Post-extraction unhydrated 200 shells (e.g. Canva/Nordstrom) also escalate once to tier 2 and record the local miss for future `tier2_first` learning. Verified via `bladebro audit`: 103/103 vectors, 4/4 boot checks, and 5/5 cross-restart fingerprint stability.
+  - **No "thin shell" in tier 2.** A shell is a tier-1 finding (markup that never ran). A rendered page with little text is either a page that really is short or a check that has not cleared — and the lane's own report (`see (N chars)`, `⚠ blocked: <vendor>`, `⚠ http: <code>`) tells them apart, treating Bladebro's own empty-page sentinel (`"page has no text content"`) as 0 chars, reading the final `eval` artifact when both `see` and `eval` spill to disk while cleaning up every artifact file, and skipping HTML extraction when the lane itself reports failure.
+  - **Learned per-host render cache lifetimes & single-flight coalescing:** renders are stored under `<cache>/browser/renders` (bounded cap, fragment-normalized keys, preserving canonical `final_url` and `text_hash`, expired-first LRU eviction, PID+seq atomic writes, direct-only and never serving proxied reads or PDFs) and answer repeat reads in milliseconds (`transport: browser:cache`, `rendered_age_ms`, `render_reused`). Each render file stores its own `(at, text_hash)` so per-host adaptive `render_ttl` (`60 s..render_ttl_secs`) learns accurately across interleaved multi-page browsing — shrinking on churn and expanding on stability. Parallel requests for the same uncached URL coalesce behind a per-URL single-flight lock so Chrome renders once and siblings reuse the cached snapshot in 0 ms. `since_last`, sub-hops, and login redirects never cache or harvest.
+  - **Zero-delay MCP harvest, RFC 6265 subdomain cookies & isolated proofs:** while the page's own program runs, a passive DevTools sensor attaches directly to warm lanes in ~3 ms (skipping `bladebro state tabs` `ping`), discovers the port from `<lane_home>/logs/chrome-last-launch.log` across Linux/macOS/Windows, trims Chromium's CDP network buffer (`12 MB / 4 MB` instead of `64 MB / 16 MB`), drops static assets/telemetry hosts and non-JSON entries before queueing, base64-encodes POST/GraphQL request bodies (including `postDataEntries`), captures JSON bodies on `Network.loadingFinished`, reads cookies directly over the same open WebSocket via `Network.getCookies` (~2 ms, dropping already-expired cookies, bounding session cookies to 6 h, and prioritizing WAF clearance/`HttpOnly`/`Secure` tokens before the 96-cookie cap), and exits drain immediately once pending replies arrive. Cookie storage and redirect hops obey RFC 6265 §5.1.3 domain scoping (sharing validated `.site.com` cookies across `apex`/`www`/`api` subdomains while isolating host-only cookies and blocking PSL/cross-site domains). Both cookie and contract proofs run on an **isolated worker clone** (never polluting the live jar or racing concurrent tasks), bind browser cookies to Chrome identities, prove against canonical `final_url` through the full generic content contract (rejecting HTTP 200 SPA shells and login redirects), and stage candidate cookies during contract proof so cookie-gated SPA GraphQL APIs succeed even when HTML is a shell. In persistent MCP servers, per-host deduplicated harvest proofs run asynchronously in the background (**0 ms** added to `web_fetch`), letting subsequent URLs like `reuters.com/world/` load locally in **0.64–0.77 s** with zero browser; one-shot CLI runs tight 2.5 s proofs inline. Shape-aware break tracking (`harvest_broken`) drops dead cookies without falsely breaking unrelated contract routes across both `web_fetch` and `web_crawl`.
+  - **Learned escalation, natural graduation, cross-process merge & per-host IP-health guard:** each host records render outcomes (`DomainProfile::browser`) with dirty-key cross-process merging in `ghost-state.json` so concurrent CLI and MCP processes never clobber each other's learned hosts; hosts whose renders never carry content pause escalation for 6 h; browser `429` responses (short-circuiting immediately without hammering tier 1), repeated post-success render failures, or bursts of 4+ local blocks/429s within 10 min arm progressive per-host IP-health backoff (`15 min..6 h`, suppressing both tier-2 escalation and background probes); hosts without active harvested state covering the URL go **browser-first** (`tier2_first`, e.g. DoorDash 16.39 s → 7.14 s, excluding PDFs/JSON/adapters) and automatically re-probe tier 1 after 6 h so sites that drop their wall graduate back to plain HTTP even in CLI-only usage. Background probes also require `Class::Content` before clearing a wall.
+  - **Parallel lanes & tri-OS hardening:** lanes live under `<cache>/browser/laneN` (default `lanes = 2`, idle 300 s, seeded once from Bladebro's seasoned profile including `dirs::data_local_dir()/blade`), exercised concurrently under live MCP batches (`browser:lane0` + `browser:lane1` with zero cross-tab contamination). Fixed `payload_path` parsing for paths with spaces, CDP WebSocket EOF spin loops, stale warm-lane detection (verifying live `cli.sock` on Unix), and caller budget accounting across lane ping + render.
+  - **Controls, diagnostics & cleanup:** `donsetch browser on|off|install [--force]|status|warm|reset [host]` (full reset stops lanes and clears browser files, `ghost-state.json` browser ledger, and harvested cookies/contracts in `v5/state.json`; passing `<host>` surgically resets only that host while keeping lanes warm) plus `donsetch browser harvest [on|off|status]` (explicitly documenting what turning harvesting off gains vs. loses and what still works; strict flag parsing, `--json`, surfacing `harvest`, `render_ttl`, `render_reused`, harvest counters, and IP backoff), `[browser] tier = "auto" | "off"`, `lanes`, `idle_secs`, `deadline_floor_ms`, `render_ttl_secs`, `harvest`, `seed`, `bladebro_path` in `donsetch settings` (with updated trade-off help); `donsetch doctor` now displays the `"Browser tier (tier 2)"` check; `donsetch stop` shuts lanes down; and dead v4 routing/cookie-vault code (`route_for`, `route_for_class`, `record_warm_*`, `CookieRecord`, `LegacyState`) was removed from `src/state.rs` while keeping backward-compatible deserialization of existing state files.
+  - **Changed:** the `tier` parameter's removal note now explains the automatic behaviour, and the walled next-action names the browser that already tried instead of telling the caller to open one.
+
+## [5.6.1] - 2026-11-28
+
+### Added
+
+- **Fast cross-platform YouTube adapter with opt-in transcripts.** `web_fetch` and `donsetch fetch` now acquire YouTube video records directly via parallel `IOS` + `WEB` Innertube player calls (with `ANDROID` and watch-page HTML fallback, zero external `yt-dlp` or Python dependencies) across `/watch`, `youtu.be/`, `/shorts/`, `/live/`, `/embed/`, `youtube-nocookie.com`, `m.youtube.com`, and `music.youtube.com`.
+  - **Token-efficient by default:** omits transcripts unless asked, returning a compact video card (title, channel, publish date, duration, views, likes, category, parsed chapters, description), a one-line availability hint, and `meta.transcript_available` (~566 ms cold on a 2-hour video vs >1,030 ms / 1.53 MB watch HTML).
+  - **Opt-in `transcript` control (`--transcript` / `--transcript=<lang>`, MCP `transcript: true | "<lang>"`):** fetches a single compact `srv1` XML caption track (with `srv3`/`json3` parsing, rolling-cue dedup, chapter-aligned timestamped paragraphs, language matching, and `&tlang=` auto-translation) and feeds it into the shared `focus`, `must_contain`, `toc`, `section`, and `offset` views (~917 ms cold for a focused 2-hour lecture transcript; 10-minute bounded in-memory video + transcript cache).
+  - **Honest unavailability:** deleted, private, and members-only videos return immediate 404/403 structured errors (~457 ms) instead of falling through to a generic watch shell.
+
+### Fixed
+
+- **Eliminated v5.6.0 fetch slowdowns and dead-shell stalls without losing stealth.**
+  - Fixed a content-mode performance bug where `navigator.sendBeacon()` called synchronous blocking `netFetch` (freezing V8 for 5–10 s on analytics beacons like `indeed.com`), and added a universal stall/no-progress early exit (`1.5 s` idle / `4.0 s` busy with no text growth or non-telemetry `2xx` data responses) so dead or walled JS shells fail fast instead of burning the 12–20 s wall ceiling.
+  - Narrowed `is_telemetry_url` so first-party APIs (`www.tiktok.com`, `hubspot.com`, `licdn.com`) are no longer short-circuited while actual telemetry hosts (`analytics.tiktok.com`, `*.tiktokv.com` monitor/collector endpoints, `snap.licdn.com`, `track.hubspot.com`) are filtered; restricted cookie-handshake retries to actual challenge wall classes (capped to 2 per encounter with turn refund so remembered hosts never starve fallback identities); prevented duplicate `chrome` retries on Linux; capped WAF reload wall clock to 10 s; and skipped V8 completely when HTML contains no `<script>` tag.
+  - Pooled content-lane asset prefetch onto a single lightweight HTTP/2 runtime reusing the already-parsed DOM instead of spawning 6 OS threads and 6 cold BoringSSL pools.
+- **Fixed v5.6.0 false positives and stealth/synthesis regressions.**
+  - Small, complete static pages with real prose and zero app scripts (e.g. `example.com`, `info.cern.ch`, concise docs/status pages) now pass the generic content contract on attempt 1 with zero retries and zero V8; the final framework-shell gate no longer rejects confirmed `page_content`, PDFs, or JSON payloads; and `OUTAGE` detection no longer triggers on bare `"we're sorry"` outside error/outage context.
+  - `Identity::script_view()` now passes `self.reference()` for every browser identity (`chrome-win`, `chrome`, `chrome-local`) instead of only `chrome-local`; challenge-host HTML `id` hydration strips comments/scripts/styles and parses attributes properly; `walk_body` restricts `alt`/`aria-label` counting to media/card elements; `url_terms` in dual-plane fusion only reads actual search-query parameter names so tracking/market params (`utm_*`, `intl=nosplash`) no longer break entity synthesis or leak side-panel widgets on search URLs; and `search_route` tightens ambiguous single-letter 404 rewrites to search/shop paths.
+- **Dependencies & CI (#479–#487).** Updated `psl` (`2.1.253 → 2.1.262`), `brotli` (`9.1.1 → 9.1.3`), `rustls-pki-types` (`1.15.1 → 1.16.0`), `regex` (`1.13.1 → 1.13.2`), `clap` (`4.6.8 → 4.6.9`), and GitHub Docker publishing actions (`setup-qemu-action@v4`, `setup-buildx-action@v4`, `login-action@v4`, `build-push-action@v7`).
+
+### Performance
+
+- **Universal speedup with equal or better stealth (`dist-thin`, cold):** hard corpus **24/28 standing (86%)** with p50 **1,154 ms** (down from 1,237–1,489 ms) and p95 **2,939 ms** (down from 3,010–3,794 ms); `indeed.com` **1.12 s** content cold / **3.31 s** warm (down from 13.5–14.5 s); `tiktok.com` **2.24 s** cold / **2.87 s** warm honest wall (down from 13.3 s cold / 7.2 s warm empty HTTP 200); `instagram.com/nasa/` **1.13 s** (down from 2.3 s); `nike.com/launch` **1.69 s** (down from 3.6 s); `bestbuy.com` search **12.21 s** (down from 13.5 s).
+
+## [5.6.0] - 2026-11-27
+
+### Added
+
+- **Content-bearing page contract.** The generic contract now requires content, not characters: `min_content_chars` measures body text outside frame chrome (`nav`/`header`/`footer`/`aside`), with `alt`/`aria-label` labels counted, because a navigation frame passes any total-text floor. Instagram's profile, Target's search page and Best Buy's skeleton page all passed the old floor and extracted as nothing; they now fail the document route and take the lane, a public interface, or an honest wall. Outage notices ("this page is currently unavailable") are refused as pages, and image-card `alt` text is emitted as a readable line by the extractor and counted as a content unit by the substance verdict, so a launch calendar or product grid reads instead of scoring as furniture.
+- **First contact is the local browser.** An unseen origin is met as the client this machine is — `chrome-local` on Linux, `chrome-win` on Windows, `safari` on macOS — instead of a self-identifying `donsetch/5.0`. The first request is the one a bot wall judges, and every origin used to be introduced to its wall by the client walls block. The transparent client is still offered, second, and returns to the front on any origin that has earned it through a learned score. Measured on forty vendor-heavy sites with a fresh state: content 25/40 → 31/40, p50 1893 → 1871 ms, no site lost.
+- **The cookies a response hands back are kept.** DataDome hands `datadome` to the 403 that refuses the page and Cloudflare hands `__cf_bm` to its challenge; the jar stored response cookies only when the session persisted, so the one thing the origin offered was dropped and every request looked like a browser that had never been here. Cookies are now stored whether or not the session writes state to disk, and a wall that changed the cookie header is answered once more by the same identity with what it was given — before any other identity and before any program runs.
+- **Akamai Bot Manager behavioral challenges and DataDome interstitials.** Akamai's `sec-if-cpt` page is recognised as a program rather than only a contract wall and its sensor mints the `_abck`/`bm_sz`/`bm_s`/`bm_so` cookie set (measured 1.5 s); DataDome's `var dd=…` interstitial is executed as the class that received it. The challenge host also builds the page's id-named elements, so a vendor program that touches the markup (`document.getElementById('noiframe').parentNode`) runs instead of throwing.
+- **Market splashes and stale search routes.** A store that answers with a geolocated chooser (Best Buy's "Select your Country") is asked with the query pair its own splash links carry (`intl=nosplash`) on the first request, and a 404 that carries a search query is retried once at the origin's own search route (`/search?…`), which is how Sephora's retired `/shop?keyword=` URL reads its results.
+- **Client-rendered shells, deepened.** Inline state now unwraps one-key rows (`{"node": …}`, `{"attributes": …}`), walks Relay's `require…__bbox.result.data.<entity>.<connection>.edges` depth, reads a caption object as the row's text, and refuses a collection of bare labels as navigation; Instagram's profile reads its posts with no V8 in 1.3 s. A shell served to a plain client is retried as the browser class first (a shell is not the same shell to every client), and the lane's ceiling rises to 12 s only when the caller's deadline allows it.
+
+### Fixed
+
+- **A wall is named only where it is real.** A human widget counts only where it is mounted: Pinterest's 1.2 MB bundle loads `gstatic.com/recaptcha` while showing pins, and a string in a program was deciding the whole encounter. Kasada's `kpsdk` and Cloudflare's passive JS detections load on ordinary pages of the sites that use them, so they are a wall only on a small challenge page or a refusal carrying the vendor's request header.
+- **Fusion no longer dresses a side panel as the answer.** A fused payload must carry a sentence, a description or a link, and on a query URL only a collection is eligible, preferring the request whose own URL carries the query — Target's search page was being filled by its satisfaction survey and its store list.
+- **Cloudflare mints last again.** Identity first, always: a 10 s mint fired on the second attempt cost Glassdoor 1.2 s → 9.1 s, where Cloudflare lets a plain or app client through.
+- **A site that says it has nothing is not asked four more times.** When the lane's own document is refused because it is the site's outage notice or a locale gate, the encounter ends there instead of spending three more identities and the caller's deadline on the same notice.
+
+### Performance
+
+- **No regression at the median.** Forty-site median 1893 → 1871 ms and hard-corpus p50 1479 → 1237 ms at 24/28 standing (23/28 before); warm origins stay on the browser class and stay sub-second (iHerb 0.76 s, Ticketmaster 0.65 s). The lane's 12 s ceiling applies only to a shell on a deadline that allows it; an 8 s ceiling and a 3 s bench are unchanged.
+
+## [5.5.13] - 2026-11-26
+
+### Added
+
+- **Interactive `donsetch settings` Control Center TUI & scriptable CLI (`donsetch settings`, alias `donsetch setting`).** Configure every part of DonSeTch in an animated, cross-platform (Linux, macOS, Windows) Crimson-Noir terminal UI with zero extra runtime dependencies:
+  - 8 category tabs (**Search**, **Fetch**, **Providers**, **Proxies**, **Browser**, **Server**, **Rules**, **Presets**) with tactile toggle pills, fine/coarse numeric sliders, enum selectors, masked secret/URL editors, live cross-tab search (`/`), and a live inspector showing origins, TOML previews, env vars, and equivalent CLI commands.
+  - Full interactive management of BYOK search & Unlocker keys (add with format validation, remove, reset, switch default provider), custom executable search plugins, SOCKS5/HTTP proxy pool (add, remove, clear, and async live exit-IP/latency probing), per-host `[rules.url]` policies (add, toggle enabled, delete, and live offline URL tester), and one-click curated presets (`slow-network`, `balanced`, `low-memory`, `no-third-party-mcp`).
+  - Scriptable subcommands for agents and automation: `donsetch settings list [--section S] [--modified] [--json]`, `get <section.key> [--json]`, `set <section.key> <value>`, `reset <section.key>`, `preset [name] [--json]`, and `path`, all validated against the full config schema before atomic `0600` line-level writes that preserve comments.
+- **Sequential search mode and configurable initial wave size for slow links (#478).** Added `[search] sequential` (`DONSETCH_SEARCH__SEQUENTIAL`, default `false`) and `[search] wave_size` (`DONSETCH_SEARCH__WAVE_SIZE`, `1..=8`, default `3`):
+  - `sequential = true` runs every planned search lane (general engines, verticals, news, image sources, and `query_variants`) strictly one at a time with no early stop until every engine has had its full per-lane timeout turn (while strictly obeying explicit caller `deadline_ms`), and scales `single_flight_wait` and `docs`/`registry` lookup budgets accordingly.
+  - `wave_size` bounds the initial parallel wave strictly (including capping `priority_sources`) and advances cleanly through reserve waves as active lanes finish.
+- **Complete search config exposure & `search --explain --lang`.** Added `search.request_budget`, `search.tie_window`, and `search.enrich` to the typed config fieldbook (`donsetch config show` and `DONSETCH_SEARCH__*` env vars), and added `--lang <TAG>` support to `donsetch search --explain`.
+
+### Fixed
+
+- **Search failure receipts now preserve the BYOK census across every mode (#477).** On total search failure, configured BYOK providers skipped due to an explicit `lang` (in both BYOK-first and local-first modes) or attempted and failed in BYOK-first mode now emit the documented `sources` census record (`{"id": "byok", ...}`), name BYOK in `cause` and chronological `escalation` steps, propagate BYOK sources into batch search errors, and stop advising callers to run `donsetch keys add` when a provider is already configured.
+- **Prevented proxy HTTP client cache collisions and hardened SearXNG redirects & TOML edits.** Keyed in-memory `reqwest::Client` caches in `keenable`, `exa-mcp`, `parallel-mcp`, `searxng`, `byok`, and `images` by `Proxy::connection_key()` instead of `host:port` so distinct schemes or sticky proxy credentials on shared provider ports cannot collide or bypass SOCKS5 checks; scaled BYOK HTTP client connect/request timeouts with `[search] timeout_ms`; blocked cross-port redirects and preserved password-only Basic Auth in `searxng::same_host_redirect`; and hardened line-level TOML editing for multi-line array values and commented/spaced section headers.
+
+### Docs
+
+- Made Pi, DeepSeek Harness, Hermes, Homebrew, and Docker install/setup instructions directly visible at the top of `README.md` (uncollapsed), highlighted `donsetch settings` across `README.md` and `docs/setup.md`, documented slow-network knobs and BYOK failure receipts in `docs/tools.md`, and codified Settings Control Center parity in `AGENTS.md` and `docs/project.md`.
+
+## [5.5.12] - 2026-11-25
+
+### Added
+
+- **Direct HTTP SearXNG / Degoog search configuration (#476).** Point DonSeTch directly at an existing SearXNG or Degoog container via `[search] searxng_url` (`DONSETCH_SEARCH__SEARXNG_URL`) without installing an interpreter or writing a plugin executable.
+  - Normalizes `/search` automatically while preserving base subpaths, HTTP Basic Auth credentials, and operator query params (`engines=`, `safesearch=`, `categories=`), and honors `[tls]` roots, `[proxy]`, `[rules.url]`, and `[search] timeout_ms` with a 2 MiB streaming cap and same-host non-downgrade redirect guard.
+  - Passes explicit BCP-47 `lang` (`&language=`), `intent: "news"` (`categories=news`, falling back to default category when empty), and `intent: "image"` (`categories=images` merged into image search); masks URL credentials and secret query tokens across `config show`, `keys list`, `status`, and `doctor` (which probes the endpoint live under `--deep`).
+  - Selectable with `donsetch keys default searxng` or as automatic fallback when `default = local`.
+
+### Security
+
+- **Direct one-shot fetch SSRF parity and IPv6 tunnel/fake-IP hardening.** `donsetch-fetch`'s `Worker::once()` now attaches the DNS-pinning `Guard` on direct connections (honoring `[fetch] allow_private_egress`), closing a redirect/DNS-rebinding gap on one-shot requests. `crates/fetch/src/envelope.rs` now matches `src/fetch/guards.rs` by blocking `192.88.99.0/24`, IPv4-compatible `::/96`, 6to4 (`2002::/16`) embedding private IPv4, and discard-only `0100::/64`, while allowing DNS-resolved RFC 2544 `198.18.0.0/15` addresses for Clash/mihomo/Surge fake-IP TUN networks (keeping literal `198.18.x` URLs blocked).
+- **Bounded response reads, proxy routing, and credential redaction across outbound HTTP clients.** All BYOK search adapters now stream-cap responses at 4 MiB, redact API keys from HTTP 200 JSON error bodies (SerpApi), and route through cached clients honoring DonSeTch `[proxy]` (failing closed on unsupported SOCKS5) and `[tls]` roots. OCR model downloads, Bright Data Web Unlocker, and image search/thumbnails now follow the same `[proxy]` rules, and URL credentials / query tokens are masked for both `search.searxng_url` and `browser.cdp_url`.
+
+### Fixed
+
+- **External CDP over `https://`/`wss://`, container-IP rewriting, and WebSocket/profile cleanup.** Enabled rustls TLS (`rustls-tls-native-roots`, `rustls-tls-webpki-roots`) on `tokio-tungstenite` so TLS-protected `browser.cdp_url` endpoints connect instead of failing with `TlsFeatureNotEnabled`. `rewrite_remote_ws_url` now rewrites Docker/k8s internal container IPs onto the configured endpoint while preserving credentials, reverse-proxy subpaths, and query tokens. Dropping the last `Cdp` handle aborts the demux reader task to close the WebSocket cleanly, and local throwaway browser profile directories are removed on drop even without an explicit `close()`.
+- **Eliminated daemon-aborting panics on untrusted input and closed stderr pipes.** Fixed UTF-8 boundary slicing panics in `webcrypto::hex`, `hydrate::scan_global_json_assignments`, `engine` ES-module specifier logging, and `contract::is_document`; bounded `parse_tree` recursion depth and stopped serialization as soon as `PARSE_TREE_CAP` is reached; replaced raw `eprintln!` calls in `crates/fetch` with fallible `writeln!(stderr)` so a closed MCP stderr pipe cannot abort the daemon; validated `cache::http_date` field ranges against overflow; and ensured `prefetch.close()` runs on script error paths.
+- **Restored full 64 MiB body limit on direct document fetches.** `Wire::build` previously applied the 8 MiB engine subresource cap to every DNS-guarded document wire, silently failing 8–64 MiB PDFs and making `web_fetch`'s oversized-image diagnostic unreachable.
+- **Search cache isolation, filter ordering, and single-flight fairness.** Scoped `LaneCache` keys by explicit `lang` to prevent cross-language cache poisoning; fixed `persist.rs` and `Searcher::forget` cache-key parsing for 3- and 4-segment keys; moved `site:`/`intitle:`/`filetype:` filtering before `.truncate(max_results)` on both fresh BYOK and cache-hit paths; scaled single-flight waiter timeouts with `[search] timeout_ms`; and migrated `byok_inflight` to per-flight `Notify` handles to remove missed-wakeup races.
+- **MCP supervisor, HTTP CORS, CLI exit codes, and Docker healthcheck.** Fixed `ReplayState::take_replay` prepending partial bytes before completed `held` lines (which corrupted replayed JSON-RPC frames); exposed `mcp-session-id` in HTTP transport CORS headers; fixed CLI `tool.rs` casting negative JSON-RPC error codes to `u8` and skipping `daemon.shutdown()` on `--out` errors; fixed `status` provider detection (excluding fetch-only `unlocker`, surfacing plugins/SearXNG/CDP); and made the Docker `HEALTHCHECK` probe the HTTP port when `DONSETCH_TRANSPORT=http`.
+- **Crawl delta mode, history feed, and memory leak removal.** `web_crawl` with `since_last: true` now activates delta mode for both `full` and `run` modes; `executor::execute` now invokes `opts.on_page` so `run` crawls populate `PageHistory`; and `PartialContent.reason` switched from `&'static str` to `Cow<'static, str>`, removing `Box::leak` on job reload.
+- **Batch fetch, OCR retryability, wall detection, amount matching, and adapters.** `web_fetch` batch mode now extracts text from the first `type == "text"` block (fixing direct raster image items), checks already-fired cancellation tokens before starting, and reports monotonic completion progress. OCR model download failures now use a 30 s retry cooldown instead of permanently poisoning the daemon and write to PID-scoped `.tmp` files. Fixed `walls::visible_text_count` on empty `<style></style>` and `<styled-*>` tags, `auth_shell` `<style>`/`<script>` stripping order, lowercase `_incapsula_resource` interstitial matching, and DataDome-behind-Cloudflare parity across `walls.rs` and `classify.rs`. Fixed `extract::amount` emitting an empty `(?:)` match-all regex for 16+ digit IDs (`>= 1e15`), `wiki_infobox` table separator/cell escaping, `packages::npm_repo` SSH URL host duplication, and `adapters::plugins` post-read byte cap enforcement.
+
+### Performance
+
+- **Lower CPU, memory, and disk overhead on hot paths.** Avoided allocating 2–3× lossy UTF-8 copies for large binary payloads (PDFs/images/archives) in `crates/fetch/src/http.rs`; parsed HTML once per `Mode::Content` run across `extract_base_href`, `assess_html_shell`, and `extract_import_map`; hoisted static CSS selectors to `LazyLock` across `walls.rs`, `contract.rs`, `hydrate.rs`, and `images.rs`; offloaded bounded thumbnail decoding (max 8192×8192 / 32 MiB) and contact-sheet PNG encoding onto `spawn_blocking`; cached `reqwest::Client` instances in `browser`, `images`, `byok`, and `bypass`; switched `bypass::cache_prune` from reading/parsing every cached HTML JSON file to mtime-only metadata checks; rate-limited `crawl::JobStore::sweep` to once per 60 s; and skipped synchronous disk flushes in `search::egress::report_ok` when pair health did not transition.
+
+## [5.5.11] - 2026-11-24
+
+### Security
+
+- **Patched `cookie` fork-nonce advisory (`RUSTSEC-2026-0594`).** Upgraded `cookie` from `0.18.2` to `0.18.3` to unblock `cargo-deny` and obtain private cookie nonces directly from the OS RNG.
+
+### Added
+
+- **Keyless image search, rank-badged contact sheets, and direct raster image fetch (#471).**
+  - `web_search` with explicit `intent: "image"` (`--intent image`, never auto-detected) now queries Bing Images, DuckDuckGo Images, and Wikimedia Commons concurrently using DonSeTch's trusted TLS roots, configured proxies/timeouts, and explicit `lang` / `query_variants`, fusing hits with cross-source RRF consensus, canonical URL deduplication, pixel-dimension extraction, resolution/aspect quality scoring, and watermarked stock-preview demotion.
+  - Pair with `contact_sheet: true` (`--sheet` / CLI `--out PATH` or `--out=PATH`) to composite up to 9 thumbnails (per-hop SSRF-guarded, streaming-capped at 4 MiB, `CatmullRom` resampling, 360×240 framed cells with `#1`–`#9` badges preserving list rank) into an inline MCP `image/png` block, with MCP `S`-handles bound to the returned image URLs.
+  - `web_fetch` now returns direct PNG, JPEG, WebP, and GIF URLs up to 8 MiB (verified strictly by magic bytes so mislabeled HTML errors never slip through) as native MCP `image` content blocks with pixel dimensions (`read_status: "image"`), rejects text-only projections (`focus`/`toc`/`section`/`must_contain`) and oversized images honestly, and supports CLI `--out PATH`.
+- **Configurable search fan-out timeout (#470).** Added `[search] timeout_ms` (`DONSETCH_SEARCH__TIMEOUT_MS`, default `4000`, range `1000..=120000`), scaling soft/late fan-out marks, per-lane budgets, and reqwest search connect timeouts coherently for high-RTT or proxied links.
+- **Official multi-arch GHCR container publishing (#469).** Added `.github/workflows/docker-publish.yml` (dispatched alongside `npm-publish.yml` on every release) to package the gated, SHA-256-verified `linux-x64` and `linux-arm64` release binaries into multi-arch `ghcr.io/dondai44423/donsetch` images.
+
+### Performance
+
+- **Bounded OCR thread pools and idle ONNX session eviction (#475).** PP-OCRv5 ONNX Runtime sessions now cap intra-op threads to `min(cores, 4)` by default (`[fetch] ocr_threads`), set `inter_threads = 1`, disable parallel execution, memory-pattern retention, and worker spinning, and unload idle engines after `[fetch] ocr_idle_secs` (default `120` s; `0` disables) via a lazily spawned reaper thread that trims glibc arenas on Linux and exits once all slots are empty.
+
+### Fixed
+
+- **Self-hosted proof-of-work bot checks classified as walls (#473).** Recognized go-away (`"Checking you are not a bot"`) and Anubis (`"Making sure you're not a bot!"`, including typographic apostrophes and `anubis_challenge`) in both `donsetch-fetch`'s generic content contract and `src/detect/walls.rs` while keeping substantive articles unaffected.
+- **DataDome walls behind Cloudflare CDN classified as DataDome (#474).** Checked explicit `cf-mitigated: challenge` first and `x-datadome` / `x-datadome-cid` (and active `captcha-delivery.com` markers) ahead of generic Cloudflare CDN markers so DataDome 403s behind Cloudflare report `Challenge(DataDome)` instead of `Challenge(Cloudflare)`.
+- **Explicit `lang` BYOK bypass disclosure, fallback guard, and provider metadata parity (#472).** A configured BYOK-first provider skipped because of explicit `lang` is now recorded as `{"id": "byok", "status": "skipped: explicit lang", "state": "not asked"}` in `sources` and surfaced in the Markdown census; local-first last-resort BYOK fallback now honors explicit `lang`; CLI `--lang` help documents the bypass; and `_meta["com.donsetch/search-debug"].provider` now emits `"keyless"` to match `structuredContent.provider`.
+- **Minor config-show polish.** Corrected `[search] serp_instant`'s `config show` default label from `true` to `false`.
+
+## [5.5.10] - 2026-11-23
+
+### Security
+
+- **Patched `url` stack-overflow advisory (`RUSTSEC-2026-0592`).** Upgraded `url` from `2.5.8` to `2.5.9` (and `form_urlencoded` to `1.2.3`) to prevent stack overflow in `Url::origin()` on deeply nested `blob:` URLs.
+
+### Fixed
+
+- **OS trust store, `SSL_CERT_FILE`/`SSL_CERT_DIR`, and `[tls]` CA roots honored across every outbound client (#467, #468).** Added `egress::trust::with_trusted_roots` (plus a blocking counterpart and divide-and-conquer vetting for malformed OS/bundle certificates) and wired it into `keenable`, `exa-mcp`, `parallel-mcp`, BYOK search and `/goto` resolution, `donsetch update` downloads, Bright Data Web Unlocker, `donsetch doctor` zone probes, OCR model downloads, and HTTPS external `browser.cdp_url` discovery so DonSeTch works end-to-end behind TLS-inspecting corporate proxies.
+- **`donsetch doctor` reports `[tls]` and multi-directory `SSL_CERT_DIR` trust roots.** `doctor` now splits multi-path `SSL_CERT_DIR` entries cross-platform, surfaces `[tls] cert_file`/`cert_dir` certificate counts, and warns when a configured CA path yields no parseable certificates; unreadable `[tls] cert_dir` paths also emit diagnostics.
+- **Loopback Chromium DevTools discovery bypasses `HTTP_PROXY`.** `browser::page_ws` now sets `.no_proxy()` on `http://127.0.0.1:<port>/json/list` so `web_screenshot` no longer routes local DevTools polling through an ambient HTTP proxy when `NO_PROXY` omits `127.0.0.1`.
+- **Self-update range download resilience.** `cli/download.rs` now bounds `request.send()` with timeouts on ranged probes, range segments, and streaming fallbacks, retries transient socket resets and `5xx`/`429` responses within each segment instead of aborting on the first blip, and percent-encodes pool proxy credentials via `wire_url()`.
+- **Proactive Keenable low-quota benching and RFC 9110 `Retry-After` parsing.** When Keenable's `X-RateLimit-Remaining` triggers soft cooling, the search planner now benches `keenable` before wave selection so three healthy engines take the initial active slots immediately without stalling until the soft mark. `keenable`, `exa-mcp`, and `parallel-mcp` also share an RFC 9110 `Retry-After` parser supporting both delta-seconds and HTTP-date headers, and `exa-mcp` accepts BOM- and comment-prefixed SSE responses.
+
+## [5.5.9] - 2026-11-21
+
+### Added
+
+- **Keyless Exa MCP search enabled by default (`exa-mcp`).** Searches without an explicit `lang` now include Exa's public Streamable HTTP MCP endpoint (`https://mcp.exa.ai/mcp`) via a single stateless `web_search_exa` POST with zero keys, cookies, or session handshakes, adding an independent neural+web index with `Published` dates and rich highlights alongside `google-cse`, `keenable`, `parallel-mcp`, `bing`, `ddg`, `yahoo`, `brave`, and `yandex`. Disable anytime with `[search] exa_mcp = false` (`DONSETCH_SEARCH__EXA_MCP=false`) or a `[rules.url]` deny rule on `mcp.exa.ai`.
+- **Anti-rate-limit Tier-1 rotation and multi-reserve failover.** Healthy Tier-1 keyless engines (`google-cse`, `keenable`, `exa-mcp`, `parallel-mcp`) now rotate their 3-engine active wave across queries inside coarse trust bands (cutting per-engine query load ~25% while degraded engines drop behind automatically). `schedule.rs` upgrades from a single hedge to an ordered multi-reserve failover queue (3 active + up to 2 zero-upfront-cost reserves): reserves spend zero requests when healthy and promote immediately on any active failure, 429, or off-query result. Keenable also tracks `X-RateLimit-Remaining` and cools proactively before hitting hard 429s.
+
+### Fixed
+
+- **20–40× faster `donsetch update` downloads on throttled GitHub Fastly peering.** `cli/download.rs` now uses HTTP/1.1 with `TCP_NODELAY` so all 8 parallel range workers open independent TCP sockets instead of multiplexing onto one HTTP/2 stream window, peeks GitHub's 302 `Location` without touching Fastly first, races a 256 KiB slice against the signed `*.blob.core.windows.net` origin from the redirect JWT (keeping the winning bytes, still full SHA-256 verified), and uses 2–5 MiB work-stealing chunks (~4 MB/s / 9.9 s for a 39.4 MB tarball vs 100–300 KB/s before).
+- **Accurate search confidence when 1 of 3–4 lanes is off-query.** Widened `quality::Assessment`'s off-query tolerance from `0.20` to `0.34` so a single discarded off-query engine never falsely marks a 3-engine consensus answer degraded or bypasses the merged cache.
+- **Included from `v5.5.8` (master `fea94eb`):** default-on keyless Keenable (`keenable`, #463), Mintlify `<span data-as="p">` ordering (#465), CommonMark setext headings & YAML frontmatter (#464), empty `Content-Type` HTML sniffing (#466), `parallel-mcp`/`keenable` request telemetry accounting, offline search test isolation, cross-platform `scripts/budget.sh`, and `scraper` 0.29 / `getrandom` 0.4 upgrades.
+
+## [5.5.8] - 2026-11-20
+
+### Added
+
+- **Keyless Parallel MCP search enabled by default (`parallel-mcp`, based on #457).** Searches without an explicit `lang` now include Parallel's anonymous Streamable HTTP MCP endpoint (`https://mcp.parallel.ai/mcp`) as a first-class engine alongside `google-cse`, `bing`, `ddg`, `yahoo`, `brave`, and `yandex` with zero API keys or accounts required. Per-route sessions are cached (`search-parallel-mcp.json`, 25 min TTL) so warm searches take a single POST (~1.1–1.4 s), `publish_date` and rich excerpts feed into multi-engine fusion and freshness ranking, HTTP 429s rest cleanly in the ledger while the remaining engines answer, and requests carry DonSeTch's versioned `User-Agent`. Disable anytime with `[search] parallel_mcp = false` (`DONSETCH_SEARCH__PARALLEL_MCP=false`) or a `[rules.url]` deny rule on `mcp.parallel.ai`.
+- **External CDP browser endpoint for screenshots (`browser.cdp_url` / `DONSETCH_BROWSER__CDP_URL`).** Hosts that cannot install Chrome locally (such as NAS devices or slim containers) can point `web_screenshot` and `donsetch doctor` at an external Chromium DevTools Protocol endpoint (`http(s)://host:port` or `ws(s)://...`). DonSeTch rewrites container-local `127.0.0.1`/`localhost` debugger URLs onto the configured host, creates an isolated incognito browser context per capture, enforces the full `Fetch.requestPaused` SSRF/URL-rule guard on flattened target sessions, and disposes only its target and context without closing the external browser.
+
+### Fixed
+
+- **Bright Data and BYOK Google `/goto` links resolve to real publisher URLs (#456).** Opaque signed-out `google.*/goto?url=…` links returned by Google SERP providers are resolved concurrently via cookie-less, no-Referer, non-following `GET` 302 probes (bounded concurrency, tight deadline, batch-stop on 403/429/503, honors `[rules.url]`) before deduplication, so models, deny rules, and citations see the real destination host instead of `google.com`. Local redirect wrappers (`/url?q=`, `uddg=`) also unwrap before deduplication, keyless `contract::url_class` classifies Google `/goto` as a redirector, and `donsetch-fetch` suppresses stored Google cookies and cookie/state persistence if a `/goto` URL is ever fetched directly.
+- **Fetch wire pooling, cookie scope, and redirect header stealth.** `Worker` shares one public-only SSRF `Guard` wire per `(identity, proxy)` instead of allocating an unbounded Tokio runtime and client per unique host, evicts temporary `allow_private` wires, and clears `guard` on `release()` / `once()`. `State::store_cookies` normalizes pathless (`None`) and `Path=/` cookies into the same slot and orders `Cookie` headers by path length descending (RFC 6265 §5.4). Redirect chains now enforce RFC 6265 path boundaries and `Secure` flags on hop cookies, carry destination-host cookies across `http→https` and `apex→www` hops, monotonically downgrade `Sec-Fetch-Site` and `Referer` (`strict-origin-when-cross-origin`), and strip `Content-Type` when 301/302/303 downgrades `POST` to `GET`.
+- **Search latency and recall fixes.** `byok_flight` followers wake as soon as a failing leader exits `byok_inflight` instead of sleeping 12 s; `decode_bing` handles `?u=a1…` as the first query parameter; and `enrich_results` parses HTML once with cached selectors on `spawn_blocking` instead of twice synchronously on async workers.
+- **Crawl reliability and budget enforcement.** Zero-status transport errors (`status == 0`) now report to `governor.on_error` and skip the page instead of permanently aborting the crawl as `Walled`; `wait_lane` loops after pacing sleeps so `Crawl-delay` and 429 backoff apply on every page and stop cleanly at the deadline; and `diff_mode` respects `opts.max_pages` instead of promoting every reserve row into `plan.pages`.
+- **CDP request guard on flattened sessions.** `Cdp::spawn_request_guard_for_session` forwards `sessionId` on `Fetch.continueRequest`/`Fetch.failRequest` and detaches `guard_queue` on `RequestGuard::drop` so trailing events never kill a reused WebSocket.
+
+## [5.5.7] - 2026-11-18
+
+### Changed
+
+- **The content lane runs a page's own app, not a reduced copy of it.** Worker is real behaviour
+  inside the content lane (a signature SDK that builds one from a Blob URL and waits for its answer
+  no longer stalls the boot), `performance.getEntriesByType("navigation")` and the legacy
+  `performance.timing` carry the Navigation Timing fields apps read (`connectEnd`, `responseStart`),
+  `PerformanceObserver.supportedEntryTypes` lists the kinds a page tests before observing, and
+  `navigator.connection` exists where the identity has one. Together these let a protected,
+  client-rendered app finish its own boot and issue its data requests: TikTok now completes its WAF
+  proof, reloads into the served document, boots the React app, calls its item/user APIs, and yields
+  the profile's stated figures (469.2M Likes, 97M Followers) in about 11 s cold.
+- **A challenge reload carries the whole cookie jar.** The lane re-requests the same URL with the
+  document's `Set-Cookie` values, the caller's cookies, and the cookies the page program wrote, as an
+  arriving navigation (`Referer`, `Sec-Fetch-*`), instead of only the program's own two cookies.
+- **The content lane's wall clock is a ceiling, not a delay.** It may use up to 8 s when the
+  encounter has it (a heavy app's last request no longer dies at 5 s); a lane that settles stops at
+  once, and the encounter deadline still wins. LinkedIn's `999` is classified as an identity refusal,
+  so the encounter rotates identities and retries instead of recording a server error.
+
+### Fixed
+
+- **A gate is never content.** A page whose title or text is a script gate ("enable JavaScript",
+  "trouble accessing", "select your country") or a locale/currency picker fails the contract, and a
+  short shell, a named gate, a metrics table, or a picker makes the product's read thin/incomplete
+  rather than `content_ok`. This removes the false successes that five real sites reproduced:
+  Google's JS notice, Instagram's country list, Best Buy's country chooser, and TikTok's WAF quota
+  table.
+- **Synthesis and inline state only render pages.** A flat metrics/quota object, an array of ids, or
+  a vertical table of snake-case counters is no longer fused as the document; a wrapper array earns
+  a page through its fields, not its size. A metrics table appended beside real prose is stripped
+  from the returned text.
+- **The content host completes the standard surfaces a boot path tests.** Unpadded base64 decodes as
+  browsers decode it (a WAF payload's JSON no longer gains trailing bytes), the SVG interface names
+  exist (`SVGSVGElement` was fatal to TikTok's bundle), and `Location` is constructible.
+
+Recorded 18 November 2026, cold product binary, home IP, two rounds: TikTok content 2/2 (213 chars,
+11.1–11.4 s), LinkedIn 3/3 (6,251 chars, 1.4–1.9 s), Google and Best Buy honestly incomplete, the SPA
+set 17/17 cold. The five-site witness is in `docs/benchmarks.md`; the private captures are in
+`~/Projects/donsetch-evidence/five-2026-11-18/`. The 5.5.6 corpus was recorded before these lane
+surfaces and its TikTok/Instagram shells do not describe this build.
+
+## [5.5.6] - 2026-11-18
+
+### Changed
+
+- **Browserless causal hydration, native ES module runtime, and universal blueprint replay.**
+  `donsetch-fetch` separates `<main>`/`<article>` content from navigation chrome (`hydrate.rs`) so
+  partial-HTML app shells and null-prop SSR wrappers enter hydration with zero false triggers on
+  static or server-rendered pages. Before starting V8, a zero-JS inline state materializer renders
+  embedded `window.*`, `data-page`/`data-props`, `<script type="application/json">`, and normalized
+  Apollo/Relay entity caches in under a millisecond. When JavaScript execution is required, V8 now
+  loads ES module graphs, dynamic `import()` route chunks, `import.meta.resolve`, import maps, and
+  `<base href>` concurrently over multiplexed HTTP/2 (`WireHandle::call_async`, 256 content ops /
+  64 MB ceiling) against expanded data-plane DOM surfaces (`<template>`, comment hydration anchors,
+  SVG geometry, `DOMParser`, `NodeIterator`/`TreeWalker`, `customElements`, `CSSStyleSheet`,
+  `MessageChannel`, async `XMLHttpRequest`, the `Location` interface object, and CSP-style Worker
+  fallback). `synthesize.rs` fuses
+  verified `2xx` OpenAPI, npm dependency-graph, GraphQL Relay, Entity JSON, and HTML-fragment wire
+  responses when the live DOM is graphical or collapsed, and `mine.rs` extends zero-JS HTTP replay
+  from collections to single-entity JSON and HTML documentation fragments with middle-segment and
+  filename-affix `{{n}}` URL templating.
+- **SPA-aware `crawl` redirect scoping and sitemap-index seed fallback.** `crawl --mode map` and
+  inventory collection adopt canonical cross-domain redirect hosts (`material.angular.io` →
+  `material.angular.dev`) so hydrated links remain in scope, and execute the promised 1-request
+  hydrated seed fallback when a `<sitemapindex>` exhausts its probe budget with zero in-scope URLs.
+
+### Fixed
+
+- **Challenge mint bounded by the encounter deadline.** A Cloudflare or AWS WAF interstitial reached
+  on the last allowed attempt ran V8 to the envelope's 10 s ceiling even when the fetch held a 3 s
+  budget, so a wall could cost 10.3 s (Product Hunt, Indeed). The mint now receives
+  `min(envelope wall, max(remaining encounter time, 5 s measured floor))` and is skipped with a
+  declared attempt below 500 ms: the floor covers the measured 1-3 s AWS WAF mint, the envelope
+  still caps a hostile program, and a walled fetch no longer spends ten seconds.
+- **Bench standing is per target, not per row.** `bench` reports a `standing` block (each target's
+  last round) beside the raw row counts, so a first-round discovery miss that later rounds solved is
+  no longer read as a permanent wall.
+- **Passive Cloudflare beacon script on HTTP 200 app shells.** `classify.rs` no longer misclassifies
+  normal `200 OK` application shells carrying Cloudflare's passive `/cdn-cgi/challenge-platform/`
+  script as active challenge walls when no interstitial marker or `cf-mitigated` header is present.
+- **Origin/Referer domain collisions in mined contracts.** `mine.rs` excludes `origin`, `referer`,
+  and fetch-metadata headers from route-parameter wildcarding so handles matching the site hostname
+  do not corrupt replay headers.
+
+## [5.5.5] - 2026-11-18
+
+### Changed
+
+- **Crimson-Noir CLI design, live multi-lane telemetry, and navigation.** Management and
+  diagnostic commands (`help`, `update`, `rollback`, `status`, `doctor`, `version`, `proxy`,
+  `adapters`, `stop`, `config`, `mcp`, `tools`) and first-run `npm` bootstrap share a
+  cross-platform visual hierarchy with adaptive 24-bit TrueColor / 256-color / 16-color palettes,
+  Windows UTF-8 + Virtual Terminal setup, segmented health meters, and contextual next-command
+  hints. Interactive sessions show a live comet scanner during probes/tool runs and an 8-lane
+  parallel range conduit bar during `donsetch update`, degrading to zero-escape plain text when
+  piped or under `NO_COLOR` / `--json` / `-q` and restoring cursor visibility on `Ctrl+C`.
+- **Update and rollback inspection flags.** `donsetch update` adds `--check` (`-c`) to report
+  release availability without downloading and `--force` (`-f`) to refresh the current binary and
+  sibling runtime libraries in place; `donsetch rollback` adds `--check` (`-c`) to inspect the
+  saved backup before swapping.
+
+### Fixed
+
+- **Zero-tool in-process archive extraction and resilient first-run downloads.** `npm/install.js`
+  extracts `.tar.gz` archives directly through Node's built-in `zlib` and an in-process ustar /
+  PAX / GNU LongLink tar reader (with path-traversal guards), removing external `tar`/`gzip`
+  requirements on minimal containers and avoiding Windows GNU-tar drive-letter failures. First-run
+  downloads verify the `.sha256` manifest upfront, resume interrupted transfers via HTTP `Range`
+  requests, boost throttled multi-MB streams across parallel range connections, fall back to the
+  GitHub Releases API mirror, and fail immediately without retry backoff on malformed/non-HTTP
+  proxies (#455), HTTP 407 proxy auth errors, or invalid TLS certificates.
+- **Race-free runtime staging, Windows locked-binary upgrades, and version-stamp sync.** The npm
+  installer stages companion `.so`/`.dylib`/`.dll` libraries before exposing `donsetch(.exe)`,
+  replaces pre-existing subdirectories cleanly (#455), moves locked Windows binaries aside when
+  upgrading alongside a running MCP server, and closes `/proc/self/exe` reliably (#455).
+  `resolve-binary.js` upgrades stale stamped package binaries after `npm update` without
+  downgrading newer self-updated installs, while `donsetch update` and `donsetch rollback`
+  canonicalize symlinks, keep npm `.version` stamps in sync, and clear macOS quarantine attributes.
+- **Parallel range download throughput window and deadline enforcement.** `donsetch update`'s
+  8-lane range downloader monitors aggregate window throughput and overall deadlines while
+  segments are in flight instead of awaiting all eight tasks first, failing over promptly from
+  throttled routes while keeping the contiguous prefix for resume (#454).
+- **Mined request contract templating and replay fidelity.** `mine::template` only wildcards URL
+  path segments and query values that actually parameterize the mined request, preserves `+` and
+  `%26` when decoding paths, escapes filled URL and JSON body slots in `materialize`, and honors
+  caller `Contract` predicates, redirect `final_url`, and `capture_body` on replay (#451).
+- **Embedded V8 `TextEncoder.encodeInto` UTF-8 boundaries.** Truncated destination buffers stop
+  cleanly on codepoint boundaries and report exact consumed UTF-16 code units in `read` (#452).
+- **Crawl quality gating, seed host normalization, and multi-line code fences in digests.**
+  `crawl` checks `min_quality` before charging `max_total_chars` or recording duplicate signatures
+  and parses seed hosts via `url::Url` (#453). Digest card splitting, boilerplate deduplication,
+  and truncation keep fenced code blocks containing blank lines or shared imports intact instead
+  of splitting fences and flattening code onto one line.
+- **Fast offline `status` and complete `doctor` rows.** `donsetch status` bounds release-feed
+  checks to 1.8 s and honors `DONSETCH_NO_UPDATE_CHECK` / `CI`, and `donsetch doctor` renders
+  the `Search model` and `MCP output` rows in its human report so displayed checks match the
+  summary tally.
+- **Resilient ONNX Runtime build acquisition.** `build.rs` fetches the pinned Microsoft ONNX
+  Runtime shared libraries (`1.24.2` on Linux/Windows, Developer-ID-signed `1.23.2` on macOS) via
+  byte-range slices of Microsoft's immutable NuGet packages before falling back to full `.nupkg`
+  and GitHub Release archives, verifying the extracted shared library's SHA-256 on every path.
+
+## [5.5.4] - 2026-11-16
+
+### Fixed
+
+- **Pi installs its pinned binary under a compiled host.** The first run ran the installer as
+  `process.execPath install.js --bin-dir DIR`; in a Bun-compiled host (Pi-Bolt) that executable
+  is the host itself, which rejects the installer's arguments, so the pinned binary was never
+  installed and a different `donsetch` on PATH was used silently. The installer is now a library
+  that runs in the calling process, whatever started it; a fallback names its version and says
+  when it is not the version the package pins (issue #450).
+- **A first search answers from the web, not from a registry guess.** A bare proper noun
+  ("Calgary") spent three of the six request exchanges on a package-registry lookup before any
+  engine was asked, so on a fresh state one engine decided the whole call. The guess claims the
+  budget first only for a word written like a package name, and a first-party lookup that finds
+  no record no longer turns a fan-out where every engine failed into "no results": the call
+  reports the engine statuses instead.
+- **A half-started MCP server no longer blocks the next start.** The Pi extension kills a server
+  whose initialize never completed, so a later tool call retries the handshake instead of
+  failing with "still initializing".
+
+## [5.5.3] - 2026-11-16
+
+### Fixed
+
+- **Windows releases include their Visual C++ runtime.** The required DLLs ship beside
+  `donsetch.exe`, so a PC without a machine-wide redistributable can start the CLI, MCP and Pi.
+  Packaging checks the runtime dependencies; self-update and rollback carry the same DLLs.
+- **Pi uses the same binary resolver as the CLI.** `DONSETCH_BINARY` takes precedence even
+  when the package has a local binary, and a lost executable bit is repaired before startup.
+
+### Changed
+
+- **npm installation needs no script approval.** The postinstall hook is removed. The first
+  CLI command or Pi session downloads and verifies the matching release binary; npm, pnpm,
+  bun and `--ignore-scripts` installs follow the same path. A read-only global package can
+  install its binary into the user's versioned cache without sudo. Existing local binaries
+  and explicit overrides keep working offline.
+
+## [5.5.2] - 2026-11-16
+
+### Fixed
+
+- **A multi-topic focus plans every named topic.** `web_crawl`'s focus is the caller's words, and
+  the planner now answers each term before it spends a page on breadth: `focus "channels select
+  shared state"` returns the Tokio tutorial's channels, select and shared-state pages instead of
+  collapsing them into one family representative.
+- **A family is a set, not a page.** The deepening phase spends the remaining budget on a family's
+  inventory members instead of its first three samples, so a ten-page family can fill a ten-page
+  budget and a no-focus crawl stops padding.
+- **The site's own labels are scored.** Seed navigation, `llms.txt` titles and hub links are matched
+  beside the URL path: MDN's Flexbox guides (`/Guides/Flexible_box_layout`) and Python's "Errors
+  and Exceptions" (`errors.html`) are found by the name the site uses, not only its slug.
+- **Bounded link discovery on a site with no published inventory.** When there is no sitemap, page
+  list or feed, the map reads the focus's best-ranked seed link and inventories its links — a
+  category page's items become plannable, inside the inventory's request budget.
+- **Coverage and stop reasons tell the truth.** The digest reports topics answered (`4/4 topics`),
+  pages planned against the in-scope inventory, and names an unanswered term; `covered` is no
+  longer claimed while a named page sat unselected. The plan renderer never divides by zero.
+- **`resume` is in the crawl result.** The documented continuation token is the job id, now
+  returned beside `job`.
+
+### Changed
+
+- **Digest cards follow the page budget:** 500–3,200 characters per card and a 14k–60k character
+  envelope, so a 10-page crawl returns ten real cards instead of a fixed 900-character brief.
+- **The crawl dossier is v4**, adding the site's own labels for its inventory URLs. An older
+  dossier is discarded and rebuilt by the next map.
+
+## [5.5.1] - 2026-11-16
+
+### Fixed
+
+- **Crawl CLI help describes the shipped v6 crawl.** The `crawl --help` long text still named the
+  retired sitemap/content frontier path. It now names `full` (plan + execute), `map`, `plan`,
+  `run`, `diff`, `get`, `sites`, `forget`, job resume and `pN` handles.
+
+## [5.5.0] - 2026-11-15
+
+### Changed
+
+- **Crawl is rebuilt around a site model, a plan and a digest.** `full` now plans the site and
+  spends that plan through the v5 fetch engine, returning page cards with stable `pN` handles
+  instead of a page dump. `map`, `plan`, `run`, `diff`, `get`, `sites` and `forget` are the
+  crawl contract. Page cards keep headings and focus passages; `crawl get pN` returns the full
+  stored page with no network; dataset rows are schema v3.
+- **A repeat crawl is cheap and honest.** The dossier records the inventory hash, source,
+  lastmod trust, page-list stability and bounded per-URL fingerprint/lastmod memory. `crawl diff`
+  fetches only changed/new pages and reports removed URLs; `crawl sites`/`forget` manage the
+  bounded host dossiers.
+
+### Removed
+
+- **The old crawl execution path.** The best-first frontier walk, its scheduler and worker pool,
+  the 30-minute resume store and the page-dump renderer are gone. `full` no longer walks a
+  frontier; one plan, one executor, one digest and one job store remain. The tool name, the
+  four-tool cap and the `web_crawl` surface stay.
+
+### Fixed
+
+- **The crawl tool definition matches the shipped contract.** `content` is no longer advertised;
+  `full`, `map`, `plan`, `run`, `diff`, `get`, `sites`, `forget`, `refresh`, `job`, `handle` and
+  dataset v3 are documented in the generated schema and fixtures.
+
 All notable changes to DonSeTch are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [5.4.1] - 2026-11-15
+
+### Fixed
+
+- **The updater downloads release assets over parallel ranges.** A single stream from the release
+  CDN is throttled per connection on some networks — measured 4-28 KB/s while the same 40 MB asset
+  came down at 200+ KB/s over several connections — so an upgrade that should take minutes gave up
+  after twenty. The downloader now probes with one range request, splits what is missing across
+  eight connections, resumes each segment on a stall, and keeps the buffer a resumable prefix for
+  the next route; a server that ignores `Range` is streamed exactly as before. An asset below 2 MB
+  still takes the streaming path.
+
+## [5.4.0] - 2026-11-15
+
+### Added
+
+- **Fetch: a JavaScript application's own program now runs for content.** A thin shell or a
+  JS-required page boots its own scripts in the in-process engine and returns the document it
+  assembles, which enters the pipeline exactly where a fetched document does. There is no browser,
+  no layout and no raster: the page's program runs against a data-plane DOM, as the identity that
+  fetched the document, through the same wire, cookies and pacing, and its own network requests are
+  recorded as they leave. A document that already answers never runs anything (10-13 ms, zero
+  requests), so ordinary pages cost what they cost today.
+- **Fetch: the request the app makes for its content is remembered.** A first run mines that
+  request (method, URL template, headers, body) per host, identity and URL shape; the next
+  encounter replays it as plain HTTP before any JavaScript, checks the answer's structure, and
+  mines a fresh one if it breaks. Measured on the same page: 2.3 s to 3,072 characters on the
+  first fetch, then 1.23 s for 30 items with no JS, against curl's 1.53 s on the document alone.
+- **Fetch: the JS-visible surface is measured, not guessed.** Window geometry, `screen`, media
+  queries (range syntax included) and the observer family answer from the identity's captured
+  client, and a test holds every one of them to a real browser's capture of the same probe page.
+  An element's box is its declared size; positions are 0, because there is no layout.
+
+### Security
+
+- **The document and engine connections pin their DNS answers.** A public name that
+  rebinds to loopback, a LAN address or cloud metadata is refused before the socket,
+  redirect hops included. The engine no longer trusts the page's own host at any
+  private address; the explicit private-egress opt-out is the only exception.
+- **Compromised CA chains are refused.** The eight eMudhra keys are checked against
+  the peer chain, so a trust store that still carries the cross-sign cannot deliver
+  content through them.
+- **The search lane ledger reserves a token before a request.** A concurrent burst
+  can no longer spend the same token twice and leave the next search with no engine.
+
+### Fixed
+
+- **The Bright Data unlocker applies the caller's views.** `must_contain`, `focus`,
+  `section`, `toc` and `offset` are no longer bypassed on an unlocked page.
+- **Auth words in titles are not sign-in gates.** “The Best Password Managers” and
+  “Processor register” are articles; only a bare sign-in call to action opens a gate.
+- **Sub-cent amounts keep their digits.** `$0.0116` no longer matches `$0.012`.
+- **Registry names no longer replace the fan-out.** `node path` still gets the Node
+  docs; the npm record is one source, not the whole answer.
+- **The Docker image copies the fetch crate and builds `ocr,http`** instead of the
+  deleted `rerank` feature.
+
+### Changed
+
+- **Search never infers a language or a market from a query's script.** `lang` is an explicit
+  optional tool parameter (BCP-47: `en`, `uk`, `ne`, `pt-BR`); a region is used only when the tag
+  carries one. Latin-script queries default to English as a language, not a country; non-Latin
+  queries send no language unless `lang` is set. The script-level native/foreign filter, the
+  Wikipedia-edition guess and the per-provider `setlang`/`cc`/`kl`/`vl` inference are removed.
+- **The repo has no release gates.** The 220×3 cold pool, the 50-query blind review and the peer
+  matrix are gone, with the tools that ran them (`bench/release_gate*.py`, `bench/blind_review.py`,
+  `bench/headtohead.py`, `bench/rubric.md`). They cost hours of wall clock and hammered the egress
+  IP for a number; search is now judged by one cold run over the held rows plus live queries, and
+  the rule against time-consuming gates is in `project.md`. `just gates` is gone too: the payload
+  checks (`scripts/gates.sh`) run only inside the release pipeline, on every artifact.
+- **Fetch: the content lane's budget follows the measurement.** 96 ops and a 5 s ceiling, from
+  the heaviest measured shell (455 KB, 70 requests) quiescing at 4.0-4.3 s. Under the previous 64
+  ops its own last requests were refused, so the run ended on the wall instead of its own
+  quiescence. A budget is measurable without a rebuild: `V5_CONTENT_OPS`.
+
+## [5.3.0] - 2026-11-12
+
+Search as the fetch layer's sibling: a query is classified before anything runs, results are
+admitted by veto rather than by a coverage test, and the ranking is fused per index family, with a
+learned order for code, how-to and shopping queries. No model, no download and no browser in the
+search path.
+
+Measured here against the shipped 5.2.1 build on the same 220-row corpus (109 held rows, runs an
+hour apart): **held hit@3 76.15% → 82.6%** on a clean run, 78.0% pooled over two runs (the first had
+two sources rested out), p50 1.74 s, first-call zero-rate 0.46%, junk@5 0%. A 20-query live set
+answered 20 of 20 (cold p50 1.81 s, warm 0.80 s), and on a head-to-head set the first-party page now
+outranks aggregators and vendor blogs for reference queries where 5.2.1 returned them —
+`postgres vacuum full vs analyze` gives postgresql.org three times out of three, `anthropic claude api
+pricing` gives Anthropic's own pages, `typescript satisfies operator` puts the handbook first.
+
+**Not measured:** the Exa fast and TinyFish comparisons, their blinded fact reviews, and the
+SearXNG/4get local comparison. There is no peer key and no local instance on the build machine, so
+this release claims no cloud number and no peer table.
+
+### Changed
+
+- **Results are admitted by veto, not by a coverage test.** A hit is refused only when no answer
+  can be it — a redirector, a search page, a negated term, a bare front door, an encyclopedia or
+  video for a one-identifier query — and everything else enters with a graded score. The old test
+  dropped a whole engine when half its top ten scored low: a long query returned nothing while
+  two engines had delivered thirty real results. The answer *set* is judged once (answered, thin
+  or junk), and junk never benches a source.
+- **A learned ranker orders code, how-to and shopping results.** A linear model over 22
+  features — the engines' vote, BM25+ per field, whether the site is the thing the query names,
+  agreement, rank, result kind, freshness, RM3 feedback, n-grams, coverage and more — trained
+  offline on the bench's `gold` rows. It ranks the query shapes where it beat the engines' vote in
+  training; on the frozen held-out Phase B run, the right page came first in
+  61.8% of final answers against 58.2%, with no shape lower. Every other query keeps the vote.
+  The weights are compiled in: no download, no runtime, microseconds per search.
+  `search.learned_rank = false` ranks every query by the vote.
+- **The top results carry more evidence.** The first three results keep up to 320 characters of
+  the sources' own text, the rest 180, sharing a 1,600-byte snippet envelope. Readable Unicode URL paths preserve
+  destinations and reserved escapes while reducing encoded URL overhead. Actual token use
+  is measured separately. Automatic keyless repair reads top-three stubs and a procedural result or
+  description promising instructions, with one independent publisher as a fallback. One procedural
+  page read can overlap the remaining index requests; only a retained final URL receives its
+  excerpt. All automatic reads use the remaining time inside a 2.2-second native-call
+  envelope, the three-page budget and the call’s physical-request allowance.
+  Page excerpts retain code line breaks, list actions and table column headers; source dates
+  stay attached to the evidence. Selection examines deeper page content before clipping the
+  reply, rather than stopping at the first 2,000 extracted bytes. Structured instructions can
+  replace keyword-heavy introductions while retaining the relevance floor and all query
+  constraints. Overlapping reads keep one source date.
+- **Search carries no model.** The `rerank` feature is gone: no cross-encoder, no 23 MB download
+  and no ONNX in the search path (`ort` stays for OCR alone). `search.rerank*` config keys are
+  accepted as deprecated no-ops for one release, and the envelope's `reranked` is always `false`.
+  The legacy `search.quality_prior` switch is also a deprecated no-op: historical host
+  quality no longer changes the evidence-ranked order.
+- **Operators are read once.** `intitle:`/`filetype:`/`site:` come from the query's operator parse
+  and never enter the text as terms — `intitle:"Attention Is All You Need" arxiv` returned nothing
+  because no page contains the word "intitle". A quoted span is one phrase, matched as a run of
+  words.
+
+### Added
+
+- **Stack Overflow answer text in one request.** A fixed native API filter returns question
+  records and nested answers together. Snippets quote an accepted answer when present, otherwise
+  a non-negative-scored answer; a question merely marked answered is not called accepted.
+  Successful JSON responses can publish backoff or quota exhaustion without losing their
+  current records. Code passes through the existing HTML extractor, and answer excerpts keep
+  their line breaks through merging. Canary requests honor the same origin waits.
+- **Wikipedia evidence from its own pages.** One structured request returns ranked
+  records, canonical article URLs and introductory text. API errors remain errors,
+  so a broken response is not presented as an empty search.
+- **Search confidence and cache age.** Answers carry high/medium/low retrieval confidence
+  from independent sources, agreement and query evidence. Merged answers are cached only at
+  high confidence; per-source caches retain judged answers with source-specific TTLs.
+- **A query that names its answer language is routed to it.** `React 中国語 ドキュメント` asks for
+  Chinese documentation even though the sentence is Japanese; a small script-bound language-name
+  signal (中国語/中文, 日本語, 한국어, русский, …) sets the locale ahead of the kana/hangul guess.
+  A Latin query that mentions a language as a topic keeps the Latin default.
+- **Reproducible comparisons and a release gate.** `bench/headtohead.py` compares equal
+  top-five evidence from DonSeTch, Exa fast, TinyFish and local JSON endpoints. Failed calls
+  stay in the denominator; `bench/release_gate.py` rejects missing or failing evidence. The
+  local-only gate enforces every local clause and records the peer clauses as not measured,
+  never as passed, when no keys or local peer exist.
+- **A name is answered by its documentation.** `itertools::izip`, `#[tokio::main]`,
+  `std::mem::take` and `serde_json::Value` ask the module index page of the crate that owns them
+  and read the item's own href — `izip` is a macro, `Value` a struct, `take` a function, and a
+  guessed URL is a 404 returned as an answer. One request, cached for a week.
+- **A package-named code query asks its own registry before the general code verticals.**
+  `rust reqwest http client` returns `docs.rs/reqwest` and its `Client` page instead of a
+  tutorial, because the registry vertical is scheduled ahead of MDN and GitHub rather than
+  behind them. The record carries the project's own documentation, homepage and source.
+- **`donsetch search --explain <query>`** prints why each result sits where it does: its score
+  and the features that moved it, each weight's share of the score, and whether those scores
+  reproduce the order the search returned (`--json` for the whole vector).
+- **A search bench that can fail.** `donsetch search-bench` runs a corpus over 14 shapes, half
+  held out, cold, against any build (`--bin`); each shape starts in its own process with
+  fresh answers and learning, while active source refusals survive (`--one-ledger` for one
+  process). `--replay` re-ranks saved
+  candidate pools offline and `--features-out` dumps them for `just rank-train`, which retrains
+  the ranker and writes the weights only when the held-out gate passes.
+
+### Fixed
+
+- A request for one result no longer reports an underfilled list when one result is returned.
+- Cold Google bootstrap and query costs are planned separately. Initial requests are reserved
+  per source, so optional retries cannot consume the pending hedge’s slot; unused reservations
+  return when a source finishes. Cached engine answers reserve no outgoing requests.
+- Rank-training validation learns feature scales from each training fold alone; validation
+  queries cannot influence that preprocessing. Repeated runs of one query cannot satisfy
+  the minimum training or validation corpus size.
+- GitHub routing classifies the original question before URL encoding. An inapplicable
+  first-party interface reserves no request slot. Overlapping page reads use only unreserved
+  search allowance.
+- Search counts and bounds actual HTTP exchanges, including redirects and default snippet
+  repair. Per-response totals include explicit evidence reads. Source waits keep
+  their full published duration, cover owned APIs, and survive cold benchmark groups.
+- Concurrent identical searches share the complete fresh answer, including page reads,
+  even when low confidence prevents caching. Cancelled calls release their shared state. Cached namespace results retain their owner and age; no-disk mode keeps search
+  learning in memory. Cached or differently scoped lists do not teach source independence.
+- Concurrent ledger saves preserve explicit refusal waits against late successes, refill
+  pacing balances before merging and discard expired origin records.
+- Evidence matching shares the query compiler’s operators and CJK handling; news detection
+  recognizes Russian, Japanese and Korean news markers. Chinese and Japanese sentence
+  endings split excerpts correctly, and words beyond the displayed cut cannot improve its score.
+  Benchmark help prints its usage.
+- PDF filters retain dotted numeric identifiers as unknown formats; canonical merging
+  preserves a matching format URL actually returned by a source, including extensionless arXiv PDFs.
+- URL deduplication preserves path case and non-default ports. Yahoo fallback containers
+  no longer duplicate results, and native Google results use the same zero-based ranks.
+- The Yahoo search fallback no longer treats the page's own navigation as results. A restyled
+  Yahoo page that yields fewer than three parsed records used to hand the generic shape reader
+  its menu (`Gift ideas`, `My portfolio`, `College football`); the reader rejects
+  `nav`/`footer`/`role=navigation|banner|contentinfo`/hidden/inert/aria-hidden subtrees, and six
+  bench rows carry the furniture as `must_not`.
+- Thin result lists and unmeasured source names do not cancel the reserved hedge for another
+  independent answer. Early agreement uses the same measured independence rule as confidence.
+- Preserve pending search requests between wait marks instead of starting duplicates;
+  share pacing between scoped queries and sibling endpoints, and honor 403/429 refusals.
+- Quoted phrases match whole words across punctuation and URL separators. Phrase exclusions
+  include the final word’s simple English plural without arbitrary prefix matches. Title
+  constraints use the same phrase boundaries, retaining literal code punctuation.
+- Enforce URL/title constraints before consensus, preserve quoted exclusions and word
+  boundaries, and keep web operators out of first-party API requests. Page repairs and
+  featured answers enforce the query constraints too.
+- Preserve code-identifier syntax in cache keys; age persisted egress cooldowns across
+  restarts; calculate the calendar year correctly outside January and February.
+- **An engine's answer is judged by the lane veto.** The encyclopedia/video and bare-front-door
+  vetoes were never called, so a dictionary page could answer `select!`.
+- **An operator query merges deeper** (40 candidates, not 12), so a title or type filter has
+  something to keep after it runs.
+
+## [5.2.1] - 2026-11-10
+
+Search that answers on the first call, an EC2 instance price list, and a scorecard that
+measures the identities that actually ship.
+
+### Added
+
+- **The EC2 on-demand instance list.** `aws.amazon.com/ec2/pricing/on-demand/` fills
+  every template it carries, but its instance grid is a separate app in an iframe that
+  builds its table at run time; a reader without scripts saw no instance price at all.
+  The grid's own price file is read and its rows are placed beside the widget: instance
+  name and On-Demand hourly rate for the app's default selection (Linux, US East (Ohio)),
+  with the publication date, 1,228 instances. Ask for a larger `max_chars` to read past
+  the default projection of a long page.
+- **`donsetch-core scorecard`.** Every browser identity's live wire — JA4, peetprint, the
+  Akamai HTTP/2 fingerprint and the user agent — is measured against
+  `core/scorecard-baseline.json`, so an identity that rots is caught instead of claimed;
+  `--record` rewrites the baseline deliberately. The weekly stealth workflow now runs it
+  and reads the persona's Chrome version for its drift alarm.
+- **Search results say how they stand.** The search envelope carries `filled`,
+  `underfilled`, `degraded` and `answered_sources`, with a `next_action` when the list is
+  empty, thin, or confirmed by a single source, so a caller does not have to read the
+  census to know whether to retry.
+
+### Fixed
+
+- **A search answers on the first call.** A lane whose own pace (a token bucket) is
+  waiting is now waited out and asked instead of being skipped as if it were walled, the
+  fan-out keeps three lanes even under stress, and a call with nothing yet gives the
+  lanes it cut one more ask inside its budget. Back-to-back searches no longer degrade to
+  two lanes and an empty answer.
+- **A source is judged by what it answered, not by where the caller runs.** Google, DDG
+  and Yahoo were asked without a locale when a query named none, so Bing answered this
+  egress's own market — a Nepali result page for an English query — and the items were
+  scored off-query against the source. The default market is now stated (en-US).
+- **Bing's wire answers when its layout page does not.** When the layout page wears a
+  challenge, Bing's own RSS interface is asked once before the lane is reported walled.
+- **A wall is named.** A 2xx that is not content reports what it is (`blocked:challenge`,
+  `blocked:login`, `blocked:paywall`) instead of `blocked:200`, and a source that keeps
+  answering with a captcha no longer holds a roster slot (mojeek, HTTP 200 captcha page).
+- **A deleted Stack Exchange question is not a wall.** The API's own `not_found` is
+  reported as a missing item rather than falling through to the page's Cloudflare wall.
+- **A reCAPTCHA is an interaction wall, not a login gate.** A page whose copy says "sign
+  in" and which carries a human-verification widget (federalregister.gov) no longer reads
+  as an auth gate.
+- **An inline script has a parent.** `document.currentScript.parentNode` is the element
+  the script tag hangs from, as a browser's is, so an inline integration (GTM) can place
+  its own element.
+
+## [5.2.0] - 2026-11-09
+
+Local search that checks every result against the question, answers package names
+from the registry that owns them and news from dated sources; AWS instance price
+tables in every language aws.amazon.com serves; and a Windows Chrome identity
+measured against Chrome on Windows.
+
+### Added
+
+- **Every result must answer the query it came from.** A candidate is judged
+  against the query that fetched it: the scope it asked for, its weighted terms
+  (with two-character runs for Chinese and Japanese text), the date window, and
+  whether the address is a real page. A source is judged by what its own results
+  earned. Every returned URL is the publisher's own: tracking parameters and
+  fragments are stripped, and a redirect wrapper (Google's `/url?q=`, DDG's
+  `uddg=`, Bing's `apiclick`, Yahoo's `/RU=`) is decoded to its target.
+- **A package name is answered by the registry that owns it.** A query that
+  names its ecosystem (`rust tokio`, `npm react`, `pip scikit-learn`,
+  `cargo serde_json`) asks that one registry and nothing else: one to three
+  requests, exact records. A bare name asks crates.io, npm and PyPI together and
+  is settled only when all three have answered; a rate limit or a timeout counts
+  as "unknown", never as "no". A record answers a bare name, or a language word
+  plus a name ("rust ownership"), only when the package is widely used (about
+  100k crate downloads, or 5k npm downloads a week); otherwise the query goes to
+  the ordinary search. The answer carries the project's documentation, homepage
+  and repository from the record itself.
+- **News is dated and inside the query's window.** A news query, or any query
+  with a window ("this week", "today", "since Monday"), reads three news lanes
+  beside the general search: Bing News, eleven publisher feeds read with
+  conditional requests (a warm cache costs nothing), and GDELT. Every item is
+  dated and falls inside the window. The Google News lane is gone: every link it
+  returned was a redirect.
+- **A query's script picks its market.** Japanese, Korean, Russian and other
+  scripts send their locale to every source that accepts one and to Wikipedia's
+  own edition, so a Korean query gets Korean results. Han characters alone are
+  not guessed into a market.
+- **A source that failed once does not fail ten times.** One standing per
+  source and lane, in a locked file every process shares: a request budget,
+  the source's own `Retry-After`, and a rest after a refusal (a captcha, a 403)
+  or after a second transient failure. A search spends at most six requests,
+  chosen so the answer is the last thing cut, and every lane it did not ask is
+  reported as not asked, never as a failure.
+- **Each source reports what happened in two words.** The search meta part's
+  `sources[]` gains `state` (answered, empty, off, failed, late, rested, not
+  asked) beside `status`, which stays the raw outcome it was in 5.1.2 (`ok`,
+  `403`, `captcha`, and now also `late`, `rested`, `not-asked`). The plain
+  footer counts resting and unasked sources instead of listing them.
+- **AWS instance price tables.** An aws.amazon.com pricing page's instance
+  tables (RDS, ElastiCache, DocumentDB, SageMaker, OpenSearch, MemoryDB, Neptune,
+  EC2's data transfer) are templates its own script fills with one row per
+  instance type. The fetch now fills them the same way: the records of the sets
+  the page names, joined on the instance type where the page joins them, sorted
+  in the page's order. Measured live: RDS MySQL 726 rows in about 2 s,
+  SageMaker 2,646 rows from 22 price files in 6.6 s.
+- **AWS pricing pages in every language aws.amazon.com serves.** A page in any
+  of its fourteen languages is written as that page writes it: `0,017 USD` on
+  the German page, `USD 0.016` on the Japanese one, with its labels translated
+  through the page's own dictionaries.
+
+### Changed
+
+- **The Windows Chrome identity is Chrome 156, measured on Windows.**
+  `chrome-win` printed Chrome 149. Google Chrome 156 on Windows, captured on its
+  first request, has exactly the identity's TLS fingerprint (JA4, peetprint),
+  HTTP/2 fingerprint and header order; only the user agent, the client-hint
+  brands and the `accept` list were older. `chrome-win` now sends that browser's
+  own strings, and measured again, every layer and every header value matches.
+  `chrome-android` is unchanged: Chromium 156 and 157 on Android send a TLS
+  extension that no available profile sends, so no current Android browser
+  matches that identity's wire, and it is not relabelled as one.
+- **"Nothing found" is an answer.** A search whose sources all answered with
+  nothing returns an empty success with the census, not `ok: false`.
+- **Search waits for stragglers 600 ms past the point where sources agree**, not
+  to the hard deadline. `--max-results` is held to 1–12. The instant-answer
+  block is off by default; when asked for, its link passes the same checks.
+- **Measured on all 109 bench rows, live:** hit@1 0.73, hit@3 0.94, hit@5 0.97,
+  MRR 0.833, p50 1.05 s, p95 1.91 s; median 3 requests per search (at most 6);
+  0 redirect links, 0 undated or out-of-window news items, and no
+  foreign-language result in the top three of the Japanese, Korean and Russian
+  rows. News is the weakest shape: the right story is in the top three every
+  time, first 45% of the time.
+
+### Fixed
+
+- **A pasted URL searches its own site.** A query that is a URL becomes a
+  search of that site for its path's words; emoji are dropped when words
+  remain; "rust" next to cast iron or "python" next to a snake is not a code
+  query.
+- **Snippets read as written.** Engines bold the query's words; joining the
+  bold runs with spaces printed "select ! macro" and "proxy _ pass".
+- **DuckDuckGo's bot check is a wall, not an empty answer.** It answers a
+  suspected bot with an HTTP 200 anomaly page, which read as "empty-parse", a
+  fault of the parser. It is now `captcha`, and the lane rests instead of being
+  asked again.
+- **A source's state follows its most informative attempt.** A source asked,
+  skipped and asked again could read "not asked" after it had answered.
+- **An accordion's sections keep their tables.** A list item holding a heading
+  and a table (the AWS pricing pages' sections) was flattened into one line of
+  text; it is now read as a section with its table.
+- **A wall no vendor names is not called a captcha.** A site that refuses every
+  client (Microsoft Teams' "unsupported browser" page) was reported as
+  "protected by Generic" with advice about captchas. The message now says the
+  site does not serve its content to this client.
+
+## [5.1.2] - 2026-11-09
+
+Local search that ranks by agreement and answers from first-party records, price
+tables on AWS pricing pages that are tables again, and a Chrome identity that
+prints the version it really is.
+
+### Added
+
+- **Papers and packages are asked at their own front door.** A query that reads as
+  a paper ("... paper", "arxiv ...") asks OpenAlex and arXiv, plus Europe PMC when
+  it is biomedical; one that reads as a library asks crates.io and npm. Each is
+  read through its published interface, so an answer is a record, not a scraped
+  page, and a result's title has to cover what was asked before it ranks. A
+  source's published rate limit (Stack Exchange's daily quota) rests it for the
+  time it states (`rate-limited:3600` in the census); that is not a fault and does
+  not change its trust. A bare paper title still goes through the general sources,
+  which rank it well.
+- **Results carry the sentence that answers.** Each result's snippet is the
+  best-covering window across every source's snippet, cut at a sentence and never
+  padded; `read: N` (at most 3) replaces it with the best-covering passage of the
+  page itself, fetched for the occasion. Lexical, no model. On the recorded gold
+  traces a snippet now covers 0.69 of the query's words (0.64 before) and ends at a
+  sentence 69% of the time (19% before), in 145 characters instead of 168.
+- **Source health you can read.** `donsetch search --sources` shows each source's
+  standing (verified, suspect, benched until when), trust, independence family and
+  last canary. `donsetch search --doctor` asks eight canary queries whose right
+  answer is a first-party record ("attention is all you need", "rust tokio crate",
+  and six more) and judges every source against them, so a source that decays is
+  benched within three calls and one that recovers returns without anyone
+  noticing. A source is convicted only by a live answer: a cached one proves
+  nothing and is never read as a failure.
+- **AWS pricing pages come out as price tables.** An `aws.amazon.com` pricing page
+  holds templates (`{priceOf!lambda/lambda!Lambda!Duration!Tier2}`), not prices;
+  its own script fills them from a public price file. The fetch now reads that
+  file the way the script does (same token grammar, exact decimal arithmetic, the
+  region the page shows by default) and puts the filled tables in the page.
+  Witnessed on Lambda, S3, SQS, EKS and DynamoDB: S3 Standard reads $0.023,
+  $0.022 and $0.021 per GB, SQS $0.40 per million requests, EKS $0.10 per cluster
+  hour, each as AWS publishes it. A row whose price is not published for the
+  region is dropped, as the page drops it. Tables of one row per instance type
+  (RDS, EC2 instances), other partitions and non-English locales are left as
+  served, and so is any table whose price file did not arrive in time.
+
+### Changed
+
+- **Ranking is by measured agreement, not by text match.** Results are fused by
+  reciprocal rank per *independent* family of sources (which sources return the
+  same pages is measured, not declared), and the merge is deterministic. The text
+  match, trust prior and authority multiplier that used to reorder the answer are
+  gone. On the 44-row gold set, live and paced: hit@1 0.68, hit@3 0.86,
+  hit@5 0.89, p50 0.99 s, p95 2.30 s (5.1.1 scored hit@1 0.25 and hit@3 0.47 on
+  the 40 rows the set had then; it grew to 44 while this was built, and it is the
+  set the ranking was tuned on). On 50 held-out rows it was not tuned on: hit@1 0.76, hit@3 0.90, hit@5 0.96. The weakest shape is
+  general web questions (hit@1 0.33 on six rows).
+- **The Linux Chrome identity sends Chrome 156, not 149.** Measured against
+  Chromium 156 on the same host, its TLS and HTTP/2 fingerprints, header order and
+  every header value except the headless token are identical to the real
+  browser's; only the version it printed was old, and it now sends the reference
+  browser's own. `chrome-win` and `chrome-android` still print their profile's 149:
+  no reference browser of those platforms was available to measure them against,
+  so they are not relabelled.
+
+- **Search answers in about a second, not five.** The fan-out runs under one
+  budget: a soft mark that ends the wait once independent sources already agree,
+  and a hard mark that always ends it. A source still running at the mark is
+  reported `late` and cancelled, never waited on. Measured against the previous
+  build on the same 40 queries: p50 3.4 s → 1.2 s, p95 9.0 s → 2.7 s, with the
+  answer page in the top three unchanged.
+- **The unbounded retry wave is gone.** A thin merge (fewer than three sources or
+  fifteen items) gets exactly one second ask, through a different lane, inside the
+  same budget. Recovery across calls is the learned state's job.
+- **Two per-search costs are opt-in.** Result enrichment fetched five pages on
+  every search; it is now `search.enrich`, off by default. The cross-encoder moved
+  no metric on two paired 40-query runs while costing 7–12 CPU-seconds per search,
+  so it is `search.rerank`, off by default.
+- **No source can inflate a snippet.** Feed descriptions arrive as whole articles;
+  the merge now bounds every snippet, because the cross-encoder's batch is padded
+  to its longest pair — one 10 KB description turned a 40 ms re-rank into 40
+  CPU-seconds.
+
+- **Search reports what answered, and refuses what did not.** Every source's
+  answer is classified before it can influence ranking: `content`, `thin`,
+  `off-query` (a 200 carrying a result list that never mentions the query — a
+  bot-page wearing a success shape), `empty`, or a request-level failure
+  (`403`, `timeout`). Only real answers earn rank mass or health credit.
+  Measured on this network: one general source answered 38 of 40 queries with
+  ten items, and 24 of those answers engaged no query term at all, which a
+  status-code health model read as 95% healthy.
+- **The `weak` flag is gone, and so is the `degraded: N/M` line.** One census
+  line replaces both: `sources: bing 10 · ddg 10 · brave 19 · mojeek — 403`.
+  The result's `[meta]` part carries `sources: [{id, items, status}]`; the `weak` and
+  `failed_engines` fields are removed.
+- **A source that stops answering stops holding a slot.** A source at the trust
+  floor benches for ten minutes, then is probed once; a failure re-benches it
+  and a success returns it to the roster. `google` and `mojeek` were failing on
+  every search here, spending a third of the fan-out on nothing.
+- **Result extraction falls back to the document's shape** when a source's known
+  selectors find fewer than three results, so a restyle costs results instead of
+  the source. bing's HTML answer also falls back to its RSS interface (the same
+  index, 5 KB, no parser) when the page answer does not credit the source.
+
+### Fixed
+
+- **Tabbed pages kept their tables.** A tab's whole content, tables and headings
+  included, sits in an `<li role="tabpanel">`; read as a list item it flattened
+  into one line of running text. A list of tab panels is now read as the sections
+  it is.
+- **A figure's labels no longer enter a PDF's outline.** A caption or a row of
+  labels set large and bold used to be promoted to a heading. A line now counts as
+  a heading only when its typeface or its size also introduces running text at
+  least twice in the document; a figure's labels introduce only more labels. The
+  price is stated: a real heading set in a face and size used nowhere else, after
+  the first page and followed by a table or a list, reads as a paragraph (no text
+  is lost). Checked on all eight PDFs of the corpus.
+
+## [5.1.1] - 2026-11-08
+
+A release that takes minutes of waiting instead of hours, and an updater that no
+longer crawls.
+
+### Fixed
+
+- **"Unsupported Browser" pages are reported as walls, not content.** A page that
+  only tells the client its browser is not served (Microsoft Teams was the witness)
+  used to come back as a successful read. It is now classified as an identity wall,
+  and a page made only of scripts is classified as an empty shell instead of an
+  incomplete document, because script and style text no longer counts as page text.
+- **PDF headings.** A row of figure or diagram labels (very short words, or words
+  separated by wide gaps) is no longer promoted to a heading.
+- **`donsetch update` no longer crawls on a throttled route.** The download watches
+  its own speed; a route that stays slow is abandoned and the next route (GitHub
+  release URL, GitHub API asset, configured proxies) continues from the bytes
+  already received, with SHA-256 verified at the end. A server that ignores resume
+  requests restarts cleanly instead of appending.
+
+### Changed
+
+- **One pipeline from push to npm.** A push to `master` whose version has no tag is
+  a release: one workflow tests on Linux, macOS and Windows, builds and gates the
+  five binaries in parallel, tags the tested commit, publishes the GitHub release
+  from those same gated binaries and publishes npm. Nothing is rebuilt between
+  "tested" and "shipped". `just ship <version>` is a single command that bumps the
+  manifests and pushes.
+- **Smaller, faster builds.** Three Cargo profiles remain (`fast` for the edit loop
+  and every CI test lane, `dist-thin` for shipped binaries, `release` for local
+  use); the `ci` and `dist` profiles are gone. Payload checks live in one script,
+  `scripts/gates.sh`, used by CI and `just gates`.
+- **A test budget with a ratchet.** The budget guard reports the slowest five tests,
+  warns when the ceilings carry unused slack, and `just ratchet` fails when a
+  ceiling could be lowered, so the suite cannot quietly grow.
+
+## [5.1.0] - 2026-11-08
+
+The repository is one structure: the product is `src/`, the fetch core is
+`core/` (crate `donsetch-core`), and the private design set is `design/`.
+v4-era material has left the checkout.
+
+### Changed
+
+- **One structure.** `v5core/` is now `core/` and the crate is `donsetch-core`;
+  the product's fetch module is `src/fetch/core.rs`; the private docs are
+  `design/brief.md` and `design/mechanism.md`. CI, `Justfile`, `guard.sh` and every
+  document follow. Frozen v4 evidence (Persona Engine, doncore, proof, the v4
+  design notes) moved out of the repository to `~/Projects/donsetch-evidence/`.
+- **A faster development and release loop.** The `fast`/`ci`/`dist` profile split,
+  a default suite of ~2,000 tests with a budget guard, and `just ship <version>`
+  (CI gate through npm) are the workflow from here on. Contributor detail is in
+  `CONTRIBUTING.md`.
+- **A major update asks first.** `donsetch update` now prints what a major version
+  changes and refuses to install one without confirmation; an unattended run needs
+  `--yes`. The text names the v5 fetch-engine change when the jump is 4.x → 5.x.
+  A v4 install that already updated in place sees a one-time notice on its first
+  interactive run, on stderr only.
+
+### Removed
+
+- **`donsetch login` and the session vault.** The vault was written and never spent:
+  v5 keeps its own per-(host, identity) jars, the tier-1 echo that used to bridge
+  them had no caller, and `web_screenshot` uses a throwaway profile. A login wall
+  stays a declared `wall_state`; authenticated browsing belongs to a browser driver
+  (bladebro). Removed with it: `src/auth.rs`, the `--import`/`--logout`/`--status`
+  paths, `auth-state.json`, the vault fields in `ghost-state.json`, the `reqwest`
+  login probe, and the headful browser path.
+- **The `state.cookie_vault` knob and `DONSETCH_NO_COOKIE_VAULT`**, which gated that
+  vault and nothing else.
+
+## [5.0.0] - 2026-11-08
+
+The stable release of v5: one fetch path (`v5core`: carried identity and state,
+the site's own interfaces, and a V8 engine for challenge programs only, with no
+browser in the path). The betas below describe that change; this release adds
+the fixes and the hardening found since.
+
+### Changed
+
+- **`links: true` keeps the real link addresses.** `[text](https://...)`, to
+  cite a source, check where a link goes or follow it. Short handles are still
+  there as `links: "handles"` (`--links=handles`), about half the tokens of the
+  address; a handle passed as `url` follows it. Off stays the default: link
+  text only. Callers that relied on `true` giving handles should send
+  `"handles"`.
+- **Content is judged by the document's substance, not its size.** A page is
+  content when its main region holds prose, a listing, a table or code; an
+  empty app shell, a sign-in gate, a loading screen or a notice is called what
+  it is, whatever its length. A thin JavaScript shell is no longer reported as
+  content, and a short real page (a card grid, a page-wide header holding the
+  article) is no longer called a shell. Text recovered from a page's app state is judged
+  the same way.
+
+### Added
+
+- **SiteGround's proof-of-work challenge is answered natively.** The page's
+  own work is solved in process and the origin accepts the answer; no browser.
+- **NCBI's proof of work is answered natively.** PubMed (and NCBI's other
+  hosts) answer a new client with an HTTP 203 page whose program hashes for a
+  nonce and posts it to `/_pow/solve`; v5 states the same work in code, posts
+  the answer as the page's own request, and reads the article with the
+  clearance it earns. PubMed articles were reported as an empty app frame.
+- **`focus` and `must_contain` find a figure in the page's spelling.** "15M"
+  finds "EUR 15 000 000", "7.5M" finds "EUR 7 500 000", "2B" finds "2 billion"
+  and "15k" finds "15,000". A capital magnitude that is never a unit (K, M, B,
+  and k) counts without a currency; `15m` (metres), `5b` (bits) and `3T`
+  (tesla) are matched as written. Focus ranks the passage that states the
+  figure first and names a figure absent only when the page never states it.
+
+- **Every Stack Exchange site reads through the public API.** Questions on
+  Super User, Server Fault, Ask Ubuntu, MathOverflow, the `*.stackexchange.com`
+  sites, the meta sites and the localized Stack Overflows come back with their
+  answers and comments, as Stack Overflow's already did, instead of meeting
+  the Cloudflare wall in front of the page.
+
+- **YouTube videos read as their card.** A watch, Shorts, live or `youtu.be`
+  URL gives the title, channel, date, length, views, category, chapters and
+  the full description, links included, from the data the page carries for
+  its own player. It came back as player component names and interface
+  strings, with the description dropped for its links.
+
+### Fixed
+
+- **Links.** `--links=handles` on the command line sent `true` and returned
+  addresses; it returns handles now. A Wikipedia article carried link markup
+  with links off; it is text only now (GitHub, Stack Exchange and reddit
+  threads keep their links, where a link is often the content). Card grids
+  link their headlines, and an empty anchor renders nothing instead of
+  `[](url)`.
+- **Sections and tables.** Tables inside tab panels and inside indenting
+  blockquotes are kept, cells stay under their headers across `rowspan` and
+  `colspan`, and tables, code and quotes wrapped in `<figure>` are kept. The
+  outline indents headings by nesting, not by level number, and a linked
+  heading is listed by its words.
+- **GitHub.** Issue, pull request and release bodies keep their paragraphs,
+  lists and code blocks (an issue's reproduction came back as one line), with
+  their headings nested under the thread or release; release notes are clipped
+  between blocks, never inside a code fence. Pull request pages render as
+  threads again, with their state (open, closed, merged), instead of the
+  generic page and its UI chrome.
+- **Paging.** With no paragraph break near the cut, a page ended mid-row or
+  inside a link address; it now ends on a line or a word outside any link, and
+  the next page resumes exactly there.
+- **Focus.** A query word on the page in another form (an inflection the
+  stemmer does not know, `-ies` plurals) is no longer called absent.
+- **Reading.** A hover definition or glossary popup is not read into its
+  sentence; a badge is not glued to the word after it; bold that leaked into
+  text stays bold; bare numeric and letter superscripts are kept; a relative
+  `<base href>` is resolved against the page; text and feeds decode by the
+  charset they declare.
+- **A page refusing the browser is a notice.** Slack's "Please change browsers"
+  and Teams' "Your browser version isn't supported" were reported as content
+  because the apology and the list of browsers under the headline read as
+  prose. A headline that refuses the reader's browser now makes what stands
+  under it the notice; a page about supported browsers, or an article with
+  sections under such a headline, stays content. An age gate is the same
+  notice: a headline that is only the ask ("Please tell us: When were you
+  born?", "Are you of legal drinking age?") makes heineken.com a notice
+  quoting it, while "Are you over 50? Here's what to know" heads an article.
+  A headline that is a bot check or an access refusal ("Verifying your
+  browser" on OpenReview, "Request Access" on the Federal Register, "Just a
+  moment...") is not content either, and a heading straight under such a
+  headline is its subtitle, not a section.
+  A page whose only text is a Korean statutory business footer is not content
+  either.
+- **Missing pages.** A page with no `h1` that leads with a "404" or "Page not
+  found" `h2` is reported as not found (Medium's missing post came back as the
+  app's membership plans), and the embedded-data rescue skips the app's own
+  settings in the page state (`config`, feature flags, experiments,
+  environment, analytics, translations) and long identifier names
+  (`expandableMetadataRenderer`, `engagement-panel-comments-section`).
+- **Page chrome is not read as the page.** When a page's visible text is thin,
+  the rescue that reads its embedded app data took any JSON script: a job
+  site's homepage came back as its navigation bar's prompt strings. A JSON
+  script whose id names chrome (navigation, header, footer, banners, sign-up
+  prompts, configuration, flags, analytics, translations, bundler chunks) is
+  left out, so the page's own text is read instead.
+- **`since_last`** compares pages by their words, so a read with links and one
+  without are the same page.
+- **Slow transfers.** A body still arriving is bounded by the caller's deadline,
+  not the per-request ceiling, and a transfer cut by the deadline says how far
+  it got and that a larger `deadline_ms` (up to 600000) lets it finish.
+- **A site's interface answers only the page asked for.** A missing or walled
+  New York Times or WSJ article, a Stack Exchange question and a 4chan thread
+  were answered with the front page's feed or listing; they are now read as
+  their own document, and a wall or a 404 there is reported as such. Fronts,
+  sections, question listings and board pages still use the feed, and a Stack
+  Exchange tag page (`/questions/tagged/c%2B%2B+async`) lists that tag's
+  questions instead of the site's newest. A front's feed whose newest story is
+  over 30 days old has been abandoned (WSJ's stopped in January 2025) and
+  answers nothing, so the front is read as its own document.
+- **Walls.** A wall heading no longer overrides a substantive page.
+- **Proxy.** v5 reads no proxy environment of its own; a proxy URL the engine
+  cannot read fails the request instead of going direct; credentials with
+  reserved characters are encoded; a proxied read leaves the target's name to
+  the proxy.
+- **Search.** Persisted cache entries and quarantines age by wall clock;
+  exclusions, phrases, `#` and `OR` stay apart in the cache key; `site:` honours
+  a path or scheme.
+- **Crawl.** Sitemaps that start with a BOM are read and an empty one is not
+  complete; `robots.txt` `*` rules apply in multi-agent groups; a crawl cut by
+  `max_depth` stops `DepthLimit`; a `ThrottledOut` stop keeps the URL it popped
+  for resume; locale dedup keys on the URL; a crawl that asks for progress is
+  answered when it ends, and a cancelled one sends no more progress and stores
+  no resume token.
+- **PDF.** Pages are rendered for OCR one at a time and only when OCR can run;
+  the OCR'd page is found by its index; the outline walk stops at a bookmark
+  cycle; furniture removal keeps titles and body lines; notes are kept when an
+  untitled document yields no blocks.
+- **Screenshot and browser.** `web_screenshot` guards the page's redirects and
+  subresources again, and a browser that dies at start is reported at once with
+  its stderr.
+- **Runtime.** ONNX loads the runtime's libstdc++ and a bad load fails at once
+  instead of waiting 15 s; the HTTP MCP server stops with a `GET /mcp` stream
+  open; npm downloads ride the `HTTPS_PROXY` tunnel with its credentials;
+  `donsetch version` and `status` give the same update verdict `update` acts
+  on.
+
+## [5.0.0-beta.3] - 2026-11-07
+
+### Fixed
+
+- **Vendor priors learn again.** A wall that was passed never taught the vendor
+  which identity got through: the success was recorded before the wall's vendor
+  was known, so the prior stayed empty (seen live on Product Hunt, which okhttp
+  passes cold). The passing identity is now credited when a walled origin first
+  answers with content, and a wall decays a vendor's prior for the identity it
+  stopped instead of leaving it untouched.
+- **A new host starts from its site.** A host with no scores of its own orders
+  identities from a sibling host on the same site (`www.` and `api.` of one
+  domain) before falling back to the global order.
+- **The caller's `deadline_ms` bounds the whole encounter.** The budget was
+  applied to the document fetch only; challenge rounds and retries could run
+  past it. The fetch now gets the caller's remaining time, and every wait in the
+  encounter (attempt spacing, a `Retry-After`, Akamai's verify delay) is
+  cancel-aware and fits the deadline. A `Retry-After` past one hour is ignored.
+  A deadline under about 1.6 s no longer fails before sending anything: the
+  first request goes out with whatever time is left (Wikipedia now answers
+  inside `deadline_ms: 600`). A slow body no longer runs past its budget: the
+  HTTP client started the timeout again when headers arrived, so a page whose
+  headers took 0.6 s could take 3.6 s on a 3 s budget; the whole exchange is
+  bounded now.
+- **Akamai's bm-verify hand-off follows the page as served.** The refresh target
+  is read in any quoting and with HTML entities, resolved against the page,
+  kept on the same host, and its cookies are kept for the next request.
+- **An exhausted fetch reports the last URL it reached**, not the one asked.
+- **Learning is cheaper and still merges.** Carried state shares unchanged
+  origins and jars between workers instead of copying them, and a save skips
+  re-reading the state file when no other process wrote it. At the 4096-origin
+  cap, the cost a learning fetch pays fell from about 60 ms to about 24 ms.
+- **`must_contain` matches amounts in the page's own notation.** `$1.5bn`
+  matches `US$1,500 million` and `1.5 billion dollars`, `£3k` matches `£3,000`,
+  `12000` matches `12 000`, and `15%` matches `15 percent`; decimal commas and
+  dot thousands are read. A number matches only whole: `15%` does not match
+  `115%` or `1.5%`, and `$1.5bn` does not match `$1.6 billion`.
+- **Private CAs.** `[tls] cert_file` and `cert_dir` add PEM roots to the fetch
+  path's trust store; a bundle that does not parse is reported and left out.
+
+### Removed
+
+- The shadow asset fetch and its counters (`shadowed_assets_total`). v5 makes one
+  request per read; `fetch.shadow_fetch`, `shadow_deadline_ms`, `h3` and
+  `alt_svc` are still accepted so older configs load, and have no effect.
+- Dead code paths in the challenge engine (an unused page hand-back) and the PDF
+  reader.
+
+## [5.0.0-beta.2] - 2026-11-07
+
+### Fixed
+
+- **Linux ARM64 starts, and ships again.** The beta.1 product binary died before
+  `main` on aarch64. PDFium's and libc++'s objects use CREL (compact
+  relocation) sections; GNU ld before 2.44 and any lld before LLVM 20 skip them
+  without an error, so their relocations stay unapplied and one constructor
+  slot in `.init_array` is null (`SIGSEGV` at address 0 in `call_init`).
+  Measured on real arm64 hardware: Ubuntu's lld 18 applied one of six
+  `.init_array` relocations and the binary crashed; the Rust toolchain's own
+  `rust-lld` (LLVM 22.1.8) started it and passed the suite. `build.rs` now links
+  with the toolchain's `rust-lld`, or an `ld.lld` of LLVM 20 or later on `PATH`,
+  and warns when neither exists; the system lld is no longer installed or
+  needed, and a build must not force an older one through `RUSTFLAGS`. CI builds
+  the shipped arm64 shape on an arm64 runner and gates on the binary starting.
+  The `donsetch-linux-arm64` asset is core-only (fetch, search, crawl, PDF): the
+  aarch64 ONNX Runtime deadlocks in its loader, so OCR and rerank stay off there.
+- **Windows reads a browser's version from the file.** `chrome.exe --version`
+  never exits (a GUI subsystem binary), so every process spent the whole probe
+  timeout asking. The version now comes from the executable's own version
+  resource (a pure-Rust PE reader), and a launch remains only as the fallback
+  for a file without one. On the Windows runner the seconds that beta.1 listed as
+  first-fetch setup are gone: a version-reporting CLI test fell from 12.3 s to
+  0.09 s and the crawl governor's lane-health tests from 6-8 s to 0.14 s. What
+  is left on that platform is the OS itself: refusing a loopback connection
+  takes about 2.2 s there, which is what the two lane tests that dial a closed
+  port still pay.
+- **A challenge program's timer errors say where they came from.** An exception
+  thrown from a timer callback is logged with its stack.
+- **`section` and `focus` keep tables.** A small table of figures (a pricing or
+  results grid) was dropped as page furniture; it is kept now, and only a tiny
+  table of links is still removed. Series sidebars and navboxes on wiki pages no
+  longer count as article content. `focus` ranks passages with synonyms, boosts
+  passages that carry figures when the question asks for them, completes a table
+  it matched into whole rows, and says when only weaker matches exist instead of
+  returning a confident-looking excerpt. `section` accepts a `§sN` id as printed
+  in `toc`.
+- **`offset` past the end says so.** It returns `end_of_document` rather than a
+  short body labelled partial, and a continuation chunk no longer repeats the
+  title and canonical URL.
+- **`links` can return URLs.** `links: "urls"` resolves every link handle to its
+  address in the text (`links: true` still gives handles). On the CLI,
+  `--links=urls`.
+- **`since_last` works on pages read without the block extractor.** A page
+  served through the text fallback, a feed or a data rescue had no fingerprint,
+  so every `since_last` read answered `no_baseline` at full price (seen on a news
+  front page). Those reads are now fingerprinted from their text. An unchanged
+  page collapses to a short change report with `read_status: "change_report"`
+  and no `next_offset`.
+
+## [5.0.0-beta.1] - 2026-11-07
+
+### Known limitations in this beta
+
+- **No linux-arm64 asset.** The product binary that links the v5 core stops
+  before `main` on aarch64: an ELF constructor is called through a null
+  `.init_array` entry (`call_init`, address 0). The core's own suite passes there
+  (182/182) and CI now captures the fault on real arm64 hardware on every push.
+  This beta ships x86_64 Linux, macOS arm64 and x64, and Windows x64; 4.10.5
+  remains installable on arm64.
+- **Windows pays its setup on the first fetch of a process.** Measured on a CI
+  runner: one proxied request took 2.5 s and a crawl's first read 9.0 s, where a
+  Linux process pays tens of milliseconds. The lane accounting and wall
+  classification this used to leave unverified are covered by the suite on
+  Windows now; why that setup costs seconds there is open.
+
+### Changed
+
+- **v5core is the only fetch engine.** Every document and one-shot read goes
+  through its session. The doncore crate, the browser fetch lane, the
+  cookie-vault replay into fetch and the per-domain route and warm state they
+  fed are removed. Bot walls are v5core's call: a page it verified as content
+  is never relabelled a challenge by passive vendor markers. A cached read
+  inside a declared lifetime is served only after one checked read found the
+  page unchanged. Responses that vary on Referer, Sec-Fetch-Site or Origin
+  are cached per navigation. A fetch the caller stops waiting for is
+  cancelled, and a proxy that refuses credentials reports its 407.
+- **Breaking:** `web_fetch` no longer sends sessions stored by
+  `donsetch login`. A page behind a login is a declared auth wall; session
+  support for fetch is a future feature. The `DONSETCH_V5` switch is gone.
+- **Breaking: `web_fetch` options are rebuilt around views of the whole
+  page.** Every view works on every source (HTML, PDF, site adapters, feeds,
+  text), reads the full document (up to 8 MiB) and returns only the view:
+  - `must_contain` takes one term or up to 8. Each term is a phrase
+    (case-insensitive, tolerant of markdown markup, quote and dash variants)
+    or a `/regex/`. Each term gets a count, the sections (`sN`) it occurs in
+    and excerpts; a phrase whose words all occur but not together says
+    where. The verdict is match, partial, no_match, or unverified when part
+    of the page was not read. With `section`, the probe stays inside it.
+  - `focus` returns the passages that answer the query, best first, under
+    their section paths, and names query words absent from the page. A miss
+    returns the outline, never the full page.
+  - `toc` lists sections with `sN` ids and sizes; `section` takes an id or a
+    heading. A missing section returns the outline.
+  - `max_chars` is the total for a URL array (default 48,000; 16,000 for one
+    URL). Results name the next part of a paginated page as `next_page`.
+  - Conflicting options (`must_contain` with `focus`, `toc` or `offset`;
+    `toc` with `focus`; `since_last` with another view) are refused before
+    anything is fetched.
+
+### Removed
+
+- `web_fetch` options, each refused with a note naming the replacement:
+  `budget_tokens` (use `max_chars`, the batch total), `mode` (set
+  `max_chars`), `stitch` (fetch the URL in `next_page`), `selector` (use
+  `section` or `focus`), `media` (use `image_text`).
+- The browser fetch tier. `web_fetch` loses `tier`, `actions` and `shot`
+  (use `web_screenshot`), each refused with a note; the browser stays only
+  for `donsetch login` and `web_screenshot`.
+- The browser backends, the browser search lane and rule tier pins. Login
+  and screenshots drive the installed Chromium-family browser
+  (`browser.chromium_path`, or the one discovery finds); CloakBrowser and its
+  download are gone, search no longer falls back to a browser-rendered
+  Google page, and a rule no longer pins a fetch tier.
+  **Breaking:** a `donsetch.toml` that still sets one of these keys fails to
+  load, and every command except `help`, `version` and
+  `config show --legacy` exits 1 naming it:
+  `[browser]` `backend`, `no_sandbox`, `cloak_auto_download`, `cloak_path`,
+  `cloak_version`, `cloak_cache_dir`, `pool_slots` and `xvfb_display`;
+  `[search]` `ghost_lane`; `tier` and `tier_enforce` in a
+  `[rules.url."<pattern>"]` rule. Delete those lines. The environment
+  variables that set them are ignored.
+
+### Fixed
+
+- `state.no_disk_state` (`DONSEEK_NO_DISK_STATE`) now also keeps the fetch
+  engine's learned state and page cache in memory.
+- **Reddit.** Its JS gate — a form whose one field the page's own inline
+  program computes and submits — now runs in the in-process engine and is
+  spent as the same client: a thread is content in under a second, and the
+  anonymous session the solve opens makes every later read one request. A
+  subreddit listing is answered by the endpoint the page's own feed reloads
+  with, not by the three posts its document server-renders: 23–24 posts per
+  request, each with title, domain, score, author, comment count and a
+  followable permalink, and no session or rate limit to negotiate. A human
+  check served to the learned client class now sends the encounter to the class
+  that is asked for a program instead of ending the fetch. The `old.reddit.com`
+  session hop and the `.json` rewrite are gone; both were what put the fetcher
+  behind Reddit's interactive humanity check.
+
+### Security
+
+- Lockfile: tokio 1.54.1 and zstd-sys 2.1.2 for RUSTSEC-2026-0386, -0391,
+  -0398, -0403 and -0410.
+## [4.10.5] - 2026-11-03
+
+### Fixed
+
+- `donsetch stop` keeps live temporary browser profiles whose names include
+  a nonce and sequence, as well as the older PID-only names. Cleanup had
+  mistaken every current-format profile for a crash leftover (#397).
+- PDF word spacing uses glyph bounds including side bearings rather than
+  ink gaps, preserving numbers such as `15 %` and exact `must_contain`
+  matches. Ink bounds still drive layout and table geometry. Rotated PDF
+  text also keeps its reading direction through frame canonicalization (#399).
+- Fetch language metadata no longer identifies Latin text as English,
+  Cyrillic text as Russian, or Devanagari text as Hindi. `lang` is present
+  only for supported HTML declarations, with `lang_source`; observed writing
+  scripts use a separate `script` field. PDFs and API cards no longer claim
+  an unestablished language. Undeclared text retains script-aware tokenization
+  and accent folding without language-specific stemming (#398).
+- Google's browser search lane keeps one or two usable results instead of
+  discarding them as a captcha. Zero parsed results report `empty-parse`;
+  confirmed captcha failures retain `blocked:captcha`. The existing breadcrumb
+  URL limitations are documented and retained in v4 (#396).
+
+### Changed
+
+- Additions to the native featured BYOK search-provider list are paused.
+  Existing providers remain supported; new integrations can use the existing
+  search plugin interface.
+
+## [4.10.4] - 2026-10-31
+
+### Added
+
+- A README section on how MCP clients handle large results: where a client
+  stops returning a result inline and how much of it still reaches the model
+  after that, how to measure both for your client, a sample rule for the
+  agent's rules file, and thresholds measured on Claude Code 2.1.309 and
+  OpenCode 1.19.1.
+- Inline `style` attributes set bold and italic in fetched HTML:
+  `font-weight` of `bold`, `bolder` or 600 and up, and `font-style` of
+  `italic` or `oblique`, on inline elements such as `span`. An element's
+  own style overrides its tag, so the `<b style="font-weight: normal">`
+  wrapper around text pasted from Google Docs no longer makes the whole
+  paste bold. Stylesheets, classes and styles on block elements are not
+  read; `!important` follows CSS.
+
+### Fixed
+
+- `web_fetch` no longer drops `focus`, `section` or `toc` silently when the
+  response has no structure for them to act on: a plain-text, markdown or JSON
+  response, a sitemap, or a reddit or package API card. The body now leads
+  with a notice naming the skipped filters; for raw text it also gives the
+  Content-Type and the body size and points at curl/wget, `must_contain` and
+  `max_chars`. The result state carries `filters_skipped`, in batch results
+  too. The tool descriptions and README say these filters apply to HTML and
+  PDF only.
+- Nested bold and italic render as valid markdown: `<em><strong>x</strong></em>`
+  is `***x***` again, where a backslash on the bold marker left the text
+  italic between literal asterisks. A tag nested in its own kind
+  (`<em><em>`, `<strong><b>`) adds no second marker, which had turned
+  italic into bold. Adjacent runs of one kind merge, so `<b>foo</b><b>bar</b>`
+  is `**foobar**`, not four literal asterisks in a bold run. Whitespace at a
+  tag's edge moves outside the markers, so `<strong>Note: </strong>text` is
+  `**Note:** text`, not literal asterisks.
+- A space between two inline elements is kept: `<strong>foo</strong>
+  <em>bar</em>` and two links separated by a space no longer run their
+  words together. Whitespace at a link's edge moves outside its brackets
+  (`[Title](…) next`, not `[ Title ](…)next`), faithful reads keep the
+  space at an inline element's edge, and no stray space is left on either
+  side of a `<br>` (`a\nb`, not `a \n b`).
+- `web_search`'s Google ghost lane works again on Google's 2026 desktop
+  SERP: organic results are now wrapped in opaque `/goto?url=` redirects
+  whose payload is not a URL, so every result was dropped and a
+  challenge-free page came back as `blocked:captcha` with 0 hits. The lane
+  reads the breadcrumb each result displays instead, refuses a breadcrumb
+  Google shortened (`…`, `...`), and reports the hits (#393).
+
+## [4.10.3] - 2026-10-30
+
+### Added
+
+- `web_fetch` accepts `faithful: true` (CLI `--faithful`) for reading an HTML
+  article without dropping repeated paragraphs or short answers. It preserves
+  selected body text in source order, skips adapter rewrites and generated
+  summaries, and retains the existing pagination contract. `selector` and
+  `section` can narrow the body; reducing projections are rejected (#389).
+
+### Fixed
+
+- Xvfb stderr is drained throughout its lifetime into a bounded diagnostic
+  tail, so repeated xkbcomp warnings cannot fill its pipe and wedge the
+  browser tier. Startup probes the X11 protocol without needing `xdpyinfo`.
+  Stale recovery targets only the exact, same-user Xvfb display, escalates
+  from TERM to KILL, and refuses to rebind while either socket is occupied.
+  Wrapper scripts and neighboring display numbers are not matched (#391).
+- A fetch URL that looks like an array encoded inside one string gets an
+  actionable error: pass a real JSON array or one URL/handle. It is not
+  silently coerced, including when the string contains valid JSON (#390).
+
+### Changed
+
+- Update boring/boring-sys to 5.3.0, libc to 0.2.191, tokio to 1.53.3, psl
+  to 2.1.243 and rustls-native-certs to 0.8.5 (#384–388).
+- Upgrade zstd to 0.14.3, zstd-safe to 8.2.0 and zstd-sys to 2.1.2, resolving
+  RUSTSEC-2026-0391, RUSTSEC-2026-0398, RUSTSEC-2026-0403 and RUSTSEC-2026-0410.
+- V5 remains in private redesign; v4 maintenance continues while it develops.
 
 ## [4.10.2] - 2026-10-22
 
