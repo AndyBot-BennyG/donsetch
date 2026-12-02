@@ -9,8 +9,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
-use futures_util::FutureExt;
-
 mod crawl_tool;
 mod errors;
 mod fetch_tool;
@@ -23,29 +21,23 @@ use crate::detect::walls::{Vendor, Verdict};
 use crate::error::FetchError;
 use crate::extract::{self, ExtractOptions};
 use crate::fetch::client::Fetcher;
-use crate::ghost::cache::{CookieRecord, GhostState, RouteDecision};
-use crate::ghost::manager::GhostManager;
-use crate::ghost::ops;
 use crate::profile::BrowserProfile;
 use crate::search::byok::ByokSearcher;
 use crate::search::egress::EgressPool;
 use crate::search::intent::Intent;
 use crate::search::{self, Searcher};
+use crate::state::GhostState;
 use errors::*;
 // The uniform failure predicate (v4.7 envelope) : the CLI's exit-code and
 // rendering paths branch on the same signal the wire carries.
 pub(crate) use errors::is_failure;
-pub(crate) use fetch_tool::is_pdf_url_like;
 use fetch_tool::*;
-use search_tool::*;
 
 use super::tools;
 
 /// Shared daemon state, built once, lives forever.
 pub struct Daemon {
     fetcher: Arc<Fetcher>,
-    profile: BrowserProfile,
-    ghost_mgr: Arc<GhostManager>,
     state: Arc<Mutex<GhostState>>,
     searcher: Arc<Searcher>,
     byok: ByokSearcher,
@@ -53,23 +45,16 @@ pub struct Daemon {
     handles: Arc<Mutex<crate::handles::HandleTable>>,
     /// Session-local search references are useful only to a persistent caller.
     pub(crate) search_handles: bool,
+    /// Persistent MCP servers run tier-2 harvest proofs asynchronously so a
+    /// rendered page returns immediately (0 ms harvest delay); one-shot CLI
+    /// commands run bounded proofs inline before exiting.
+    pub(crate) background_harvest: bool,
     history: Arc<std::sync::Mutex<crate::pages::history::PageHistory>>,
-    /// Cookie revision from the atomic vault snapshot. Timestamps and size
-    /// cannot identify equal-size replacements on every supported platform.
-    vault_seen: tokio::sync::Mutex<Option<String>>,
-    /// One background pre-solve at a time: search hints for a walled
-    /// domain trigger a solve while the agent is still reading
-    /// results. Cheap spinlock: a lost race just skips the win.
-    pre_solve_busy: std::sync::atomic::AtomicBool,
-    /// Background route-memory prober handle (v4 phase 0.2);
+    /// Background route-memory prober handle;
     /// aborted on shutdown.
     probe_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Owned startup proxy probes; cancelled on shutdown or daemon drop.
     preflight_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Background pre-solve handle (search wall hint): owned like the
-    /// prober; `pre_solve_busy` is taken BEFORE the spawn, so at most
-    /// one pre-solve exists and the slot holds the live handle.
-    pre_solve_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Daemon {
@@ -82,97 +67,46 @@ impl Daemon {
         crate::search::egress::install_global(std::sync::Arc::clone(&egress));
         let fetcher =
             Arc::new(Fetcher::new(profile.clone())?.with_egress(std::sync::Arc::clone(&egress)));
-        let ghost_mgr = GhostManager::new().await;
-        crate::ghost::cache::ensure_session_identity();
+        crate::state::ensure_session_identity();
         let state = Arc::new(Mutex::new(GhostState::load()));
-
-        // Tier 1 starts the session with the vault too: a domain
-        // that serves without JS gets an authenticated plain-HTTP
-        // fetch on the very first request after a restart, not
-        // only after the browser has visited it once.
-        {
-            let sessions = crate::ghost::cache::load_session_cookies();
-            // Tier-1 jar persistence (v4 phase 1.4), kill-switched.
-            // The vault outranks the jar echo for a key both hold: a
-            // logged-out render can write anonymous values for a
-            // login cookie's name, and replaying those keeps every
-            // later fetch anonymous until the jar is cleared (#319).
-            let jar = if crate::config::cfg().state.cookie_vault {
-                state.lock().await.tier1_cookies.clone()
-            } else {
-                Vec::new()
-            };
-            let replay = crate::ghost::cache::vault_over_jar(&sessions, &jar);
-            fetcher.import_vault_cookies(&replay).await;
-        }
-
-        // Build ghost escalation hook for the crawl: renders
-        // JS-only pages in the headless browser so SPA sites
-        // yield real content instead of empty shells. Capped at
-        // 3 per crawl by the orchestrator. The search clone runs
-        // the SAME machinery but never serves from the render
-        // cache: a cached walled SERP would replay as "no
-        // results" forever inside one TTL window.
-        let ghost_hook = make_ghost_hook(
-            Arc::clone(&ghost_mgr),
-            profile.clone(),
-            Arc::clone(&fetcher),
-            Arc::clone(&state),
-            false,
-        );
-        let search_ghost = make_ghost_hook(
-            Arc::clone(&ghost_mgr),
-            profile.clone(),
-            Arc::clone(&fetcher),
-            Arc::clone(&state),
-            true,
-        );
 
         let (crawler, _gov) = crawl_real::build(
             Arc::clone(&fetcher),
             std::sync::Arc::clone(&egress),
-            Some(Arc::clone(&state)),
+            Arc::clone(&state),
         );
-        let crawler = crawler.with_ghost(ghost_hook);
 
-        let searcher = Arc::new(
-            Searcher::new_shared(
-                Fetcher::new(profile.clone())?.with_egress(std::sync::Arc::clone(&egress)),
-                egress,
-            )
-            .with_ghost(search_ghost),
-        );
+        let searcher = Arc::new(Searcher::new_with_shared_fetcher(
+            Arc::clone(&fetcher),
+            egress,
+        ));
         let preflight_task = searcher.preflight();
 
         Ok(Self {
             fetcher,
-            profile,
-            ghost_mgr,
             state,
             searcher,
             byok: ByokSearcher::new(),
             crawler,
             handles: Arc::new(Mutex::new(crate::handles::HandleTable::load())),
             search_handles: true,
+            background_harvest: true,
             history: Arc::new(std::sync::Mutex::new(
                 crate::pages::history::PageHistory::load(),
             )),
-            vault_seen: tokio::sync::Mutex::new(None),
-            pre_solve_busy: std::sync::atomic::AtomicBool::new(false),
             probe_task: std::sync::Mutex::new(None),
             preflight_task: std::sync::Mutex::new(Some(preflight_task)),
-            pre_solve_task: std::sync::Mutex::new(None),
         })
     }
 
-    /// Spawn the background route-memory prober (v4 phase 0.2).
+    /// Spawn the background route-memory prober.
     /// Called once the daemon is inside its runtime; one-shot CLI
     /// paths never call it, so short-lived processes stay clean.
     pub fn start_prober(self: &Arc<Self>) {
         if !crate::config::cfg().browser.route_probes {
             return;
         }
-        let handle = crate::ghost::probe::spawn(Arc::clone(&self.fetcher), Arc::clone(&self.state));
+        let handle = crate::state_probe::spawn(Arc::clone(&self.fetcher), Arc::clone(&self.state));
         let mut slot = self
             .probe_task
             .lock()
@@ -184,13 +118,12 @@ impl Daemon {
         *slot = Some(handle);
     }
 
-    /// Shutdown: kill ghost browser + Xvfb (if owned).
+    /// Shutdown: cancel every daemon-owned helper task and join it.
     /// Called by the CLI before exit; by the MCP daemon on close.
     pub async fn shutdown(&self) {
         // Every daemon-owned helper is cancelled AND joined: the startup
-        // probes, the route-memory prober, the background pre-solve. An
-        // orphaned helper would keep working for a retired daemon (and
-        // keep its Arcs alive).
+        // probes and the route-memory prober. An orphaned helper would
+        // keep working for a retired daemon (and keep its Arcs alive).
         let preflight = self
             .preflight_task
             .lock()
@@ -209,55 +142,12 @@ impl Daemon {
             task.abort();
             let _ = task.await;
         }
-        let pre_solve = self
-            .pre_solve_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(task) = pre_solve {
-            task.abort();
-            let _ = task.await;
-        }
-        self.ghost_mgr.shutdown().await;
-    }
-
-    /// Resync the tier-1 cookie jar after login/logout/rotation. The
-    /// hot path reads a bounded trailer; parse only after a real cookie change.
-    pub async fn refresh_vault(&self) {
-        let Some(sig) = crate::ghost::cache::disk_session_stamp() else {
-            return;
-        };
-        let mut seen = self.vault_seen.lock().await;
-        if seen.as_ref() != Some(&sig) {
-            let disk = GhostState::load();
-            let stamp = disk.session_stamp();
-            let sessions: Vec<_> = disk
-                .profiles
-                .values()
-                .flat_map(|p| &p.session_cookies)
-                .filter(|c| crate::ghost::cache::is_session_usable(c))
-                .cloned()
-                .collect();
-            self.state.lock().await.merge_vault_from_disk(&disk);
-            let jar = if crate::config::cfg().state.cookie_vault {
-                disk.tier1_cookies.clone()
-            } else {
-                Vec::new()
-            };
-            let cookies = crate::ghost::cache::vault_over_jar(&sessions, &jar);
-            self.fetcher.reset_to(&cookies).await;
-            *seen = Some(stamp);
-        }
     }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        for slot in [
-            &mut self.preflight_task,
-            &mut self.probe_task,
-            &mut self.pre_solve_task,
-        ] {
+        for slot in [&mut self.preflight_task, &mut self.probe_task] {
             if let Some(task) = slot
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -437,9 +327,31 @@ pub async fn handle(
         let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
         let progress_tx = progress_token.as_ref().map(|_| ptx);
         let writer_tx = writer_tx.clone();
+        // Progress ends at the cancel: the client that cancelled no
+        // longer tracks the request's progress token (the TypeScript SDK
+        // drops the token's handler before it sends
+        // notifications/cancelled), and beats still queued then are
+        // dropped. A cancel sender dropped without a cancel is the call
+        // ending normally, and every beat it queued is still forwarded.
+        let mut cancel_seen = cancel_rx.clone();
         let forwarder = tokio::spawn(async move {
-            while let Some(line) = prx.recv().await {
-                let _ = writer_tx.send(line).await;
+            let cancelled = async move {
+                if cancel_seen.wait_for(|cancelled| *cancelled).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(cancelled);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut cancelled => break,
+                    line = prx.recv() => match line {
+                        Some(line) => {
+                            let _ = writer_tx.send(line).await;
+                        }
+                        None => break,
+                    },
+                }
             }
         });
         let ctx = ToolCtx {
@@ -448,8 +360,9 @@ pub async fn handle(
             progress_tx,
         };
         let result = call_tool_ctx(daemon, &params, Some(ctx)).await;
-        // Deregister + stop forwarding progress. The forwarder ends
-        // when ptx drops : it moved into ctx, dropped at await end.
+        // Deregister + stop forwarding progress. The forwarder ends at
+        // the cancel, or when ptx drops : it moved into ctx, dropped at
+        // await end.
         if let Some(r) = rid {
             cancels
                 .lock()
@@ -664,7 +577,7 @@ mod preflight_lifecycle_tests {
         crate::config::install(config).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::fs::write(
-            crate::transport::proxy::config_path(),
+            crate::egress::proxy::config_path(),
             format!("http://{}\n", listener.local_addr().unwrap()),
         )
         .unwrap();
@@ -768,49 +681,5 @@ mod prober_lifecycle_tests {
         assert!(!abort.is_finished());
         drop(daemon);
         wait_finished(&abort).await;
-    }
-}
-
-#[cfg(test)]
-mod pre_solve_lifecycle_tests {
-    use super::Daemon;
-    use std::time::Duration;
-
-    // The handle is tracked on the daemon (owned, never detached); a
-    // task that bails at its route check clears the busy guard; shutdown
-    // takes the slot. The full solve path launches browsers and is
-    // covered by the native fixture tests.
-    #[tokio::test]
-    async fn stealth_v3_pre_solve_handle_is_owned_and_cancelled() {
-        let mut config = crate::config::DonsetchConfig::default();
-        config.fetch.allow_private_egress = true;
-        config.proxy.from_environment = false;
-        crate::config::install(config).unwrap();
-        let daemon = std::sync::Arc::new(Daemon::new().await.unwrap());
-        super::search_tool::maybe_pre_solve(&daemon, Some("http://owned-pre-solve.example/"));
-        assert!(
-            daemon.pre_solve_task.lock().unwrap().is_some(),
-            "the pre-solve must be tracked, not detached"
-        );
-        for _ in 0..100 {
-            if !daemon
-                .pre_solve_busy
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            !daemon
-                .pre_solve_busy
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "the route-check bail must clear the busy guard"
-        );
-        daemon.shutdown().await;
-        assert!(
-            daemon.pre_solve_task.lock().unwrap().is_none(),
-            "shutdown must take the owned pre-solve"
-        );
     }
 }

@@ -21,12 +21,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::transport::proxy::Proxy;
+use crate::egress::proxy::Proxy;
 
 type PaceGate = Arc<tokio::sync::Mutex<Option<Instant>>>;
 
 /// Process-wide pool (v4 A2). Installed once by the daemon so
-/// ghost launch and doctor can share the same health world as
+/// doctor and the tool paths share the same health world as
 /// search/crawl/fetch without threading Arc through every path.
 static GLOBAL: OnceLock<Arc<EgressPool>> = OnceLock::new();
 
@@ -54,7 +54,7 @@ const HEALTH_DISK_VERSION: u32 = 1;
 /// available : a 429/CAPTCHA from DDG or Brave on a proxy
 /// is a wasted fan-out slot. Direct works for these engines
 /// because our residential IP isn't on blocklists.
-const PROXY_AVERSE: &[&str] = &["brave", "ddg"];
+const PROXY_AVERSE: &[&str] = &["brave", "ddg", "parallel-mcp", "keenable", "exa-mcp"];
 
 /// Health is shared by DDG's primary and alternate endpoints. This is not
 /// ranking's index-family map: Bing and Yahoo keep their own egress health.
@@ -91,6 +91,8 @@ type DiskDead = (String, u64);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EgressHealthDisk {
+    #[serde(default)]
+    written_unix: u64,
     #[serde(default = "disk_version")]
     version: u32,
     #[serde(default)]
@@ -210,7 +212,17 @@ impl EgressPool {
     }
 
     pub fn from_env() -> Self {
-        Self::new(crate::transport::proxy::load_all())
+        let mut proxies = crate::egress::proxy::load_all();
+        // Also register any configured default proxy (`proxy.all`, `proxy.https`,
+        // or `ALL_PROXY`/`HTTPS_PROXY`) as a distinct proxy lane in the search
+        // egress pool so direct burns can cleanly fail over to it (#494).
+        if let Ok(Some(configured)) =
+            crate::egress::proxy::from_env_for("https://search.yahoo.com/")
+            && !proxies.iter().any(|p| p.id() == configured.id())
+        {
+            proxies.push(configured);
+        }
+        Self::new(proxies)
     }
 
     /// Load persisted (engine,egress) health and dead-lane benches so a
@@ -230,11 +242,26 @@ impl EgressPool {
             return;
         }
         let now = Instant::now();
+        let written = if disk.written_unix > 0 {
+            disk.written_unix
+        } else {
+            std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs())
+        };
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let elapsed = wall.saturating_sub(written);
         let mut pairs = self
             .pairs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (engine, egress, health, remaining) in disk.pairs {
+            let remaining = remaining.saturating_sub(elapsed);
             if remaining == 0 && health_from_str(&health) == Health::Burned {
                 // Expired while the process was down: probation, not burned.
                 pairs.insert(
@@ -264,6 +291,7 @@ impl EgressPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (id, remaining) in disk.dead {
+            let remaining = remaining.saturating_sub(elapsed);
             if remaining > 0 {
                 dead.insert(id, now + Duration::from_secs(remaining.min(86_400)));
             }
@@ -289,6 +317,10 @@ impl EgressPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let disk = EgressHealthDisk {
+            written_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
             version: HEALTH_DISK_VERSION,
             pairs: pairs
                 .iter()
@@ -315,10 +347,7 @@ impl EgressPool {
         if std::fs::create_dir_all(crate::paths::cache_dir()).is_err() {
             return;
         }
-        let tmp = path.with_extension("json.tmp");
-        if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 
     fn mark_dirty(&self) {
@@ -449,7 +478,7 @@ impl EgressPool {
     pub fn report_ok(&self, engine: &str, egress_id: &str) {
         let engine = health_key(engine);
         self.stress_record(true);
-        {
+        let transitioned = {
             let mut pairs = self
                 .pairs
                 .lock()
@@ -460,11 +489,15 @@ impl EgressPool {
                     health: Health::Suspect,
                     burned_until: None,
                 });
+            let changed = s.health != Health::Healthy || s.burned_until.is_some();
             s.health = Health::Healthy;
             s.burned_until = None;
+            changed
+        };
+        if transitioned {
+            self.mark_dirty();
+            self.save_health_disk_if_dirty();
         }
-        self.mark_dirty();
-        self.save_health_disk_if_dirty();
     }
 
     /// Engine rejected us (429 / challenge / empty parse):
@@ -535,6 +568,21 @@ impl EgressPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(egress_id)
             .is_some_and(|&t| t > Instant::now())
+    }
+
+    /// True when `(engine, "direct")` is currently burned and cooling down.
+    pub fn is_direct_burned(&self, engine: &str) -> bool {
+        self.pair_burned(health_key(engine), "direct")
+    }
+
+    /// True when at least one configured proxy lane is alive globally and not
+    /// currently burned for `engine`. Used to rescue engines whose direct route
+    /// burned when `proxy.pool` or `proxy.all` is available (#494).
+    pub fn has_unburned_proxy(&self, engine: &str) -> bool {
+        let scope = health_key(engine);
+        self.egresses
+            .iter()
+            .any(|e| e.proxy.is_some() && !self.is_dead(&e.id) && !self.pair_burned(scope, &e.id))
     }
 
     /// True when (scope, lane) is burned and still cooling.

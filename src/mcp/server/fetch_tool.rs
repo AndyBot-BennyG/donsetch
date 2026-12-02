@@ -1,62 +1,17 @@
 //! The fetch tool handler: dispatch, URL/handle resolution,
-//! multi-fetch batching, single fetch + the full escalation ladder
-//! (bypass, ghost, actions, OCR, anticloak), page
-//! history + link handles, and the result envelope assembly.
+//! multi-fetch batching, single fetch + wall handling (the optional
+//! unlocker), OCR, page history + link handles, and the result
+//! envelope assembly.
 
 use serde_json::{Value, json};
 
 use super::*;
-use crate::transport::request_route::RequestRoute;
+use crate::egress::request_route::RequestRoute;
 
-/// The caller's whole-call budget, carried into the browser helpers so a
-/// single pass can be sized against what is left of it.
-///
-/// The passes used to be fixed at 20s (25s on the actions path) and ignored
-/// `deadline_ms` entirely, while the deadline wrapped the whole call from
-/// outside. With a short deadline the call was therefore cut off MID-pass:
-/// measured, `--tier 2 --deadline-ms 12000` against a known interstitial
-/// answered `deadline.hit` with no wall verdict at all, even though the first
-/// pass had already seen the wall, and the browser kept working on a pass
-/// nobody was waiting for. A pass is bounded by the remaining budget now,
-/// without a floor that can exceed the clock; the fixed default stands when
-/// the caller asked for no deadline.
-#[derive(Clone, Copy)]
-pub(super) struct Budget {
-    deadline: Option<std::time::Duration>,
-    start: std::time::Instant,
-}
-
-impl Budget {
-    fn of(args: &Value) -> Self {
-        Self {
-            deadline: args
-                .get("deadline_ms")
-                .and_then(Value::as_u64)
-                .map(|ms| std::time::Duration::from_millis(ms.clamp(1, 600_000))),
-            start: std::time::Instant::now(),
-        }
-    }
-
-    /// How long one browser pass may run.
-    fn pass(self, default_secs: u64) -> std::time::Duration {
-        let default = std::time::Duration::from_secs(default_secs);
-        let Some(d) = self.deadline else {
-            return default;
-        };
-        // Reserve at most a tenth of the remaining time for the envelope.
-        // A fixed two seconds would consume short calls before navigation.
-        let remaining = d.saturating_sub(self.start.elapsed());
-        let reserve = (remaining / 10).min(std::time::Duration::from_secs(2));
-        let usable = remaining.saturating_sub(reserve);
-        usable.min(default)
-    }
-}
-
-/// State selected once before adapter or browser work.
+/// State selected once for the whole call.
 struct FetchCall {
     session_stamp: String,
     route: RequestRoute,
-    budget: Budget,
 }
 
 async fn fetch_with_budget(
@@ -68,11 +23,17 @@ async fn fetch_with_budget(
 ) -> Value {
     let started = std::time::Instant::now();
     let witness = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The encounter plans inside the caller's deadline (`fetch::v5`); without
+    // one it keeps its own budget.
+    let until = started + deadline.unwrap_or(std::time::Duration::from_secs(86_400));
     let mut result = FETCH_TRACE
         .scope(
             witness.clone(),
             run_with_budget(
-                Box::pin(fetch_single(daemon, args, url)),
+                Box::pin(
+                    crate::fetch::layer::CALLER_DEADLINE
+                        .scope(until, fetch_single(daemon, args, url)),
+                ),
                 deadline,
                 ctx,
                 || {
@@ -90,29 +51,10 @@ async fn fetch_with_budget(
     let trace = witness
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A deadline or cancellation can interrupt an action before its result
-    // arrives. The side effect may still have happened; never advise replay.
-    if is_failure(&result)
-        && trace
-            .iter()
-            .any(|step| step["action"] == "action-execution" && step["outcome"] == "started")
-    {
-        let action = "inspect the result with a plain fetch without actions; earlier actions may have completed, so do not replay them automatically";
-        result["errorKind"] = json!("permanent");
-        result["structuredContent"]["retry_safe"] = json!(false);
-        result["structuredContent"]["next_action"] = json!(action);
-        if let Some(text) = result["content"][0]["text"].as_str() {
-            let message = text.split("\n\nNext action:").next().unwrap_or(text);
-            result["content"][0]["text"] = json!(format!("{message}\n\nNext action: {action}"));
-        }
-    }
-    add_shot_receipt(args, &mut result, &trace);
     drop(trace);
-    if args.get("links").and_then(Value::as_bool) == Some(true)
-        || args.get("media").and_then(Value::as_bool) == Some(true)
-    {
+    if link_mode(args) != LinkMode::Off {
         result["structuredContent"]["budget_scope"] =
-            json!("rendered markdown, including link and media markup");
+            json!("rendered markdown, including link markup");
     }
     if let Some(debug) = result.pointer_mut("/_meta/com.donsetch~1fetch-debug") {
         debug["elapsed_ms"] = json!(started.elapsed().as_millis());
@@ -120,102 +62,17 @@ async fn fetch_with_budget(
     result
 }
 
-fn add_shot_receipt(args: &Value, result: &mut Value, trace: &[Value]) {
-    let Some(path) = args.get("shot").and_then(Value::as_str) else {
-        return;
-    };
-    let outcome = trace
-        .iter()
-        .rev()
-        .find(|step| step["action"] == "screenshot")
-        .and_then(|step| step["outcome"].as_str());
-    let reason: String = match outcome {
-        Some(o) => o.to_string(),
-        None if !is_failure(&*result) => {
-            "skipped: no interactive captcha capture was needed".to_string()
-        }
-        None if result.pointer("/structuredContent/retry_in_secs").is_some() => {
-            "skipped: host is in a learned solve-cooldown; the fetch was refused before any captcha capture"
-                .to_string()
-        }
-        None => match result
-            .pointer("/structuredContent/code")
-            .and_then(Value::as_str)
-        {
-            Some("deadline.hit") => {
-                "skipped: the fetch hit its deadline before an interactive captcha capture"
-                    .to_string()
-            }
-            Some("browser.transport") | Some("browser.timeout") => {
-                "skipped: the browser pass failed before an interactive captcha capture"
-                    .to_string()
-            }
-            _ => "skipped: fetch failed before an interactive captcha capture".to_string(),
-        },
-    };
-    result["structuredContent"]["shot"] = json!({
-        "requested": path,
-        "saved_to": outcome.and_then(|s| s.strip_prefix("saved: ")),
-        "reason": reason,
-    });
-}
-
-async fn record_shot(ghost: &crate::ghost::Ghost, path: &str, trace: &mut Trace) {
-    let outcome = match ghost.screenshot(path).await {
-        Ok(()) => match crate::paths::resolve_screenshot_path(path) {
-            Ok(dest) => format!("saved: {}", dest.display()),
-            Err(e) => format!("failed: {e}"),
-        },
-        Err(e) => format!("failed: {e}"),
-    };
-    trace.step("2", "screenshot", &outcome, 0);
-}
-
-/// V11: the shot destination is validated when the call is parsed.
-/// `record_shot` only runs when a capture is attempted, after the
-/// fetch has already spent its work: an outside path used to be
-/// refused only then (the audit's case: after a full Cloudflare
-/// solve pass, 42s of browser work). A bad destination is a bad
-/// argument; refuse it before any network or browser work.
-fn shot_path_error(args: &Value) -> Option<Value> {
-    let shot = args.get("shot").and_then(Value::as_str)?;
-    let reason = match crate::paths::resolve_screenshot_path(shot) {
-        Ok(_) => return None,
-        Err(e) => e,
-    };
-    let root = crate::paths::screenshots_dir();
-    Some(tool_error_structured(
-        format!("fetch: shot path rejected: {reason}"),
-        "permanent",
-        Some(json!({
-            "code": "shot.invalid",
-            "shot": {
-                "requested": shot,
-                "saved_to": null,
-                "reason": format!("rejected: {reason}")
-            },
-            "allowed_root": root.display().to_string(),
-            "next_action": format!(
-                "pass a relative filename (it resolves under {}) or an absolute path already below it; drop `shot` if no capture is wanted",
-                root.display()
-            ),
-        })),
-    ))
-}
-
 pub(super) async fn fetch_tool(
     daemon: &Arc<Daemon>,
     args: &Value,
     mut ctx: Option<ToolCtx>,
 ) -> Value {
-    daemon.refresh_vault().await;
     let deadline = args
         .get("deadline_ms")
         .and_then(Value::as_u64)
         .map(|ms| std::time::Duration::from_millis(ms.clamp(1, 600_000)));
-    // v3: url accepts one URL/handle OR an array of them : batch
-    // fetch in a single call, optionally under a shared token
-    // budget (budget_tokens) allocated across results.
+    // url is one URL/handle or an array of up to 12: one parallel batch
+    // whose max_chars is the total across its pages.
     let urls: Vec<String> = match args.get("url") {
         Some(Value::String(s)) => vec![s.to_string()],
         Some(Value::Array(a)) => {
@@ -238,269 +95,40 @@ pub(super) async fn fetch_tool(
         }
         _ => return tool_error("fetch: url must be http(s)"),
     };
-    let budget_tokens = args
-        .get("budget_tokens")
-        .and_then(Value::as_u64)
-        .map(|t| (t as usize).clamp(200, 500_000));
-
-    // V11: a bad shot destination is refused here, before any
-    // network or browser work (see shot_path_error).
-    if let Some(error) = shot_path_error(args) {
+    // Argument mistakes answer before any URL is resolved or fetched.
+    if let Err(error) = fetch_view(args) {
         return error;
     }
-
-    if urls.len() == 1 && budget_tokens.is_none() {
+    if urls.len() == 1 {
         let url = match resolve_fetch_url(daemon, &urls[0]).await {
             Ok(u) => u,
-            Err(mut e) => {
-                add_shot_receipt(args, &mut e, &[]);
+            Err(e) => {
                 return e;
             }
         };
-        let result = fetch_with_budget(daemon, args, &url, deadline, ctx.as_mut()).await;
-        return result;
+        return fetch_with_budget(daemon, args, &url, deadline, ctx.as_mut()).await;
     }
-    // Single resolved URL: keep the single-page response shape, but
-    // always run under the deadline + MCP-cancellation wrapper (#164).
-    // Previously this branch (reached whenever budget_tokens was set,
-    // since the fast path above demands budget_tokens.is_none())
-    // called fetch_single bare: an uncancellable, deadline-free fetch
-    // on a path that can still spawn a ghost render. budget_tokens
-    // also bounds the page now, exactly like the batch path.
-    if urls.len() == 1 {
-        let resolved = match resolve_fetch_url(daemon, &urls[0]).await {
-            Ok(url) => url,
-            Err(mut error) => {
-                add_shot_receipt(args, &mut error, &[]);
-                return error;
-            }
-        };
-        let owned_args;
-        let effective_args = if let Some(b) = budget_tokens {
-            let budget_chars = b.saturating_mul(4).max(800);
-            let mut a = args.clone();
-            a["max_chars"] = json!(budget_chars);
-            owned_args = a;
-            &owned_args
-        } else {
-            args
-        };
-        let result =
-            fetch_with_budget(daemon, effective_args, &resolved, deadline, ctx.as_mut()).await;
-        return result;
-    }
-    fetch_multi(daemon, args, urls, budget_tokens, deadline, ctx).await
+    let budget = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map_or(BATCH_MAX_CHARS_DEFAULT, |n| {
+            (n as usize).clamp(MAX_CHARS_MIN, MAX_CHARS_MAX)
+        });
+    fetch_multi(daemon, args, urls, budget, deadline, ctx).await
 }
 
-/// The verdict a FAILURE envelope reports.
-///
-/// The success path starts the verdict at ContentOk and a prewarm hit
-/// sets it too, so a failure envelope inherited "ContentOk" and
-/// contradicted the error beside it: a walled fetch reported
-/// `"verdict": "ContentOk"` with `"code": "wall.captcha"` (#258).
-///
-/// A failure never calls the fetch content. Any other verdict the run
-/// earned is kept, a challenge or a 404 included, and otherwise the
-/// failure names itself: `Blocked` for a wall, which is the word the
-/// error-code table already uses for `wall.*`, and `Unknown` for
-/// anything else.
-fn failure_verdict(current: &str, kind: &str) -> String {
-    if current != "ContentOk" {
-        return current.to_string();
-    }
-    match kind {
-        "walled" => "Blocked".to_string(),
-        _ => "Unknown".to_string(),
-    }
-}
-
-/// Advice for a browser-pass failure envelope: an unsettled document
-/// waits, a deadline stall gets real deadline advice (retrying the
-/// same way will not pass a wall), everything else derives from the
-/// verdict/kind.
-fn browser_failure_next_action(
-    failed_verdict: &str,
-    deadline_stall: bool,
-    gate: Option<Verdict>,
-    status: u16,
-    kind: &str,
-) -> String {
-    if failed_verdict == "Incomplete" {
-        "retry with a wait for expected content; the browser document did not settle".to_string()
-    } else if deadline_stall {
-        "the browser pass hit its deadline before usable content : retry with a higher deadline_ms, or tier=1 for the plain-HTTP view; if it repeats, choose another source".to_string()
-    } else {
-        next_action_for(gate, status, kind)
-    }
-}
+/// `max_chars` when the caller sets none: one page.
+pub(super) const MAX_CHARS_DEFAULT: usize = 16_000;
+/// `max_chars` when the caller sets none: the total of a URL batch.
+pub(super) const BATCH_MAX_CHARS_DEFAULT: usize = 48_000;
+const MAX_CHARS_MIN: usize = 200;
+const MAX_CHARS_MAX: usize = 1_048_576;
+/// The most document one read extracts before any view applies. A larger
+/// document is cut here, and its views say part of it was not read.
+const DOCUMENT_MAX_CHARS: usize = 8 * 1_048_576;
 
 #[cfg(test)]
-mod browser_failure_advice_tests {
-    use super::browser_failure_next_action;
-
-    // The TikTok report: a browser pass that hit its deadline answered
-    // "check this host from another network" : an invented network
-    // fault. A deadline stall must give deadline advice instead.
-    #[test]
-    fn a_deadline_stall_gets_deadline_advice_not_network_advice() {
-        let action = browser_failure_next_action("Unknown", true, None, 0, "transient");
-        assert!(action.contains("deadline_ms"), "{action}");
-        assert!(!action.contains("another network"), "{action}");
-    }
-
-    #[test]
-    fn an_unsettled_document_keeps_its_wait_advice() {
-        let action = browser_failure_next_action("Incomplete", false, None, 200, "transient");
-        assert!(action.contains("did not settle"), "{action}");
-    }
-
-    #[test]
-    fn a_genuine_transient_keeps_the_network_advice() {
-        let action = browser_failure_next_action("Unknown", false, None, 0, "transient");
-        assert!(action.contains("network"), "{action}");
-    }
-}
-
-#[cfg(test)]
-mod shot_path_tests {
-    use super::shot_path_error;
-    use serde_json::json;
-
-    // V11: parse-time refusal of invalid `shot` destinations.
-    #[test]
-    fn invalid_shot_paths_are_refused_at_parse() {
-        for (shot, want) in [
-            ("/tmp/v11-outside.png", "outside"),
-            ("../evil.png", "traversal"),
-            ("", "empty"),
-            ("a\0b.png", "NUL"),
-        ] {
-            let error = shot_path_error(&json!({"shot": shot}))
-                .unwrap_or_else(|| panic!("{shot:?} must be refused"));
-            let sc = &error["structuredContent"];
-            assert_eq!(sc["code"], "shot.invalid", "{shot:?}");
-            assert_eq!(sc["ok"], false, "{shot:?}");
-            assert_eq!(error["isError"], false, "{shot:?}");
-            assert!(
-                sc["next_action"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("screenshots"),
-                "{shot:?}"
-            );
-            let text = error["content"][0]["text"].as_str().unwrap_or("");
-            assert!(text.contains(want), "{shot:?}: {text}");
-            let shot_field = &sc["shot"];
-            assert_eq!(shot_field["requested"].as_str(), Some(shot), "{shot:?}");
-            assert!(shot_field["saved_to"].is_null(), "{shot:?}");
-            assert!(
-                shot_field["reason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("rejected"),
-                "{shot:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn valid_shot_paths_pass_the_parse_gate() {
-        assert!(shot_path_error(&json!({})).is_none());
-        assert!(shot_path_error(&json!({"shot": 5})).is_none());
-        assert!(shot_path_error(&json!({"shot": "v11-out.png"})).is_none());
-        let inside = crate::paths::screenshots_dir().join("sub").join("ok.png");
-        assert!(shot_path_error(&json!({"shot": inside.to_str().unwrap()})).is_none());
-    }
-}
-
-#[cfg(test)]
-mod shot_receipt_tests {
-    use super::add_shot_receipt;
-    use serde_json::json;
-
-    fn reason_of(result: &serde_json::Value) -> String {
-        result["structuredContent"]["shot"]["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    }
-
-    // The 4chan report: a learned solve-cooldown refusal and a real
-    // browser failure shared one ambiguous string. Each cause now
-    // names itself.
-    #[test]
-    fn a_learned_solve_cooldown_names_itself() {
-        let mut result = json!({"structuredContent": {"ok": false, "retry_in_secs": 900}});
-        add_shot_receipt(&json!({"shot": "/tmp/cap.png"}), &mut result, &[]);
-        assert!(
-            reason_of(&result).contains("solve-cooldown"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-
-    #[test]
-    fn a_deadline_names_itself() {
-        let mut result = json!({"structuredContent": {"ok": false, "code": "deadline.hit"}});
-        add_shot_receipt(&json!({"shot": "/tmp/cap.png"}), &mut result, &[]);
-        assert!(
-            reason_of(&result).contains("deadline"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-
-    #[test]
-    fn a_browser_failure_names_itself() {
-        let mut result = json!({"structuredContent": {"ok": false, "code": "browser.transport"}});
-        add_shot_receipt(&json!({"shot": "/tmp/cap.png"}), &mut result, &[]);
-        assert!(
-            reason_of(&result).contains("browser pass failed"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-
-    #[test]
-    fn a_success_without_a_capture_says_no_capture_was_needed() {
-        let mut result = json!({"structuredContent": {"ok": true}});
-        add_shot_receipt(&json!({"shot": "/tmp/cap.png"}), &mut result, &[]);
-        assert!(
-            reason_of(&result).contains("no interactive captcha"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-
-    #[test]
-    fn an_unclassified_failure_keeps_the_generic_reason() {
-        let mut result = json!({"structuredContent": {"ok": false, "code": "content.notfound"}});
-        add_shot_receipt(&json!({"shot": "/tmp/cap.png"}), &mut result, &[]);
-        assert!(
-            reason_of(&result).contains("fetch failed"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-
-    #[test]
-    fn a_recorded_outcome_beats_the_reason_guessing() {
-        let mut result = json!({"structuredContent": {"ok": false}});
-        add_shot_receipt(
-            &json!({"shot": "/tmp/cap.png"}),
-            &mut result,
-            &[json!({"action": "screenshot", "outcome": "saved: /tmp/cap.png"})],
-        );
-        assert!(
-            reason_of(&result).contains("saved"),
-            "{}",
-            reason_of(&result)
-        );
-    }
-}
-
-#[cfg(test)]
-mod failure_verdict_tests {
+mod fetch_batch_tests {
     // Nextest isolates daemon state. Match the production runtime's 8 MiB
     // stack: the unoptimized fetch future exceeds libtest's 2 MiB default.
     #[test]
@@ -535,33 +163,99 @@ mod failure_verdict_tests {
             .unwrap();
     }
 
-    use super::failure_verdict;
-
     #[test]
-    fn a_failure_never_reports_content_ok() {
-        // #258: a walled fetch reported `"verdict": "ContentOk"` beside
-        // `"code": "wall.captcha"`. ContentOk is the success path's
-        // default, and no failure may inherit it.
-        assert_eq!(failure_verdict("ContentOk", "walled"), "Blocked");
-        assert_eq!(failure_verdict("ContentOk", "permanent"), "Unknown");
-        assert_eq!(failure_verdict("ContentOk", "transient"), "Unknown");
+    fn stringified_arrays_get_shape_error_without_coercion_or_echo() {
+        for raw in [
+            "[\"https://example.com\", \"https://example.org\"]",
+            "  [\"https://a.test\",\"https://b.test\"]",
+            "[S88c0S5zH, SGsKUg6Lx]",
+            "[x\nforged result",
+            "[]",
+        ] {
+            let error = super::fetch_url_shape_error(raw).expect("stringified array must fail");
+            assert_eq!(error["structuredContent"]["ok"], false);
+            assert_eq!(error["structuredContent"]["errorKind"], "permanent");
+            assert_eq!(error["structuredContent"]["code"], "fetch.invalid");
+            assert!(
+                error["structuredContent"]["next_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("real JSON array"),
+                "missing real JSON array guidance for {raw}: {error}"
+            );
+            assert!(
+                error["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stringified array"),
+                "missing stringified array diagnostic for {raw}: {error}"
+            );
+            assert!(
+                !error.to_string().contains("forged result"),
+                "must not echo raw stringified payload: {error}"
+            );
+        }
+        // Negative controls: valid URLs with brackets and handles pass the shape guard.
+        for raw in [
+            "https://example.com/?q=[test]",
+            "http://[::1]:8080/",
+            "S88c0S5zH",
+            "@S88c0S5zH",
+        ] {
+            assert!(
+                super::fetch_url_shape_error(raw).is_none(),
+                "false positive on valid input: {raw}"
+            );
+        }
     }
 
-    #[test]
-    fn a_failure_keeps_a_verdict_the_run_actually_earned() {
-        // Tier 1 hit the wall and the ghost could not clear it: the
-        // challenge is what happened, and it stays reported rather than
-        // being flattened to Blocked.
-        assert_eq!(
-            failure_verdict("Challenge(Cloudflare)", "walled"),
-            "Challenge(Cloudflare)"
+    #[tokio::test]
+    async fn resolve_fetch_url_surfaces_stringified_array_diagnostic() {
+        let daemon = std::sync::Arc::new(super::Daemon::new().await.unwrap());
+        let err = super::resolve_fetch_url(
+            &daemon,
+            "[\"https://example.com\", \"https://example.org\"]",
+        )
+        .await
+        .expect_err("stringified array must be rejected");
+        assert_eq!(err["structuredContent"]["code"], "fetch.invalid");
+        assert_eq!(err["structuredContent"]["errorKind"], "permanent");
+        assert!(
+            err["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("url looks like a stringified array"),
+            "got: {err}"
         );
-        assert_eq!(failure_verdict("SoftNotFound", "permanent"), "SoftNotFound");
+        // Negative control: bracketed query URL still resolves.
+        let ok = super::resolve_fetch_url(&daemon, "https://example.com/?q=[test]")
+            .await
+            .expect("bracketed URL must resolve");
+        assert_eq!(ok, "https://example.com/?q=[test]");
     }
+}
+
+/// Reject a JSON array encoded inside one string without coercing or echoing
+/// the raw input (#390, #488): some models serialize `anyOf: [string, array]`
+/// as a single string, and pointing at the shape lets them fix the next call.
+fn fetch_url_shape_error(raw: &str) -> Option<Value> {
+    raw.trim_start().starts_with('[').then(|| {
+        tool_error_structured(
+            "fetch: url looks like a stringified array (one string, not a list)",
+            "permanent",
+            Some(json!({
+                "code": "fetch.invalid",
+                "next_action": "pass a real JSON array of up to 12 URL/handle strings, or one http(s) URL/handle per call; do not encode the array inside a string",
+            })),
+        )
+    })
 }
 
 pub(super) async fn resolve_fetch_url(daemon: &Arc<Daemon>, raw: &str) -> Result<String, Value> {
     let raw = raw.trim();
+    if let Some(error) = fetch_url_shape_error(raw) {
+        return Err(error);
+    }
     let raw = raw
         .strip_prefix('@')
         .filter(|id| crate::handles::is_handle(id))
@@ -600,25 +294,21 @@ pub(super) async fn resolve_fetch_url(daemon: &Arc<Daemon>, raw: &str) -> Result
     ))
 }
 
-/// Batch fetch (v3): parallel single-fetches composed into one
-/// result under an optional shared token budget. Small pages stay
-/// whole; the budget slices proportional to size, never below a
-/// floor. All-failed = honest error; partial = composed result
-/// with per-URL status.
+/// Batch fetch: parallel single fetches composed into one result under
+/// the shared `budget` of characters. Small pages stay whole; the budget
+/// slices proportional to size, never below a floor. All-failed = honest
+/// error; partial = composed result with per-URL status.
 pub(super) async fn fetch_multi(
     daemon: &Arc<Daemon>,
     args: &Value,
     urls: Vec<String>,
-    budget_tokens: Option<usize>,
+    budget: usize,
     deadline: Option<std::time::Duration>,
     ctx: Option<ToolCtx>,
 ) -> Value {
-    // Under a budget, let each fetch run up to the whole budget
-    // (slicing happens in composition); without one, defaults rule.
+    // Each fetch may use the whole budget; composition slices.
     let mut call_args = args.clone();
-    if let Some(b) = budget_tokens {
-        call_args["max_chars"] = json!(b * 4);
-    }
+    call_args["max_chars"] = json!(budget);
     let progress_parts = ctx.as_ref().map(|c| c.progress_parts());
     // Cancellation must reach every sub-fetch: the batch used to
     // drop the ctx entirely, so a cancelled 12-URL batch kept
@@ -626,26 +316,27 @@ pub(super) async fn fetch_multi(
     // client had already moved on. Each sub-fetch watches a clone
     // of the same cancel channel.
     let cancel_rx = ctx.as_ref().map(|c| c.cancel_receiver());
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let n_total = urls.len();
     let futs: Vec<_> = urls
         .iter()
-        .enumerate()
-        .map(|(i, u)| {
+        .map(|u| {
             let a = call_args.clone();
             let d = Arc::clone(daemon);
             let requested = u.clone();
             let dl = deadline;
             let prog = progress_parts.clone();
+            let done_counter = Arc::clone(&completed);
             let mut cancel = cancel_rx.clone();
             async move {
                 let url = match resolve_fetch_url(&d, &requested).await {
                     Ok(url) => url,
-                    Err(mut error) => {
-                        add_shot_receipt(&a, &mut error, &[]);
+                    Err(error) => {
                         return (requested, error);
                     }
                 };
                 let v = match cancel.as_mut() {
+                    Some(rx) if *rx.borrow() => tool_error("cancelled"),
                     Some(rx) => tokio::select! {
                         v = fetch_with_budget(&d, &a, &url, dl, None) => v,
                         _ = rx.changed() => tool_error("cancelled"),
@@ -653,11 +344,12 @@ pub(super) async fn fetch_multi(
                     None => fetch_with_budget(&d, &a, &url, dl, None).await,
                 };
                 if let Some(p) = &prog {
+                    let done = done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     emit_progress(
                         p,
-                        (i + 1) as u64,
+                        done as u64,
                         Some(n_total as u64),
-                        &format!("{}/{} done", i + 1, n_total),
+                        &format!("{done}/{n_total} done"),
                     );
                 }
                 (url, v)
@@ -671,8 +363,15 @@ pub(super) async fn fetch_multi(
 
     let is_err = is_failure;
     let md_of = |v: &Value| {
-        v.pointer("/content/0/text")
-            .and_then(Value::as_str)
+        v.get("content")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    (item.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| item.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+            })
             .unwrap_or("")
             .to_string()
     };
@@ -683,17 +382,9 @@ pub(super) async fn fetch_multi(
         .map(|r| if is_err(r) { None } else { Some(md_of(r)) })
         .collect();
     let mut sliced_flags = vec![false; results.len()];
-    if let Some(budget_tok) = budget_tokens {
-        slice_batch_markdowns(
-            &urls,
-            &results,
-            &mut markdowns,
-            budget_tok,
-            &mut sliced_flags,
-        );
-    }
+    slice_batch_markdowns(&urls, &results, &mut markdowns, budget, &mut sliced_flags);
 
-    render_fetch_batch(&urls, &results, &markdowns, budget_tokens, &sliced_flags)
+    render_fetch_batch(&urls, &results, &markdowns, budget, &sliced_flags)
 }
 
 /// Compose a batch without repeating page evidence or transport telemetry on
@@ -703,7 +394,7 @@ pub(super) fn render_fetch_batch(
     urls: &[String],
     results: &[Value],
     markdowns: &[Option<String>],
-    budget_tokens: Option<usize>,
+    budget: usize,
     sliced_flags: &[bool],
 ) -> Value {
     debug_assert_eq!(urls.len(), results.len());
@@ -713,10 +404,12 @@ pub(super) fn render_fetch_batch(
     let is_err = is_failure;
 
     let mut text = String::new();
-    let ok_count = markdowns.iter().filter(|m| m.is_some()).count();
-    let err_count = results.len() - ok_count;
+    let mut starved = vec![false; results.len()];
+    let mut ok_count = 0usize;
+    let mut non_err_total = 0usize;
     for (i, r) in results.iter().enumerate() {
         if let Some(md) = &markdowns[i] {
+            non_err_total += 1;
             let title = batch_title(r);
             let head = if title.is_empty() {
                 urls[i].as_str()
@@ -728,6 +421,11 @@ pub(super) fn render_fetch_batch(
                 &urls[i],
                 (!title.is_empty()).then_some(title.as_str()),
             );
+            if sliced_flags[i] && body.trim().is_empty() {
+                starved[i] = true;
+                continue;
+            }
+            ok_count += 1;
             text.push_str(&batch_ok_header(i, head, &urls[i]));
             text.push_str(&body);
             text.push_str(BATCH_MEMBER_SEP);
@@ -739,20 +437,54 @@ pub(super) fn render_fetch_batch(
             text.push_str(&batch_error_block(i, &urls[i], msg));
         }
     }
+    // If every fetched URL was starved to 0 content chars by an impossibly
+    // small batch budget, refuse honestly instead of reporting ok:true with 0 chars.
+    if non_err_total > 0 && ok_count == 0 {
+        let min_recommended = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let title = batch_title(r);
+                let head = if title.is_empty() {
+                    urls[i].as_str()
+                } else {
+                    title.as_str()
+                };
+                batch_ok_header(i, head, &urls[i]).len() + BATCH_MEMBER_SEP.len() + 200
+            })
+            .sum::<usize>();
+        return tool_error_structured(
+            format!(
+                "fetch: max_chars ({budget}) is too small for {} URLs to carry any content (need at least ~{min_recommended} chars)",
+                urls.len()
+            ),
+            "permanent",
+            Some(json!({
+                "code": "input.budget",
+                "budget": budget,
+                "url_count": urls.len(),
+                "min_recommended_max_chars": min_recommended,
+                "next_action": format!(
+                    "increase max_chars to at least {min_recommended}, or fetch fewer URLs per batch"
+                ),
+            })),
+        );
+    }
+    let err_count = results.len() - ok_count;
     let structured_results = results
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let mut o = json!({
                 "url": urls[i],
-                "ok": !is_err(r),
+                "ok": !is_err(r) && !starved[i],
             });
-            if !is_err(r) {
+            if !is_err(r) && !starved[i] {
                 let state = &r["structuredContent"];
                 if state.get("content_ok").and_then(Value::as_bool) == Some(false) {
                     o["content_ok"] = json!(false);
                 }
-                for field in ["shot", "budget_scope", "next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "matched", "stitch_complete", "next_part"] {
+                for field in ["next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "transcript", "transcript_available"] {
                     if let Some(value) = state.get(field)
                         && !value.is_null()
                     {
@@ -770,7 +502,16 @@ pub(super) fn render_fetch_batch(
                     o["changed"] = json!(changed);
                 }
             }
-            if sliced_flags[i] {
+            if starved[i] {
+                o["sliced"] = json!(true);
+                o["content_ok"] = json!(false);
+                o["content_complete"] = json!(false);
+                o["read_status"] = json!("partial");
+                o["code"] = json!("input.budget");
+                o["next_action"] = json!(format!(
+                    "max_chars ({budget}) left 0 content chars for this URL; increase max_chars or refetch alone"
+                ));
+            } else if sliced_flags[i] {
                 o["sliced"] = json!(true);
                 o["content_complete"] = json!(false);
                 o["read_status"] = json!("partial");
@@ -780,7 +521,7 @@ pub(super) fn render_fetch_batch(
             if is_err(r) {
                 o["content_ok"] = json!(false);
                 o["content_complete"] = json!(false);
-                for field in ["shot", "read_status", "next_action"] {
+                for field in ["read_status", "next_action"] {
                     if let Some(value) = r["structuredContent"].get(field) {
                         o[field] = value.clone();
                     }
@@ -821,7 +562,7 @@ pub(super) fn render_fetch_batch(
         .map(|(index, result)| {
             let fetch_debug = &result["_meta"]["com.donsetch/fetch-debug"];
             let mut item = json!({"url": urls[index]});
-            for field in ["tier", "tokens_est"] {
+            for field in ["fetch", "tokens_est"] {
                 if let Some(value) = fetch_debug.get(field)
                     && !value.is_null()
                 {
@@ -833,7 +574,7 @@ pub(super) fn render_fetch_batch(
         .collect::<Vec<_>>();
     let debug = json!({
         "count": results.len(),
-        "budget_tokens": budget_tokens,
+        "max_chars": budget,
         "results": debug_results,
     });
 
@@ -914,9 +655,7 @@ fn batch_title(v: &Value) -> String {
 
 /// The in-content marker appended to a budget-sliced member.
 fn batch_slice_marker(cut: usize, orig: usize) -> String {
-    format!(
-        "\n\n*[budget-sliced: showing {cut} of {orig} chars : refetch this url alone with max_chars for the rest]*"
-    )
+    format!("\n\n*[sliced: {cut}/{orig} chars; refetch alone for rest]*")
 }
 
 /// Slice OK batch markdowns to fit the shared budget. Pure so unit
@@ -926,40 +665,53 @@ pub(super) fn slice_batch_markdowns(
     urls: &[String],
     results: &[Value],
     markdowns: &mut [Option<String>],
-    budget_tokens: usize,
+    budget_chars: usize,
     sliced_flags: &mut [bool],
 ) {
-    let budget_chars = budget_tokens.saturating_mul(4);
+    // Strip source frontmatter before measuring so the budget accounts for the
+    // exact body bytes `render_fetch_batch` emits (never slicing into stripped
+    // frontmatter and leaving 0 body chars).
+    for (i, m) in markdowns.iter_mut().enumerate() {
+        if let Some(md) = m {
+            let title = batch_title(&results[i]);
+            let body = strip_source_frontmatter(
+                md,
+                &urls[i],
+                (!title.is_empty()).then_some(title.as_str()),
+            );
+            *md = body;
+        }
+    }
     let lens: Vec<usize> = markdowns
         .iter()
         .map(|m| m.as_ref().map(|s| s.len()).unwrap_or(0))
         .collect();
     let total: usize = lens.iter().sum();
-    if total > budget_chars && total > 0 {
-        // Everything the composer adds outside the member bodies rides
-        // the same budget: member headers and separators, error text
-        // verbatim, and a reserve for the per-member slicing marker.
-        // The previous shape charged none of it, so a real batch ran
-        // ~9% over its budget (markers alone: N x ~100 chars).
-        const SLICE_MARKER_RESERVE: usize = 120;
-        let mut fixed = 0usize;
-        for (i, r) in results.iter().enumerate() {
-            if lens[i] > 0 {
-                fixed +=
-                    batch_ok_header(i, &batch_title(r), &urls[i]).len() + BATCH_MEMBER_SEP.len();
-                fixed += SLICE_MARKER_RESERVE;
+    let mut fixed = 0usize;
+    for (i, r) in results.iter().enumerate() {
+        if markdowns[i].is_some() {
+            let title = batch_title(r);
+            let head = if title.is_empty() {
+                urls[i].as_str()
             } else {
-                let msg = r
-                    .pointer("/content/0/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("fetch failed");
-                fixed += batch_error_block(i, &urls[i], msg).len();
-            }
+                title.as_str()
+            };
+            fixed += batch_ok_header(i, head, &urls[i]).len() + BATCH_MEMBER_SEP.len();
+        } else {
+            let msg = r
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("fetch failed");
+            fixed += batch_error_block(i, &urls[i], msg).len();
         }
+    }
+    if fixed + total > budget_chars && total > 0 {
+        // Charge each sliced member's marker ONCE inside its own allocation
+        // (never double-charging a separate SLICE_MARKER_RESERVE in `fixed`).
         let pool = budget_chars.saturating_sub(fixed);
         let n_ok = lens.iter().filter(|&&l| l > 0).count().max(1);
         let fair = pool / n_ok;
-        let floor = (pool / n_ok / 4).clamp(300, 4_000).min(fair);
+        let floor = (pool / n_ok / 4).clamp(120, 4_000).min(fair);
         let mut alloc: Vec<usize> = lens
             .iter()
             .map(|&l| {
@@ -1005,14 +757,20 @@ pub(super) fn slice_batch_markdowns(
                 while cut > 0 && !md.is_char_boundary(cut) {
                     cut -= 1;
                 }
-                *m = Some(format!("{}{}", &md[..cut], batch_slice_marker(cut, orig)));
+                if cut == 0 {
+                    // Never emit a fake "showing 0 of N chars" stub claiming ok:true;
+                    // empty string signals `render_fetch_batch` to mark it starved.
+                    *m = Some(String::new());
+                } else {
+                    *m = Some(format!("{}{}", &md[..cut], batch_slice_marker(cut, orig)));
+                }
                 sliced_flags[i] = true;
             }
         }
     }
 }
 
-fn fetch_input(args: &Value, url: &str) -> Result<url::Url, Value> {
+fn fetch_input(url: &str) -> Result<url::Url, Value> {
     // Full parse up front: an unparseable URL would otherwise flow
     // through the whole pipeline with host="" : poisoning domain
     // profiles and producing confusing late errors.
@@ -1037,65 +795,148 @@ fn fetch_input(args: &Value, url: &str) -> Result<url::Url, Value> {
             })),
         ));
     }
-    if let Some(selector) = args.get("selector").and_then(Value::as_str)
-        && scraper::Selector::parse(selector).is_err()
-    {
-        return Err(tool_error_structured(
-            format!("invalid CSS selector: {selector}"),
-            "permanent",
-            Some(json!({
-                "url": url, "code": "selector.invalid", "next_action": "correct the CSS selector syntax",
-            })),
-        ));
-    }
     Ok(parsed_url)
 }
 
-fn fetch_read_options(args: &Value) -> Result<ExtractOptions, Value> {
-    let mut opts = ExtractOptions::default();
-    let preset = match args.get("mode") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(m)) if m == "scan" => Some(800),
-        Some(Value::String(m)) if m == "read" => Some(4_000),
-        Some(Value::String(m)) if m == "deep" => Some(16_000),
-        _ => return Err(tool_error("fetch: mode must be scan, read or deep")),
+/// An argument mistake: permanent, named, before anything is fetched.
+fn args_error(message: impl Into<String>, next_action: &str) -> Value {
+    tool_error_structured(
+        message.into(),
+        "permanent",
+        Some(json!({"code": "fetch.args", "next_action": next_action})),
+    )
+}
+
+/// How a call wants the page's links: as text only, as short handles that
+/// `url` accepts, or as the real addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LinkMode {
+    Off,
+    Handles,
+    Urls,
+}
+
+pub(super) fn link_mode(args: &Value) -> LinkMode {
+    match args.get("links") {
+        Some(Value::Bool(true)) => LinkMode::Urls,
+        Some(Value::String(mode)) if mode == "urls" => LinkMode::Urls,
+        Some(Value::String(mode)) if mode == "handles" => LinkMode::Handles,
+        _ => LinkMode::Off,
+    }
+}
+
+/// The extraction options and the agent's view, from the call's arguments.
+/// Extraction always reads the whole document; the view projects it.
+pub(super) fn fetch_view(args: &Value) -> Result<(ExtractOptions, extract::view::View), Value> {
+    use extract::view::{MUST_CONTAIN_MAX_TERMS, Term, View};
+    let opts = ExtractOptions {
+        include_links: link_mode(args) != LinkMode::Off,
+        link_urls: link_mode(args) == LinkMode::Urls,
+        max_chars: Some(DOCUMENT_MAX_CHARS),
+        ..ExtractOptions::default()
     };
-    opts.focus = args.get("focus").and_then(Value::as_str).map(String::from);
-    opts.max_chars = args
-        .get("max_chars")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(200, 1_048_576))
-        .or(preset);
-    opts.offset = args
-        .get("offset")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(1_000_000_000) as usize;
-    opts.section = args
-        .get("section")
-        .and_then(Value::as_str)
-        .map(String::from);
-    opts.selector = args
-        .get("selector")
-        .and_then(Value::as_str)
-        .map(String::from);
-    opts.toc = args.get("toc").and_then(Value::as_bool).unwrap_or(false);
-    opts.include_links = args.get("links").and_then(Value::as_bool).unwrap_or(false);
-    opts.include_media = args.get("media").and_then(Value::as_bool).unwrap_or(false);
-    opts.must_contain = args
-        .get("must_contain")
-        .and_then(Value::as_str)
-        .map(String::from);
-    Ok(opts)
+    let text = |name: &str| {
+        args.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let flag = |name: &str| args.get(name).and_then(Value::as_bool).unwrap_or(false);
+    let raw_terms: Vec<String> = match args.get("must_contain") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(many)) => many
+            .iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                args_error(
+                    "must_contain: every term must be a string",
+                    "pass a string or an array of strings",
+                )
+            })?,
+        Some(_) => {
+            return Err(args_error(
+                "must_contain must be a string or an array of strings",
+                "pass a string or an array of strings",
+            ));
+        }
+    };
+    if raw_terms.len() > MUST_CONTAIN_MAX_TERMS {
+        return Err(args_error(
+            format!("must_contain takes at most {MUST_CONTAIN_MAX_TERMS} terms"),
+            "split the terms over several calls",
+        ));
+    }
+    let must_contain = raw_terms
+        .iter()
+        .map(|t| Term::parse(t))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| args_error(e, "fix the term: a phrase, or a /regex/ with valid syntax"))?;
+    let view = View {
+        focus: text("focus"),
+        section: text("section"),
+        toc: flag("toc"),
+        must_contain,
+        offset: args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(1_000_000_000) as usize,
+        max_chars: args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .map_or(MAX_CHARS_DEFAULT, |n| {
+                (n as usize).clamp(MAX_CHARS_MIN, MAX_CHARS_MAX)
+            }),
+    };
+    // Each view answers one question; a combination that would silently
+    // drop one of them is refused instead.
+    let probe = !view.must_contain.is_empty();
+    let conflict = |a: &str, b: &str| {
+        args_error(
+            format!("{a} and {b} cannot be combined"),
+            &format!("drop {b}, or make a second call for it"),
+        )
+    };
+    if probe {
+        for (set, name) in [
+            (view.focus.is_some(), "focus"),
+            (view.toc, "toc"),
+            (view.offset > 0, "offset"),
+            (flag("since_last"), "since_last"),
+        ] {
+            if set {
+                return Err(conflict("must_contain", name));
+            }
+        }
+    }
+    if view.toc && view.focus.is_some() {
+        return Err(conflict("toc", "focus"));
+    }
+    if flag("since_last") {
+        for (set, name) in [
+            (view.focus.is_some(), "focus"),
+            (view.section.is_some(), "section"),
+            (view.toc, "toc"),
+            (view.offset > 0, "offset"),
+        ] {
+            if set {
+                return Err(conflict("since_last", name));
+            }
+        }
+    }
+    Ok((opts, view))
 }
 
 /// Fill a buffer with cryptographically random bytes for session ID generation.
 ///
-/// Uses `boring::rand::rand_bytes` (the same source as the QUIC connection-ID
-/// generator in `src/transport/h3.rs`) so the implementation is portable
-/// across all CI targets including Windows.
+/// Uses the OS CSPRNG via `getrandom` (the same source `donsetch-fetch` uses
+/// for its random values), so it is portable across all CI targets including
+/// Windows.
 fn fill_random_bytes(buf: &mut [u8]) -> Result<(), ()> {
-    boring::rand::rand_bytes(buf).map_err(|_| ())
+    getrandom::fill(buf).map_err(|_| ())
 }
 
 /// Substitute `{session}` in a proxy URL with a fresh random 12-hex string.
@@ -1122,20 +963,10 @@ fn substitute_session(raw: &str) -> Result<String, ()> {
 
 /// Fetch one live URL on a route selected once for the whole call.
 pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) -> Value {
-    let parsed_url = match fetch_input(args, url) {
+    let parsed_url = match fetch_input(url) {
         Ok(parsed) => parsed,
         Err(error) => return error,
     };
-    // A rule's tier acts exactly as if the caller had passed it, so it
-    // replaces the argument before anything reads it. Evaluated once, on
-    // the caller's URL: the fallbacks re-enter `fetch_single_inner` with
-    // clones of these arguments and inherit the pin.
-    let pinned_args = rule_pinned_args(args, crate::rules::rules(), &parsed_url);
-    let args = pinned_args.as_ref().unwrap_or(args);
-    if let Err(error) = fetch_read_options(args) {
-        return error;
-    }
-    let budget = Budget::of(args);
     // Preserve persona binding before the pool pick, then freeze that route
     // for the entire call. A related adapter host cannot bind another lane.
     let route = {
@@ -1147,13 +978,13 @@ pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) 
         // `proxy` arg: select a named service-side proxy lane.
         // Credentials never pass through the MCP call, logs, traces, or errors.
         if let Some(lane_name) = args.get("proxy").and_then(Value::as_str) {
-            // Reject proxy unless tier is exactly "1": browser tiers cannot
-            // ride a named lane, and preventing escalation here is simpler and
-            // safer than checking in every downstream path.
-            let requested_tier = args.get("tier").and_then(Value::as_str).unwrap_or("auto");
-            if requested_tier != "1" {
+            // v5 removed the `tier` argument. A lane read stays on the local
+            // engine (a proxied read never escalates to the browser), but
+            // `tier2: "force"` renders directly in the owned browser, which
+            // cannot ride a named lane: reject that combination.
+            if args.get("tier2").and_then(Value::as_str) == Some("force") {
                 return tool_error_structured(
-                    "proxy lane requires tier=\"1\"; set tier=\"1\" to use a named proxy lane (auto and tier=2 may launch a browser that cannot ride a lane)",
+                    "proxy lane cannot be combined with tier2=\"force\": the owned browser cannot ride a named lane; omit tier2 or set it to \"auto\"/\"off\"",
                     "proxy.tier_required",
                     None,
                 );
@@ -1213,7 +1044,7 @@ pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) 
                 }
             };
             // Parse the proxy URL. On failure: error WITHOUT echoing the value.
-            match crate::transport::proxy::Proxy::parse(&resolved_url) {
+            match crate::egress::proxy::Proxy::parse(&resolved_url) {
                 Ok(proxy) => RequestRoute::pinned(proxy),
                 Err(_) => {
                     return tool_error_structured(
@@ -1231,212 +1062,152 @@ pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) 
     };
     let call = FetchCall {
         route,
-        budget,
-        session_stamp: crate::ghost::cache::disk_session_stamp()
-            .unwrap_or_else(|| "legacy:0".into()),
+        session_stamp: crate::state::disk_session_stamp().unwrap_or_else(|| "legacy:0".into()),
     };
-    Box::pin(fetch_single_inner(daemon, args, url, &call)).await
+    let explicit_lang = args
+        .get("lang")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    crate::fetch::layer::CALLER_LANG
+        .scope(
+            explicit_lang,
+            Box::pin(fetch_single_inner(daemon, args, url, &call)),
+        )
+        .await
 }
 
-/// `args` with `tier` replaced by the tier the winning rule for `url`
-/// imposes (see [`rule_tier`]), or `None` when no rule changes it.
-fn rule_pinned_args(args: &Value, rules: &crate::rules::RuleSet, url: &url::Url) -> Option<Value> {
-    let winner = rules.eval(url)?;
-    let tier = rule_tier(args.get("tier").and_then(Value::as_str), &winner.rule)?;
-    let mut pinned = args.clone();
-    pinned["tier"] = json!(tier);
-    Some(pinned)
+/// Classified `rel="next"` link: distinguishes multi-page article pagination
+/// (`"pagination"`, e.g. `?page=2`, `/page/2`, pure `<link rel="next">`) from
+/// sequential chapter/doc/post navigation (`"navigation"`, e.g. `rel="next chapter"`,
+/// `<nav>` next-chapter links on mdBook/Sphinx/arXiv).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NextLink {
+    pub url: String,
+    pub kind: &'static str,
 }
 
-/// The tier a rule imposes on a call, or `None` when the call keeps the
-/// tier it asked for. `requested` is the call's validated `tier`
-/// argument (`None` when absent, read as `auto`). A rule without a
-/// `tier` imposes nothing; an advisory rule applies only to `auto`; a
-/// rule with `tier_enforce` overrides an explicit tier as well.
-fn rule_tier(requested: Option<&str>, rule: &crate::rules::UrlRule) -> Option<&'static str> {
-    let tier = rule.tier?;
-    let explicit = requested.is_some_and(|t| t != "auto");
-    (!explicit || rule.tier_enforce).then_some(tier.as_str())
-}
-
-/// v3 F3: find the rel=next pagination link (rel may carry other
-/// tokens, e.g. rel="next chapter"); resolved against `base`.
+/// v3 F3: find the rel=next pagination/navigation link (rel may carry other
+/// tokens, e.g. rel="next chapter"); resolved against `<base href>` or `base`.
+#[cfg(test)]
 pub(super) fn find_rel_next(html: &str, base: &str) -> Option<String> {
+    find_rel_next_classified(html, base).map(|n| n.url)
+}
+
+pub(super) fn find_rel_next_classified(html: &str, base: &str) -> Option<NextLink> {
     let doc = scraper::Html::parse_document(html);
     let sel = scraper::Selector::parse("link[rel], a[rel]").ok()?;
-    let base = url::Url::parse(base).ok()?;
+    let mut resolve_base = url::Url::parse(base).ok()?;
+    if let Ok(base_sel) = scraper::Selector::parse("base[href]")
+        && let Some(base_el) = doc.select(&base_sel).next()
+        && let Some(href) = base_el.value().attr("href")
+        && let Ok(joined) = resolve_base.join(href)
+        && matches!(joined.scheme(), "http" | "https")
+    {
+        resolve_base = joined;
+    }
     for el in doc.select(&sel) {
         let rel = el.value().attr("rel").unwrap_or_default();
-        if !rel
+        let tokens: Vec<String> = rel
             .split_whitespace()
-            .any(|t| t.eq_ignore_ascii_case("next"))
-        {
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if !tokens.iter().any(|t| t == "next") {
             continue;
         }
         if let Some(href) = el.value().attr("href")
-            && let Ok(joined) = base.join(href)
+            && let Ok(joined) = resolve_base.join(href)
+            && matches!(joined.scheme(), "http" | "https")
         {
-            return Some(joined.to_string());
+            let url_str = joined.to_string();
+            let kind = classify_next_link(&el, &tokens, &url_str);
+            return Some(NextLink { url: url_str, kind });
         }
     }
     None
 }
 
-/// Strip a part's frontmatter (title line, URL line, description
-/// line) : stitched parts share the article's chrome, and the
-/// `*(part N)*` marker already carries the context.
-pub(super) fn strip_part_frontmatter(md: &str) -> String {
-    let lines: Vec<&str> = md.lines().collect();
-    let mut start = 0;
-    if lines.first().is_some_and(|l| l.starts_with("# ")) {
-        start = 1;
+fn classify_next_link(
+    el: &scraper::ElementRef<'_>,
+    rel_tokens: &[String],
+    url: &str,
+) -> &'static str {
+    let lower_url = url.to_ascii_lowercase();
+    let url_looks_paginated = lower_url.contains("page=")
+        || lower_url.contains("p=")
+        || lower_url.contains("/page/")
+        || lower_url.contains("/p/")
+        || lower_url.contains("offset=")
+        || lower_url.contains("cursor=")
+        || lower_url.contains("start=");
+    if url_looks_paginated {
+        return "pagination";
     }
-    if lines.get(start).is_some_and(|l| l.starts_with("http")) {
-        start += 1;
+    if rel_tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "chapter" | "section" | "subsection"))
+    {
+        return "navigation";
     }
-    if lines.get(start).is_some_and(|l| l.starts_with("> ")) {
-        start += 1;
+    let text = el.text().collect::<String>().trim().to_ascii_lowercase();
+    let aria = el
+        .value()
+        .attr("aria-label")
+        .or_else(|| el.value().attr("title"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let label = format!("{text} {aria}");
+    if label.contains("chapter")
+        || label.contains("next post")
+        || label.contains("next article")
+        || label.contains("next section")
+        || label.contains("next topic")
+    {
+        return "navigation";
     }
-    lines[start..].join("\n").trim().to_string()
+    if label.contains("next page") || label.contains("page ") {
+        return "pagination";
+    }
+    // `<a rel="next">` inside `<nav>`/`<footer>` without a pagination URL
+    // pattern is typically sequential chapter/doc navigation (mdBook, Sphinx).
+    if el.value().name() == "a" {
+        let mut cur = el.parent();
+        while let Some(parent) = cur {
+            if let Some(pe) = parent.value().as_element()
+                && matches!(pe.name(), "nav" | "footer" | "aside")
+            {
+                let cls = pe.attr("class").unwrap_or_default().to_ascii_lowercase();
+                if cls.contains("paginat") || cls.contains("pager") {
+                    return "pagination";
+                }
+                return "navigation";
+            }
+            cur = parent.parent();
+        }
+    }
+    "pagination"
 }
 
-fn fetch_url_rewrite(
-    url: &url::Url,
-    args: &Value,
-    no_adapter: bool,
-) -> Option<(String, &'static str)> {
-    crate::adapters::rewrite(url).filter(|(_, name)| {
-        !no_adapter
-            && args.get("tier").and_then(Value::as_str) != Some("2")
-            && args
-                .get("actions")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-            && (args.get("section").and_then(Value::as_str).is_none()
-                || *name == "adapter:stackexchange-api")
-            && args.get("selector").and_then(Value::as_str).is_none()
-    })
+fn fetch_url_rewrite(url: &url::Url, no_adapter: bool) -> Option<(String, &'static str)> {
+    crate::adapters::rewrite(url).filter(|_| !no_adapter)
 }
 
-/// Whether a tier-1 verdict means the ADAPTER rewrite bought
+/// Whether a failed verdict means the ADAPTER rewrite bought
 /// nothing: every non-content verdict, a challenge included. The
 /// adapter is an optimization the caller never asked for, and
-/// adapter endpoints never route to the browser (a `.json` page in
-/// a browser is useless), so a refusal there must retry the page
-/// the caller asked for (#287: every reddit fetch died on a single
-/// `.json` 403 with no browser pass and a one-step trail).
+/// adapter endpoints never render (a `.json` page in a browser is
+/// useless), so a refusal there must retry the page the caller
+/// asked for (#287: every reddit fetch died on a single `.json`
+/// 403 with no second hop and a one-step trail).
 fn adapter_hop_failed(verdict: Verdict, adapter_host: bool, no_adapter: bool) -> bool {
     adapter_host && !no_adapter && !matches!(verdict, Verdict::ContentOk)
 }
 
-// Reddit adapter/session recovery earns an HTTP recheck after initialization.
-// Its saved wall memory must not skip that recovery. Other hosts retain their
-// learned cooldown; explicit browser requests keep precedence.
-// v4.7 V03: JSON data endpoints (reddit `.json`, API dumps) are always Cold:
-// like PDFs, a browser pass cannot improve a raw payload.
-fn fetch_route(
-    state: &crate::ghost::cache::GhostState,
-    host: &str,
-    tier: &str,
-    is_pdf_url: bool,
-    is_json_url: bool,
-    adapter_host: bool,
-    retry_http: bool,
-) -> RouteDecision {
-    if tier == "2" && !is_pdf_url && !is_json_url && !adapter_host {
-        RouteDecision::SkipToSolve
-    } else if tier == "1"
-        || is_pdf_url
-        || is_json_url
-        || adapter_host
-        || (retry_http && matches!(host, "www.reddit.com" | "reddit.com"))
-    {
-        RouteDecision::Cold
-    } else {
-        state.route_for(host)
-    }
-}
-
-/// One legacy-host navigation to seed the reddit session (#291
-/// follow-through): any old.reddit.com response runs its login
-/// flow and seeds the cookies `www.reddit.com` needs before it
-/// serves the real SSR page instead of the humanity interstitial
-/// or the JS shell. The body is discarded; the side effect is the
-/// cookie jar. Returns whether a navigation actually ran.
-async fn reddit_session_hop(
-    daemon: &Arc<Daemon>,
-    u: &url::Url,
-    trace: &mut Trace,
-    route: &RequestRoute,
-) -> bool {
-    let Some(oldu) = crate::adapters::reddit_session_url(u) else {
-        return false;
-    };
-    let t0 = std::time::Instant::now();
-    let hop = daemon
-        .fetcher
-        .fetch_persona_on_route(&oldu, None, Some(route))
-        .await;
-    trace.step(
-        "1",
-        "reddit-session",
-        &format!("status={}", hop.as_ref().map_or(0, |o| o.status)),
-        t0.elapsed().as_millis(),
-    );
-    true
-}
-
-/// Reddit's anonymous identity cookie, `loid`, is the gate for the
-/// direct `.json` endpoint (verified live: loid alone serves the
-/// listing, absent it is refused). When the jar already carries it
-/// the pre-emptive legacy-host hop is a redundant request; without
-/// it the hop is what seeds a session. A refusal on a direct
-/// attempt still runs the one-shot session fallback, so a stale
-/// loid self-heals.
-fn reddit_session_live(cookies: &[CookieRecord]) -> bool {
-    cookies.iter().any(|c| c.name == "loid")
-}
-
-async fn reddit_session_fallback(
-    daemon: &Arc<Daemon>,
-    args: &Value,
-    url: &str,
-    trace: &mut Trace,
-    call: &FetchCall,
-) -> Value {
-    let hop_done = match url::Url::parse(url) {
-        Ok(pu) => reddit_session_hop(daemon, &pu, trace, &call.route).await,
-        Err(_) => false,
-    };
-    let prior = trace.value().as_array().cloned().unwrap_or_default();
-    let mut args2 = args.clone();
-    args2["_reddit_session"] = json!(true);
-    let mut res = Box::pin(fetch_single_inner(daemon, &args2, url, call)).await;
-    if let Some(sc) = res.pointer_mut("/structuredContent") {
-        sc["reddit_session"] = json!(hop_done);
-    }
-    fold_trace_into_result(&mut res, prior);
-    res
-}
-
-/// A reddit page refusal at tier 1 that one session-init retry can
-/// fix (the content host serves the humanity page or the JS shell
-/// to a sessionless client). Never twice (`_reddit_session`
-/// guard), never off the content host.
-fn reddit_session_retry_eligible(verdict: &Verdict, host: &str, args: &Value) -> bool {
-    matches!(verdict, Verdict::Challenge(_) | Verdict::Blocked)
-        && matches!(host, "www.reddit.com" | "reddit.com")
-        && !args
-            .get("_reddit_session")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-}
-
 /// Retry the caller's URL without the adapter rewrite, and fold the
-/// adapter hop's trail in front of the retry's so the escalation
-/// reads as ONE ladder rather than two unrelated hops. The retry
-/// runs the full generic pipeline, which escalates on its own
-/// rules (HTML fetch, ghost, cookie retry).
+/// adapter hop's trail in front of the retry's so the trail reads
+/// as ONE story rather than two unrelated hops. The retry runs the
+/// full generic pipeline, which handles walls on its own rules
+/// (HTML fetch, cookie retry, the optional unlocker).
 #[allow(clippy::too_many_arguments)]
 async fn adapter_fallback(
     daemon: &Arc<Daemon>,
@@ -1445,15 +1216,11 @@ async fn adapter_fallback(
     trace: &mut Trace,
     action: &str,
     why: &str,
-    session_seeded: bool,
     call: &FetchCall,
 ) -> Value {
     trace.step("adapter", action, why, 0);
-    // Try the public page before spending a session-init request. A blocked
-    // or thin Reddit page still gets the existing one-hop session recovery.
-    // Legacy-host caller URLs retry on the content host: `old.`/
-    // `np.` serve a login wall to anonymous clients, so the retry
-    // there could never succeed.
+    // Legacy-host caller URLs retry on the content host: `old.`/`np.` serve a
+    // login wall to anonymous clients, so the retry there could never succeed.
     let retry_url = url::Url::parse(orig_url)
         .ok()
         .and_then(|u| crate::adapters::reddit_content_url(&u))
@@ -1464,7 +1231,6 @@ async fn adapter_fallback(
     };
     let mut args2 = args.clone();
     args2["_no_adapter"] = json!(true);
-    args2["_reddit_session"] = json!(session_seeded);
     let mut res = Box::pin(fetch_single_inner(daemon, &args2, &retry_url, call)).await;
     if let Some(sc) = res.pointer_mut("/structuredContent") {
         sc["adapter_fallback"] = json!(true);
@@ -1507,8 +1273,7 @@ async fn fetch_single_inner(
     call: &FetchCall,
 ) -> Value {
     let t0 = std::time::Instant::now();
-    let budget = call.budget;
-    let parsed_url = match fetch_input(args, url) {
+    let parsed_url = match fetch_input(url) {
         Ok(parsed) => parsed,
         Err(error) => return error,
     };
@@ -1516,7 +1281,7 @@ async fn fetch_single_inner(
 
     // Domain intelligence (v3): the adapters registry may rewrite
     // the URL to the site's own structured endpoint (reddit .json,
-    // npm/PyPI/crates/Go/RubyGems APIs) : one cheap tier-1 request
+    // npm/PyPI/crates/Go/RubyGems APIs) : one cheap local request
     // for structured truth. `orig_url` stays the agent-facing
     // identity: history, handles, and display key on it.
     let no_adapter = args
@@ -1525,7 +1290,7 @@ async fn fetch_single_inner(
         .unwrap_or(false);
     let orig_url = url.to_string();
     let adapter_used: Option<&'static str>;
-    let url = match fetch_url_rewrite(&parsed_url, args, no_adapter) {
+    let url = match fetch_url_rewrite(&parsed_url, no_adapter) {
         Some((new_url, name)) => {
             adapter_used = Some(name);
             new_url
@@ -1540,7 +1305,7 @@ async fn fetch_single_inner(
     let adapter_host = adapter_used.is_some();
 
     // Centralized SSRF guard (sync part): scheme, credentials, localhost/private literals.
-    // DNS-resolved private addresses are checked at transport/browser layers.
+    // DNS-resolved private addresses are checked at the transport layer.
     if let Err(e) = crate::fetch::guards::validate_url_basic(&url) {
         // A rule on the rewrite target: the SSRF advice below would
         // replace the operator's message.
@@ -1556,8 +1321,8 @@ async fn fetch_single_inner(
             })),
         );
     }
-    let mut opts = match fetch_read_options(args) {
-        Ok(opts) => opts,
+    let (opts, view) = match fetch_view(args) {
+        Ok(parsed) => parsed,
         Err(error) => return error,
     };
     let image_text = args
@@ -1568,74 +1333,47 @@ async fn fetch_single_inner(
         .get("since_last")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let stitch = args.get("stitch").and_then(Value::as_bool).unwrap_or(false);
-    let output_opts = opts.clone();
-    if stitch && opts.must_contain.is_none() && !opts.toc {
-        opts.max_chars = Some(1_048_576);
-        opts.offset = 0;
-        if output_opts.offset >= 1_048_576 {
-            return tool_error(
-                "fetch: stitched offset exceeds the 1 MiB article collection limit; use the returned next_part URL and offset",
-            );
-        }
-    }
-    let tier = args.get("tier").and_then(Value::as_str).unwrap_or("auto");
-    let shot = args.get("shot").and_then(Value::as_str);
+    let transcript_req =
+        match crate::adapters::youtube::parse_transcript_arg(args.get("transcript")) {
+            Ok(req) => req,
+            Err(error) => return tool_error(format!("fetch: {error}")),
+        };
 
-    // === v2: fetch-actions : browser control INSIDE fetch ===
-    // A non-empty `actions` array routes the whole call to the
-    // ghost with an action executor: navigate → act → extract.
-    // Parsing/validation happens before any browser time is
-    // spent; a typo in step 5 must not burn a launch on step 1.
-    let actions = match args.get("actions") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => match crate::ghost::actions::parse(v) {
-            Ok(a) => a,
-            Err(e) => return tool_error(format!("fetch: {e}")),
-        },
-    };
-    if !actions.is_empty() {
-        if is_pdf_url_like(&url) {
-            return tool_error(
-                "fetch: actions cannot run on PDFs : fetch the PDF directly instead",
-            );
-        }
-        if tier == "1" {
-            return tool_error(
-                "fetch: actions need the browser : use tier=auto (default) or tier=2",
-            );
-        }
-        return fetch_with_actions(
-            daemon, &url, &url_host, &opts, &actions, shot, image_text, call,
-        )
-        .await;
+    // v5: `actions` was removed with the browser tier. The spec layer
+    // answers it first (like `tier`); this guard is the layer under it.
+    if args.get("actions").is_some_and(|v| !v.is_null()) {
+        return tool_error(
+            "fetch: actions was removed: every web_fetch runs the local engine, with no browser drive",
+        );
     }
 
     let host = url_host;
+    let tier2_mode = match args.get("tier2").and_then(Value::as_str) {
+        Some("force") => CallTier2::Force,
+        Some("off") => CallTier2::Off,
+        _ => CallTier2::Auto,
+    };
+    let explicit_lang = args
+        .get("lang")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
 
     // === PDF early detection ===
-    // Ghost can't render PDFs (Chrome's PDF viewer is a JS shell).
-    // If the URL looks like a PDF, always fetch raw bytes (tier 1)
-    // and route to the DonSheet engine. Never skip tier 1 for PDFs.
-    // Uses the SAME helper as the actions guard : covers both the
-    // `.pdf` suffix and the `/pdf/` path convention (arXiv serves
-    // PDFs at /pdf/1706.03762 with no extension).
-    let is_pdf_url = is_pdf_url_like(&url);
+    // If the URL looks like a PDF, always fetch raw bytes and route
+    // to the DonSheet engine. The check covers both the `.pdf`
+    // suffix and the `/pdf/` path convention (arXiv serves PDFs at
+    // /pdf/1706.03762 with no extension).
+    let is_pdf_url = crate::fetch::guards::is_pdf_url_like(&url);
     // v4.7 V03: JSON data endpoints (`reddit .json`, API dumps) are
-    // terminal at the HTTP tier : a browser cannot improve a
+    // terminal at the local fetch : no further pass can improve a
     // structured payload. Same class PDFs and adapter endpoints
     // already follow.
     let is_json_url = is_json_url_like(&url);
 
-    // === Decision: how to route this fetch? ===
-    // The self-improving loop: the domain profile decides
-    // cold / warm / skip-to-solve / recheck-cold.
-    // Adapter endpoints (reddit .json, package registry APIs) are
-    // plain-GET structured targets : never
-    // need a browser. Force Cold even if a stale profile says
-    // SkipToSolve (from a previous Xvfb failure that poisoned
-    // the domain).
-    // Remember the real origin scheme (v4 phase 0.2: the prober
+    // === Domain state before the fetch ===
+    // Remember the real origin scheme (the prober
     // probes the origin, not a guessed https upgrade).
     {
         let scheme = if url.starts_with("http://") {
@@ -1649,132 +1387,117 @@ async fn fetch_single_inner(
             .unwrap_or(if scheme == "http" { 80 } else { 443 });
         let mut state = daemon.state.lock().await;
         state.note_origin(&host, scheme, port);
-        // Longitudinal identity (v4 phase 0.3): mint or validate
+        // Longitudinal identity: mint or validate
         // the domain persona. Coherence drift or quarantine here
         // re-mints automatically.
         let caps = crate::persona::PersonaCaps::from_profile(daemon.fetcher.profile());
         state.ensure_persona(&host, &caps);
     }
-    // v4 E2: persona locale drives Accept-Language so tier-1 and
-    // the ghost claim one language identity. Viewport/locale for the
-    // browser itself are looked up again at acquire time.
-    let persona_al = {
-        let state = daemon.state.lock().await;
-        match state.personas.get(&host) {
-            Some(p) if p.quarantine_reason.is_none() => {
-                Some(crate::profile::accept_language_with_persona(
-                    &host,
-                    url::Url::parse(&url)
-                        .map(|u| u.path().to_string())
-                        .unwrap_or_else(|_| "/".into())
-                        .as_str(),
-                    &p.locale,
-                ))
-            }
-            _ => None,
-        }
-    };
-    if tier == "auto" && shot.is_none() {
-        let age = daemon
-            .state
-            .lock()
-            .await
-            .human_wall_age(&host, &url, &call.route.id());
-        if let Some(age) = age {
-            let mut trace = Trace::default();
-            trace.step("route", "human-wall-cache", "recent observed refusal", 0);
-            return tool_error_structured(
-                "this exact URL recently required human verification; browser retry skipped",
-                "walled",
-                Some(
-                    json!({"url":url,"code":"wall.captcha","cached":true,"observed_ago_s":age,
-                    "next_action":"use an interactive browser, or tier=1 to recheck HTTP; a new login or route invalidates this short-lived refusal",
-                    "escalation":trace.value()}),
-                ),
-            );
-        }
-    }
-    let retry_http =
-        no_adapter || args.get("_reddit_session").and_then(Value::as_bool) == Some(true);
-    let (route, known_walled) = {
-        let state = daemon.state.lock().await;
-        (
-            fetch_route(
-                &state,
-                &host,
-                tier,
-                is_pdf_url,
-                is_json_url,
-                adapter_host,
-                retry_http,
-            ),
-            state.is_known_walled(&host),
-        )
-    };
-
-    let warm_cookies: Vec<CookieRecord> = match &route {
-        RouteDecision::Warm(c) => c.clone(),
-        _ => Vec::new(),
-    };
-    let is_warm = !warm_cookies.is_empty();
-    let is_recheck = matches!(route, RouteDecision::RecheckCold);
-    let skip_tier1 = matches!(route, RouteDecision::SkipToSolve);
-
-    let mut tier_used = "1";
-    if is_warm {
-        daemon.fetcher.import_cookies(&warm_cookies).await;
-        tier_used = "1(warm)";
-    } else if is_recheck {
-        tier_used = "1(recheck)";
-    } else if skip_tier1 {
-        tier_used = "2-direct";
-    }
-
-    let mut trace = Trace::default();
-    let route_name = match &route {
-        RouteDecision::Cold => "cold",
-        RouteDecision::Warm(_) => "warm",
-        RouteDecision::SkipToSolve => "skip-to-solve",
-        RouteDecision::RecheckCold => "recheck-cold",
-        RouteDecision::SolveCooldown(_) => "solve-cooldown",
-    };
-    trace.step("route", "domain-profile", route_name, 0);
-
-    // Fail-fast memory: the wall survived real-browser passes
-    // recently. Honest error, no browser cycle. The cooldown
-    // lapses on its own; success memories from other layers
-    // (record_cold_ok) clear it on their own cadence.
-    if let RouteDecision::SolveCooldown(retry_in) = route {
+    let age = daemon
+        .state
+        .lock()
+        .await
+        .human_wall_age(&host, &url, &call.route.id());
+    if let Some(age) = age {
+        let mut trace = Trace::default();
+        trace.step("route", "human-wall-cache", "recent observed refusal", 0);
         return tool_error_structured(
-            format!(
-                "known wall at {host} : recent browser passes did not clear it on this host; retrying before {retry_in}s from now would waste a solve cycle"
-            ),
+            "this exact URL recently required human verification",
             "walled",
-            Some(json!({
-                "url": url,
-                "status": 0,
-                "code": "wall.blocked",
-                "retry_in_secs": retry_in,
-                "next_action": "wait for the cooldown, or browse the site with an interactive agent browser (your human session clears walls this host cannot)",
-                "escalation": trace.value(),
-            })),
+            Some(
+                json!({"url":url,"code":"wall.captcha","cached":true,"observed_ago_s":age,
+                    "next_action":"complete this verification in an interactive browser session; a new login or route invalidates this short-lived refusal",
+                    "escalation":trace.value()}),
+            ),
         );
     }
+    let mut trace = Trace::default();
 
-    // === Fetch (tier 1, unless skipped) ===
+    // === YouTube Innertube fast-path ===
+    // Fetches structured video metadata (and opt-in timestamped captions) in
+    // one compact API round-trip instead of downloading a 1.5 MB HTML shell.
+    // Falls back to the generic HTML fetch on any unknown error.
+    let mut yt_transcript_meta: Option<Value> = None;
+    let mut yt_available_tracks: Vec<String> = Vec::new();
+    let mut yt_extracted: Option<extract::Extracted> = None;
+    if !no_adapter
+        && crate::config::cfg().fetch.adapters
+        && crate::adapters::youtube::video_id(&parsed_url).is_some()
+        && let Ok(yt_proxy) = call.route.proxy_for(&orig_url)
+    {
+        let yt_timeout = crate::fetch::layer::CALLER_DEADLINE
+            .try_with(|until| until.saturating_duration_since(std::time::Instant::now()))
+            .ok()
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(std::time::Duration::from_secs(20)))
+            .unwrap_or(std::time::Duration::from_secs(15));
+        match crate::adapters::youtube::fetch_live(
+            &orig_url,
+            &transcript_req,
+            yt_proxy.as_ref(),
+            yt_timeout,
+        )
+        .await
+        {
+            crate::adapters::youtube::LiveOutcome::Video(video) => {
+                trace.step(
+                    "adapter",
+                    "youtube-api",
+                    if video.cached { "hit" } else { "ok" },
+                    video.elapsed_ms,
+                );
+                yt_transcript_meta = video.transcript_meta;
+                yt_available_tracks = video.available_tracks;
+                yt_extracted = Some(video.extracted);
+            }
+            crate::adapters::youtube::LiveOutcome::Unavailable {
+                status,
+                reason,
+                auth_required,
+            } => {
+                let verdict = if auth_required {
+                    Verdict::AuthWall
+                } else {
+                    Verdict::SoftNotFound
+                };
+                trace.step("adapter", "youtube-api", &reason, t0.elapsed().as_millis());
+                return tool_error_structured(
+                    format!("youtube: {reason} ({orig_url})"),
+                    "permanent",
+                    Some(json!({
+                        "url": orig_url,
+                        "status": status,
+                        "verdict": format!("{verdict:?}"),
+                        "next_action": next_action_for(Some(verdict), status, "permanent"),
+                        "escalation": trace.value(),
+                    })),
+                );
+            }
+            crate::adapters::youtube::LiveOutcome::Fallback => {
+                trace.step(
+                    "adapter",
+                    "youtube-api",
+                    "fallback to watch page",
+                    t0.elapsed().as_millis(),
+                );
+            }
+        }
+    }
+
+    // === The local fetch ===
     let mut out: Option<crate::fetch::client::FetchOutcome> = None;
 
     // === v3 F1: search→fetch warm handoff ===
     // Enrichment already fetched the top search results : if
     // this URL is one of them, serve that body, skip the
     // network. One-shot (a second fetch goes to the wire for
-    // freshness); the rest of the pipeline (extraction,
-    // thin→ghost, history) runs unchanged on the cached body.
+    // freshness); the rest of the pipeline (extraction, history)
+    // runs unchanged on the cached body.
     let mut prewarmed = false;
     // Bind the take() result first: a lock guard in the if-let
     // scrutinee would live across the .await below and make the
     // future !Send.
-    let prewarm_entry = if !is_pdf_url {
+    let prewarm_entry = if yt_extracted.is_none() && !is_pdf_url {
         daemon
             .searcher
             .prewarms()
@@ -1786,7 +1509,6 @@ async fn fetch_single_inner(
         None
     };
     if let Some(entry) = prewarm_entry {
-        tier_used = "prewarmed";
         prewarmed = true;
         trace.step("prewarm", "search-handoff", "hit", 0);
         // law 6: make the warm handoff observable in `donsetch status`.
@@ -1794,41 +1516,235 @@ async fn fetch_single_inner(
         out = Some(entry.outcome);
     }
 
-    let mut adapter_session_seeded = false;
-    if !skip_tier1 && !prewarmed {
-        let t0 = std::time::Instant::now();
-        let response = {
-            let request = daemon.fetcher.fetch_persona_on_route(
-                &url,
-                persona_al.as_deref(),
-                Some(&call.route),
+    // Recently expanded Reddit thread hit: serves `offset > 0` pagination and
+    // repeat reads inside the 5-minute TTL in milliseconds with zero network
+    // roundtrips and zero Reddit rate-limit spend.
+    if out.is_none()
+        && yt_extracted.is_none()
+        && !since_last
+        && !no_adapter
+        && crate::config::cfg().fetch.adapters
+        && crate::adapters::reddit_thread::is_reddit_thread_url(&url)
+        && let Some((cached_out, rep)) =
+            crate::adapters::reddit_thread::cached_outcome(&url, &call.route)
+    {
+        trace.step(
+            "adapter",
+            "reddit-expand-cache",
+            &format!("hit (spliced={})", rep.spliced),
+            0,
+        );
+        out = Some(cached_out);
+    }
+
+    // A render already answered this URL inside its learned per-host window:
+    // serve it in microseconds and report its age. `since_last`, sub-hops, PDFs,
+    // and proxied reads (which may target a different egress/region) bypass the
+    // direct-only render cache.
+    let mut rendered_age: Option<u64> = None;
+    let direct_route = call.route.proxy_for(&url).ok().flatten().is_none();
+    if out.is_none()
+        && yt_extracted.is_none()
+        && !since_last
+        && !is_pdf_url
+        && !explicit_lang
+        && direct_route
+        && tier2_mode != CallTier2::Off
+        && args.get("_noscript_hop").is_none()
+    {
+        let ceiling = crate::config::cfg().browser.render_ttl_secs;
+        let effective_ttl = if ceiling > 0 {
+            daemon
+                .state
+                .lock()
+                .await
+                .browser_memory(&host)
+                .effective_render_ttl(ceiling)
+        } else {
+            0
+        };
+        if let Some(cached) = crate::fetch::browser::store::fresh(&url, effective_ttl) {
+            daemon.state.lock().await.note_browser_render_reused(&host);
+            trace.step(
+                "tier2",
+                "render-cache",
+                &format!("{}s old (ttl {}s)", cached.age_secs, effective_ttl),
+                0,
             );
-            let needs_seed = adapter_used == Some("adapter:reddit-json")
-                && !reddit_session_live(&daemon.fetcher.jar_snapshot(&host));
-            if needs_seed {
-                // The structured endpoint and session initialization do not
-                // depend on each other's response. Overlap their network waits.
-                // A usable JSON reply wins immediately; failures still wait
-                // for the session before reading the public SSR page. A jar
-                // that already holds the session skips the hop entirely.
-                let seed = reddit_session_hop(daemon, &parsed_url, &mut trace, &call.route);
-                tokio::pin!(request, seed);
-                tokio::select! {
-                    reply = &mut request => {
-                        if !matches!(&reply, Ok(out) if out.verdict == Verdict::ContentOk) {
-                            adapter_session_seeded = seed.await;
-                        }
-                        reply
-                    },
-                    seeded = &mut seed => {
-                        adapter_session_seeded = seeded;
-                        request.await
-                    },
-                }
-            } else {
-                request.await
+            rendered_age = Some(cached.age_secs);
+            out = Some(cached_render_outcome(call, cached));
+        }
+    }
+
+    // Explicit per-call `tier2: "force"` renders directly in the owned browser,
+    // bypassing tier 1 and learned host skip policies while respecting the
+    // global `browser.tier = off` operator kill-switch.
+    if tier2_mode == CallTier2::Force && out.is_none() && yt_extracted.is_none() {
+        if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
+            return tool_error_structured(
+                "fetch: tier2=force requested, but tier 2 is disabled globally",
+                "permanent",
+                Some(json!({
+                    "url": url,
+                    "code": "browser.disabled",
+                    "next_action": "enable tier 2 with `donsetch browser on`, or omit tier2=\"force\"",
+                    "escalation": trace.value(),
+                })),
+            );
+        }
+        let Some(tier) = crate::fetch::browser::ensure_tier().await else {
+            return tool_error_structured(
+                "fetch: tier2=force requested, but no Bladebro browser binary is installed",
+                "permanent",
+                Some(json!({
+                    "url": url,
+                    "code": "browser.unavailable",
+                    "next_action": "install Bladebro with `donsetch browser install`, or omit tier2=\"force\"",
+                    "escalation": trace.value(),
+                })),
+            );
+        };
+        trace.step(
+            "tier2",
+            "force",
+            "caller requested direct browser render",
+            0,
+        );
+        let budget = browser_budget();
+        let rendered = match tier.render(&url, budget).await {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                trace.step("tier2", "render-error", &format!("failed: {error}"), 0);
+                return tool_error_structured(
+                    format!("browser render failed at {url}: {error}"),
+                    "transient",
+                    Some(json!({
+                        "url": url,
+                        "code": "browser.error",
+                        "next_action": "retry with a higher deadline_ms, or try tier2=\"auto\"",
+                        "escalation": trace.value(),
+                    })),
+                );
             }
         };
+        if let Some(outcome) =
+            finish_render(daemon, &host, &url, call, rendered, None, &mut trace).await
+        {
+            out = Some(outcome);
+        } else {
+            if let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await {
+                return v3;
+            }
+            return tool_error_structured(
+                format!("blocked at {url} : forced browser render returned no usable content"),
+                "walled",
+                Some(json!({
+                    "url": url,
+                    "verdict": "Challenge(Generic)",
+                    "next_action": after_tier2(
+                        "the owned browser read only a wall or empty page : try another egress or source",
+                        &trace,
+                    ),
+                    "escalation": trace.value(),
+                })),
+            );
+        }
+    }
+
+    // A host the ledger has learned to render: local reads wall here, no proven
+    // harvested state covers this URL yet, and a render carried content before —
+    // go browser-first instead of burning the deadline on a doomed identity search.
+    // Direct-only (never proxied), and never for PDF/adapter/JSON/sub-hop reads.
+    if out.is_none()
+        && yt_extracted.is_none()
+        && !since_last
+        && !is_pdf_url
+        && !adapter_host
+        && !is_json_url
+        && direct_route
+        && tier2_mode == CallTier2::Auto
+        && args.get("_noscript_hop").is_none()
+        && let Some((rendered, age)) = tier2_first(daemon, &host, &url, call, &mut trace).await
+    {
+        if age.is_some() {
+            rendered_age = age;
+        }
+        out = Some(rendered);
+    }
+    // If browser-first just rendered and failed (429 / IP backoff, OR a wall on
+    // a host already known to wall tier 1), stop cleanly instead of burning 20s
+    // running a doomed tier-1 identity search from the same IP.
+    if out.is_none() && trace.ran("tier2", "render") && !trace.ran("tier2", "render-error") {
+        let cooldown = daemon
+            .state
+            .lock()
+            .await
+            .browser_memory(&host)
+            .ip_cooldown(crate::state::now())
+            .map(|(rem, reason)| (rem, reason.to_string()));
+        if let Some((rem, reason)) = cooldown {
+            if let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await {
+                return v3;
+            }
+            return tool_error_structured(
+                format!("rate limited at {url} : {reason}"),
+                "transient",
+                Some(json!({
+                    "url": url,
+                    "status": 429,
+                    "verdict": "Blocked",
+                    "retry_after_secs": rem,
+                    "next_action": "the site rate-limited this egress; wait for the cooldown or route via another egress",
+                    "escalation": trace.value(),
+                })),
+            );
+        }
+        let known_walled = daemon
+            .state
+            .lock()
+            .await
+            .profiles
+            .get(&host)
+            .is_some_and(|p| p.wall_fail_streak > 0);
+        if known_walled {
+            if let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await {
+                return v3;
+            }
+            return tool_error_structured(
+                format!(
+                    "blocked at {url} : both tier 1 history and tier 2 browser render hit a wall"
+                ),
+                "walled",
+                Some(json!({
+                    "url": url,
+                    "verdict": "Challenge(Generic)",
+                    "next_action": after_tier2(
+                        "the local engine and the owned browser both read only a wall : try another egress or source",
+                        &trace,
+                    ),
+                    "escalation": trace.value(),
+                })),
+            );
+        }
+    }
+
+    if yt_extracted.is_none() && !prewarmed && out.is_none() {
+        let t0 = std::time::Instant::now();
+        // Leave the browser its share of the deadline: a local attempt that eats
+        // the whole budget never gets to escalate (measured: 46 s of local wall
+        // on a host a render answers in 8 s).
+        let reserve = if tier2_mode == CallTier2::Off {
+            0
+        } else {
+            tier2_reserve_ms(daemon, &host)
+        };
+        let response = with_tier2_reserve(
+            reserve,
+            daemon
+                .fetcher
+                .fetch_persona_on_route(&url, Some(&call.route)),
+        )
+        .await;
         let fetched = match response {
             Ok(o) => o,
             Err(e) => {
@@ -1848,7 +1764,6 @@ async fn fetch_single_inner(
                         &mut trace,
                         "fallback",
                         "transport error : retrying original URL",
-                        adapter_session_seeded,
                         call,
                     )
                     .await;
@@ -1856,7 +1771,7 @@ async fn fetch_single_inner(
                 let kind = fetch_error_kind(&e);
                 let failures = if transport_failure_evidence(&e) {
                     let mut state = daemon.state.lock().await;
-                    state.record_failure(&host, crate::ghost::cache::FailClass::Network);
+                    state.record_failure(&host, crate::state::FailClass::Network);
                     state.recent_network_failures(&host)
                 } else {
                     0
@@ -1887,7 +1802,7 @@ async fn fetch_single_inner(
         let ms = t0.elapsed().as_millis();
         let verdict_str = format!("{:?}", fetched.verdict);
         trace.step(
-            "1",
+            "local",
             "http-fetch",
             &format!("{} status={}", verdict_str, fetched.status),
             ms,
@@ -1895,46 +1810,27 @@ async fn fetch_single_inner(
         out = Some(fetched);
 
         // === Observe the outcome ===
-        // Every fetch teaches the domain profile something : but
-        // only CHALLENGES say anything about walls. A 404, 429,
-        // paywall, or auth wall is an honest terminal answer from
-        // the origin; recording it as "walled" used to poison easy
-        // domains into permanent skip-to-solve (every later fetch
-        // burned a 20s ghost launch on a 404).
+        // Counters for `donsetch status`: only CHALLENGES say anything
+        // about walls. A 404, 429, paywall or auth wall is an honest
+        // terminal answer from the origin. The fetch layer keeps its own
+        // per-origin memory; these never route a fetch.
         let o = out.as_ref().unwrap();
         {
             let mut state = daemon.state.lock().await;
-            // Tier-1 jar flush (v4 phase 1.4): persist the whole
-            // cookie store on every completed navigation, inside
-            // the same record_* save (one state write per fetch,
-            // today's cost class). Browser-true: cookies survive
-            // process restarts, so remote sessions see a RETURNING
-            // visitor, not a fresh jar every run.
-            state.sync_tier1_cookies(&daemon.fetcher.jar_all_snapshot().await);
             match o.verdict {
                 // An adapter endpoint's refusal is not evidence about
                 // the PAGE (reddit's protected `.json` is the known
-                // case, #291): recording it as a domain wall routed
-                // the fallback retry, and every later fetch, around
-                // tier 1 entirely. The fallback below re-probes the
+                // case, #291): recording it as a domain wall
+                // mis-routed the fallback retry and every later fetch.
+                // The fallback below re-probes the
                 // caller's URL itself; its own verdict is what
                 // records a wall. v4.7 V03: the same holds for any
                 // JSON data endpoint : a `.json` challenge says
                 // nothing about the human-facing pages.
                 Verdict::Challenge(_) if adapter_host || is_json_url || is_json_endpoint(o) => {}
-                Verdict::Challenge(_) => {
-                    state.record_failure(&host, crate::ghost::cache::FailClass::Block);
-                    if is_warm {
-                        // Warm cookies went stale : learn the real lifetime.
-                        state.record_warm_stale(&host);
-                    } else {
-                        // Cold (or recheck) was challenged : domain needs tier 2.
-                        let vendor = match &o.verdict {
-                            Verdict::Challenge(v) => Some(format!("{v:?}").to_lowercase()),
-                            _ => None,
-                        };
-                        state.record_cold_walled(&host, vendor.as_deref());
-                    }
+                Verdict::Challenge(vendor) => {
+                    let vendor = format!("{vendor:?}").to_lowercase();
+                    state.record_cold_walled(&host, Some(&vendor));
                 }
                 // API access does not prove the original website wall
                 // cleared (v4.7 V03: nor does a JSON endpoint's success :
@@ -1942,90 +1838,90 @@ async fn fetch_single_inner(
                 Verdict::ContentOk if adapter_host || is_json_url || is_json_endpoint(o) => {
                     state.record_fetch(&host)
                 }
-                Verdict::ContentOk => {
-                    if is_warm {
-                        // Warm succeeded : refresh the cookie vault (write-back).
-                        let snap = daemon.fetcher.jar_snapshot(&host);
-                        state.record_warm_ok(&host, &snap);
-                    } else if known_walled {
-                        // A previously walled site may serve bait to HTTP. Keep
-                        // its wall memory until a browser comparison is equivalent.
-                        state.record_fetch(&host);
-                    } else {
-                        state.record_cold_ok(&host);
+                Verdict::ContentOk => state.record_cold_ok(&host),
+                // Everything else (404, rate-limit, paywall, auth, hard block):
+                // counters only, plus rate-limit pressure for the IP-health guard.
+                _ => {
+                    if o.status == 429 {
+                        state.record_failure(&host, crate::state::FailClass::RateLimited);
                     }
+                    state.record_fetch(&host);
                 }
-                // Everything else (404, rate-limit, paywall, auth,
-                // hard block): counters only, no wall inference.
-                _ => state.record_fetch(&host),
             }
         }
     }
 
-    // v4.7 V03: JSON data endpoints are terminal at the HTTP tier.
+    // === Tier 2 ===
+    // The local engine read a wall or a shell. One owned browser renders the
+    // page and hands back its live DOM; everything below judges that DOM exactly
+    // as it judges a served document. Adapter endpoints and JSON payloads are
+    // terminal locally: a browser cannot improve a structured answer, and an
+    // adapter's refusal says nothing about the page.
+    if !adapter_host && !is_json_url && !is_pdf_url && tier2_mode != CallTier2::Off {
+        let escalated = match out.as_ref() {
+            Some(tier1) => {
+                let proxied = call.route.proxy_for(&url).ok().flatten().is_some();
+                tier2_escalate(daemon, &host, &url, tier1, call, proxied, &mut trace).await
+            }
+            None => None,
+        };
+        if let Some((rendered, age)) = escalated {
+            if age.is_some() {
+                rendered_age = age;
+            }
+            out = Some(rendered);
+        }
+    }
+
+    // v4.7 V03: JSON data endpoints are terminal at the local fetch.
     // The `.json` name or a JSON content type means a structured
-    // payload : a browser pass cannot improve it, it must not gate
-    // the verdict, and it must not trigger a decoy comparison.
+    // payload : nothing downstream can improve it, and it must not
+    // gate the verdict.
     let json_like = is_json_url || out.as_ref().is_some_and(is_json_endpoint);
 
-    // === Verdict gate: everything except ContentOk/Challenge ===
-    // is a terminal, legitimate response : clean error, no ghost.
-    // Challenge on an explicit tier=1 request is also terminal.
+    // === Verdict gate ===
+    // Everything except ContentOk is terminal at the local fetch :
+    // a clean error; there is no second engine. Wall-class verdicts
+    // (Challenge/Blocked) ask the optional unlocker first.
     // Adapter failures (rate-limited .json, registry hiccup)
     // first fall back to the ORIGINAL URL through the generic
     // path : the adapter is an optimization, never a dependency.
     if let Some(o) = &out {
         match o.verdict {
-            Verdict::ContentOk => {
-                // Page-load realism (v4 phase 1.3): background
-                // subresource burst for stealth-relevant hosts.
-                crate::fetch::shadow::maybe_shadow(&daemon.fetcher, &daemon.state, &o.url, o).await;
-            }
+            Verdict::ContentOk => {}
             // A refusal on an ADAPTER endpoint (a challenge
-            // included) is a failed adapter hop, never the end of
-            // the ladder: retry the caller's URL through the generic
-            // pipeline, which escalates to the browser on its own
-            // rules (#287: reddit's `.json` 403 used to end every
+            // included) is a failed adapter hop, never the end:
+            // retry the caller's URL through the generic pipeline
+            // (#287: reddit's `.json` 403 used to end every
             // fetch at exactly this point).
             _ if adapter_hop_failed(o.verdict, adapter_host, no_adapter) => {
                 let why = format!("{:?} : retrying original URL", o.verdict);
                 return adapter_fallback(
-                    daemon,
-                    args,
-                    &orig_url,
-                    &mut trace,
-                    "fallback",
-                    &why,
-                    adapter_session_seeded,
-                    call,
+                    daemon, args, &orig_url, &mut trace, "fallback", &why, call,
                 )
                 .await;
             }
-            // A reddit page (thread, listing, about, wiki) refused
-            // at tier 1 without a session: the humanity page or the
-            // shell. One legacy-host navigation seeds the session,
-            // the retry gets the real SSR page, and the SSR adapter
-            // turns that into the card. Cheap enough to try before
-            // any ghost pass, on tier 1 and on auto alike.
-            _ if reddit_session_retry_eligible(&o.verdict, &host, args) => {
-                return reddit_session_fallback(daemon, args, &url, &mut trace, call).await;
-            }
-            // v4.7 V03: a refused JSON data endpoint is terminal too :
-            // an honest wall error outranks a browser pass on a
-            // payload a browser cannot improve.
-            _ if tier != "1"
-                && !json_like
-                && crate::detect::walls::browser_recovery(
-                    o.status, &o.headers, &o.body, o.verdict,
-                ) => {}
             v => {
                 let kind = verdict_kind(v, o.status);
-                // v3.4: bypass fetch for hard walls (Challenge/Blocked).
-                // Fires on tier != "1" (respect explicit no-escalation).
-                // Skip AuthWall/Paywall/SoftNotFound (credentials/money/dead).
-                if tier != "1"
-                    && matches!(v, Verdict::Challenge(_) | Verdict::Blocked)
-                    && let Some(v3) = try_bypass(daemon, &url, &opts, &mut trace).await
+                // Record a host block failure only after tier 2 has had its
+                // chance (never on normal tier-1 walls that tier 2 is about to
+                // solve, which previously locked out tier 2 on 4-URL batches).
+                if matches!(v, Verdict::Challenge(_))
+                    && !adapter_host
+                    && !is_json_url
+                    && !is_json_endpoint(o)
+                {
+                    daemon
+                        .state
+                        .lock()
+                        .await
+                        .record_failure(&host, crate::state::FailClass::Block);
+                }
+                // The optional unlocker for hard walls (Challenge/
+                // Blocked); skipped for AuthWall/Paywall/SoftNotFound/
+                // ServerError/Empty (credentials/money/dead/5xx/empty).
+                if matches!(v, Verdict::Challenge(_) | Verdict::Blocked)
+                    && let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await
                 {
                     return v3;
                 }
@@ -2040,10 +1936,7 @@ async fn fetch_single_inner(
                 }
                 return tool_error_structured(
                     if human_wall {
-                        format!(
-                            "interactive verification required at {}; browser escalation skipped for a human CAPTCHA",
-                            o.url
-                        )
+                        format!("interactive verification required at {}", o.url)
                     } else {
                         verdict_error(v, o.status, &o.url)
                     },
@@ -2053,10 +1946,8 @@ async fn fetch_single_inner(
                         "status": o.status,
                         "verdict": format!("{:?}", v),
                         "next_action": if human_wall {
-                            "interactive verification required; no automated captcha solver (browser escalation skipped)".to_string()
-                        } else if tier == "1" && !json_like && crate::detect::walls::browser_recovery(o.status, &o.headers, &o.body, v) {
-                            "browser escalation disabled by tier=1; retry with tier=2 or tier=auto".to_string()
-                        } else { next_action_for(Some(v), o.status, kind) },
+                            "complete this verification in an interactive browser session; no automated solver can pass it".to_string()
+                        } else { after_tier2(next_action_for(Some(v), o.status, kind), &trace) },
                         "escalation": trace.value(),
                     })),
                 );
@@ -2074,7 +1965,7 @@ async fn fetch_single_inner(
     // A 200 that isn't JSON on a rewritten endpoint (login walls,
     // HTML error interstitials) bought the adapter nothing : fall
     // back to the original URL through the full generic pipeline
-    // (which still escalates to ghost if the page is a shell).
+    // (which still treats a shell honestly).
     if adapter_host
         && !no_adapter
         && let Some(o) = &out
@@ -2092,27 +1983,72 @@ async fn fetch_single_inner(
             &mut trace,
             "shape-mismatch",
             "structured payload unavailable : retrying original URL",
-            adapter_session_seeded,
             call,
         )
         .await;
     }
 
-    // === Tier-1 extraction (when we have a body) ===
     let want_raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
-    // Accumulates raw HTML when `want_raw=true`: tier-1 sets it from the
-    // decoded response body; tier-2 sets it from the post-solve DOM string.
-    let mut raw_html: Option<String> = None;
-    let mut ghost_html = None;
-    let mut final_ex: Option<extract::Extracted> = None;
-    let mut final_tier: &str = tier_used;
-    let mut final_status: u16 = out.as_ref().map(|o| o.status).unwrap_or(0);
+    // === Local extraction (when we have a body) ===
+    let mut final_ex: Option<extract::Extracted> = yt_extracted;
+    // What answered: the local engine, or a browser that rendered the page.
+    // It travels with the result so a rendered read is never mistaken for a
+    // plain HTTP one.
+    let mut final_fetch: String = out
+        .as_ref()
+        .filter(|o| o.alpn.starts_with("browser:"))
+        .map(|o| o.alpn.clone())
+        .unwrap_or_else(|| "local".to_string());
+    let mut final_status: u16 = if final_ex.is_some() {
+        200
+    } else {
+        out.as_ref().map(|o| o.status).unwrap_or(0)
+    };
     let mut final_url: String = url.clone();
     let mut final_verdict: String = out
         .as_ref()
         .map(|o| format!("{:?}", o.verdict))
         .unwrap_or_else(|| "ContentOk".to_string());
     let mut extraction_wall = None;
+
+    // Reddit shreddit thread continuation (#489): follow `<faceplate-partial>`
+    // more-comments POSTs and `"continue this thread"` deep-branch links on the
+    // same session before extracting the thread card.
+    if !no_adapter
+        && crate::config::cfg().fetch.adapters
+        && let Some(o) = out.as_mut()
+        && matches!(o.verdict, Verdict::ContentOk)
+        && o.alpn != "v5:cache:reddit-expanded"
+        && crate::adapters::reddit_thread::is_reddit_thread_url(&o.url)
+    {
+        let exp_t0 = std::time::Instant::now();
+        let lane_proxy = call.route.proxy_for(&o.url).ok().flatten();
+        if let Some(rep) = crate::adapters::reddit_thread::expand_thread(
+            &daemon.fetcher,
+            o,
+            lane_proxy.as_ref(),
+            !since_last,
+        )
+        .await
+        {
+            trace.step(
+                "adapter",
+                "reddit-expand",
+                &format!(
+                    "requests={} spliced={} remaining={}+{}{}",
+                    rep.requests,
+                    rep.spliced,
+                    rep.remaining_partials,
+                    rep.remaining_deep,
+                    rep.stop_reason
+                        .as_deref()
+                        .map(|r| format!(" stop={r}"))
+                        .unwrap_or_default()
+                ),
+                exp_t0.elapsed().as_millis(),
+            );
+        }
+    }
 
     if let Some(o) = &out
         && matches!(o.verdict, Verdict::ContentOk)
@@ -2123,10 +2059,90 @@ async fn fetch_single_inner(
             .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        // Binary content guard: images, video, audio, etc.
-        // Don't pass binary bytes to extract (mojibake).
+        // Binary content guard: direct raster images (PNG/JPEG/WebP/GIF within
+        // the inline cap) are returned as native MCP image blocks so vision
+        // agents can inspect image URLs directly. All other binaries (archives,
+        // video, audio, oversized files) remain honest permanent errors.
         if crate::fetch::guards::is_binary(&o.body, &ct) {
-            let kind = ct.split(';').next().unwrap_or("unknown").trim();
+            if let Some((mime, dims)) = crate::search::images::inspect_raster_image(&o.body, &ct) {
+                if o.body.len() > crate::search::images::MAX_DIRECT_IMAGE_BYTES {
+                    let mut detail = json!({
+                        "url": o.url,
+                        "mime_type": mime,
+                        "bytes": o.body.len(),
+                        "max_bytes": crate::search::images::MAX_DIRECT_IMAGE_BYTES,
+                        "next_action": "this image exceeds the 8 MiB inline limit; look for a smaller thumbnail or resized asset",
+                    });
+                    if let Some((w, h)) = dims {
+                        detail["width"] = json!(w);
+                        detail["height"] = json!(h);
+                    }
+                    return tool_error_structured(
+                        format!(
+                            "binary image too large: {url} returned {mime} ({} bytes, limit {} bytes)",
+                            o.body.len(),
+                            crate::search::images::MAX_DIRECT_IMAGE_BYTES
+                        ),
+                        "permanent",
+                        Some(detail),
+                    );
+                }
+                if view.is_projection() {
+                    return tool_error_structured(
+                        format!(
+                            "binary image: {url} returned {mime} ({} bytes) : text views (focus/toc/section/must_contain) do not apply to raw images",
+                            o.body.len()
+                        ),
+                        "permanent",
+                        Some(json!({
+                            "url": o.url,
+                            "mime_type": mime,
+                            "next_action": "re-fetch this image URL without focus, toc, section, or must_contain to receive the inline image",
+                        })),
+                    );
+                }
+                use base64::Engine as _;
+                use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+                let dim_text = match dims {
+                    Some((w, h)) => format!(", {w}x{h}"),
+                    None => String::new(),
+                };
+                let mut sc = json!({
+                    "ok": true,
+                    "url": o.url,
+                    "read_status": "image",
+                    "mime_type": mime,
+                    "bytes": o.body.len(),
+                });
+                if let Some((w, h)) = dims {
+                    sc["width"] = json!(w);
+                    sc["height"] = json!(h);
+                }
+                return json!({
+                    "content": [
+                        {
+                            "type": "image",
+                            "data": BASE64_STANDARD.encode(&o.body),
+                            "mimeType": mime,
+                        },
+                        {
+                            "type": "text",
+                            "text": format!(
+                                "Fetched image {} ({mime}{dim_text}, {} bytes)\n",
+                                o.url,
+                                o.body.len()
+                            ),
+                        },
+                    ],
+                    "structuredContent": sc,
+                });
+            }
+            let kind = ct
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
             return tool_error_structured(
                 format!(
                     "binary content: {url} returned {kind} ({} bytes) : not text, cannot extract",
@@ -2135,102 +2151,80 @@ async fn fetch_single_inner(
                 "permanent",
                 Some(json!({
                     "url": url,
-                    "next_action": "this URL is a raw file, not a page : if it is a PDF, fetch it directly (DonSeTch parses PDFs); otherwise look for an HTML landing page via web_search",
+                    "next_action": "this URL is a raw file, not a page : if it is a PDF or raster image (<=8 MiB), fetch it directly; otherwise look for an HTML landing page via web_search",
                 })),
             );
         }
-        // raw passthrough: skip DonSift extraction and capture the decoded
-        // response body.  The normal extraction path is skipped entirely when
-        // raw=true so none of the thin/challenge/ghost-escalation logic below
-        // can promote a clean tier-1 response to a ghost fetch.
+        // raw passthrough (fork patch): skip extraction and return the decoded
+        // body. `o` is the local response, or the rendered DOM when tier 2 already
+        // rendered the page (`o.alpn` starts with "browser:"). None of the
+        // thin/shell/wall judgement below applies to a raw response.
         if want_raw {
-            raw_html = Some(crate::extract::charset::decode(&o.body, &ct));
-            final_url = o.url.clone();
-        } else {
-            match extract::extract_off_worker(&o.body, &ct, &o.url, &opts).await {
-                Ok(e) => {
-                    final_url = o.url.clone();
-                    final_ex = Some(e);
-                }
-                Err(extract::ExtractError::Wall(v)) => {
-                    extraction_wall = Some(v);
-                    final_verdict = format!("{v:?}");
-                    if tier == "1" {
-                        return tool_error_structured(
-                            format!("access wall at {url}: {v:?}"),
-                            "walled",
-                            Some(json!({
-                                "url": url, "status": final_status, "verdict": final_verdict,
-                                "next_action": if matches!(v, Verdict::Challenge(_)) {
-                                    "browser escalation disabled by tier=1; retry with tier=2 or tier=auto".to_string()
-                                } else { next_action_for(Some(v), final_status, "walled") }, "escalation": trace.value(),
-                            })),
-                        );
+            let display_url = if adapter_used.is_some() {
+                orig_url.clone()
+            } else {
+                o.url.clone()
+            };
+            let html = crate::extract::charset::decode(&o.body, &ct);
+            return json!({
+                "content": [{"type": "text", "text": html}],
+                "structuredContent": {
+                    "ok": true,
+                    "raw": true,
+                    "url": display_url,
+                    "tier": final_fetch,
+                    "status": o.status,
+                },
+                "_meta": {
+                    "com.donsetch/fetch-debug": {
+                        "tier": final_fetch,
+                        "status": (o.status != 0).then_some(o.status),
+                        "elapsed_ms": t0.elapsed().as_millis(),
+                        "raw": true,
                     }
+                },
+            });
+        }
+        let read_opts = extract::ExtractOptions {
+            verified: o.verified,
+            ..opts.clone()
+        };
+        match extract::extract_off_worker(&o.body, &ct, &o.url, &read_opts).await {
+            Ok(mut e) => {
+                if not_the_page(&e.markdown, o) {
+                    e.thin = true;
+                } else {
+                    e.markdown = strip_metric_tables(&e.markdown);
                 }
-                Err(extract::ExtractError::SelectorNoMatch {
-                    selector,
-                    inspected,
-                }) => {
-                    return tool_error_structured(
-                        format!("CSS selector {selector:?} matched no elements"),
-                        "permanent",
-                        Some(
-                            json!({"url": orig_url, "code": "selector.nomatch", "elements_inspected": inspected,
-                        "next_action": "correct the selector, or omit it to read the page"}),
-                        ),
-                    );
-                }
-                Err(extract::ExtractError::BadSelector(selector)) => {
-                    return tool_error_structured(
-                        format!("invalid CSS selector: {selector}"),
-                        "permanent",
-                        Some(
-                            json!({"url": orig_url, "code": "selector.invalid", "next_action": "correct the CSS selector syntax"}),
-                        ),
-                    );
-                }
-                Err(e) => {
-                    return tool_error_structured(
-                        format!("content extraction failed: {e}"),
-                        "transient",
-                        Some(json!({
-                            "url": url,
-                            "next_action": "retry with a narrow selector= or focus=; if the page is JS-heavy, tier=2 renders it in a browser",
-                        })),
-                    );
-                }
+                final_url = o.url.clone();
+                final_ex = Some(e);
             }
-        } // else (want_raw) block
+            Err(extract::ExtractError::Wall(v)) => {
+                extraction_wall = Some(v);
+                final_verdict = format!("{v:?}");
+            }
+            Err(e) => {
+                return tool_error_structured(
+                    format!("content extraction failed: {e}"),
+                    "transient",
+                    Some(json!({
+                        "url": url,
+                        "next_action": "retry once; if it fails again, the page is too large or malformed to extract: choose another source",
+                    })),
+                );
+            }
+        }
     }
 
-    let ex_thin = final_ex.as_ref().map(|e| e.thin).unwrap_or(false);
     let challenge = out
         .as_ref()
         .map(|o| crate::detect::walls::browser_recovery(o.status, &o.headers, &o.body, o.verdict))
         .unwrap_or(false)
         || extraction_wall.is_some();
 
-    // Warm cookies that only buy a SHELL are stale cookies : but
-    // the evidence must be a shell, not an extraction gap. A warm
-    // ContentOk whose body is big yet nearly invisible-text-free
-    // (JS shell) means the clearance bought nothing. A body with
-    // rich visible text that extracts thin is a DonSift gap :
-    // killing valid cookies for it is the gallery-page bug.
-    let shell_warm = is_warm && ex_thin && {
-        let o = out.as_ref().unwrap();
-        o.body.len() > 20_000
-            && (crate::detect::walls::visible_text_count(&o.body) as f64 / o.body.len() as f64)
-                < 0.02
-    };
-    if shell_warm {
-        daemon.state.lock().await.record_warm_stale(&host);
-    }
-
-    // Tier-1 links fallback: listing/feed pages over plain
-    // HTTP (Hacker News, indexes) die in the prose pipeline
-    // simply for being link-dense. Try links-keeping
-    // extraction before any ghost work.
+    // Links fallback: listing/feed pages (Hacker News, indexes)
+    // die in the prose pipeline simply for being link-dense. Try
+    // links-keeping extraction before failing.
     if final_ex.as_ref().map(|e| e.thin).unwrap_or(false)
         && !opts.include_links
         && let Some(o) = &out
@@ -2246,27 +2240,29 @@ async fn fetch_single_inner(
         lopts.include_links = true;
         if let Ok(e3) = extract::extract_off_worker(&o.body, &ct, &o.url, &lopts).await
             && !e3.thin
+            && !not_the_page(&e3.markdown, o)
         {
             final_ex = Some(e3);
-            final_tier = "1(links)";
-            trace.step("1", "links-extract", "ok", 0);
+            trace.step("local", "links-extract", "ok", 0);
         }
     }
 
-    // === Tier 2 via ghost (unified) ===
-    // Triggers: explicit tier 2, profile skip-to-solve, challenge
-    // wall, or tier 1 produced only a JS shell on auto tier.
-    // (thin recomputed AFTER the tier-1 links fallback.)
+    // === Walled and shell outcomes ===
+    // v5: one local system, no second engine to escalate to. A
+    // wall-class outcome reaches the optional unlocker once, then
+    // fails honestly; a shell that never hydrated locally fails
+    // honestly too, and a shell is never served as content.
+    // (thin recomputed AFTER the local links fallback.)
     //
     // Exception: very small pages (< 5KB) that came back thin are
     // 404/error pages, not JS shells. JS shells are > 50KB (React
-    // apps, SPAs). A 2KB page with no content is a 404 : don't
-    // waste 20s launching a browser for it.
+    // apps, SPAs). A 2KB page with no content is a 404, never a
+    // shell class.
     let still_thin = final_ex.as_ref().map(|e| e.thin).unwrap_or(false);
     let page_size = out.as_ref().map(|o| o.body.len()).unwrap_or(0);
     // PDF detection: if the response is a PDF (content-type or magic
-    // bytes), never escalate to ghost : Chrome's PDF viewer is a JS
-    // shell with no extractable text. PDFs are handled by DonSheet.
+    // bytes), never render it : a browser PDF viewer is a JS shell
+    // with no extractable text. PDFs are handled by DonSheet.
     let is_pdf_content = out
         .as_ref()
         .map(|o| {
@@ -2284,7 +2280,7 @@ async fn fetch_single_inner(
     // it is only a 404 when the STATUS says so: a 2xx that comes
     // back with no content is a wall or a spinner shell, not a
     // 404 (live case: tiktok's "Please wait..." 12-token fetch
-    // served as ok). Never escalate on a real error status.
+    // served as ok). A real error status is never a shell class.
     let status_2xx = out
         .as_ref()
         .map(|o| (200..300).contains(&o.status))
@@ -2299,365 +2295,271 @@ async fn fetch_single_inner(
     // as DOM text nodes): the extracted "content" is things like
     // `# is_latency_sensitive_broadcast`, `FDSTooltipDef`,
     // `[["low","normal"]]` with no prose (live case: facebook's
-    // tier-1 fetch served that as a successful result). Short,
+    // local fetch served that as a successful result). Short,
     // sentence-free, identifier-dominated text = a shell, not
-    // content: escalate instead of serving garbage.
-    let shell_text =
-        status_2xx && !is_pdf_content && final_ex.as_ref().map(is_framework_shell).unwrap_or(false);
+    // content: fail instead of serving garbage.
+    // The document's own substance verdict (`detect::substance`), read from
+    // its structure at extraction: authoritative for an HTML read. The text
+    // heuristics below stand in only where no verdict exists, and a
+    // verdict of content overrides them (a short real page is content).
+    let page_verdict = final_ex.as_ref().and_then(|e| e.page);
+    let mut page_content = page_verdict.is_some_and(|v| v.is_content());
+    let shell_text = status_2xx
+        && !is_pdf_content
+        && !page_content
+        && final_ex.as_ref().map(is_framework_shell).unwrap_or(false);
     // #282: "the extraction is non-empty" is not a success test. A
-    // challenge interstitial or a chrome-only shell extracted at
-    // tier 1 must escalate (auto) or fail honestly, not serve.
+    // challenge interstitial or a chrome-only shell must fail
+    // honestly, not serve.
+    let verified = out.as_ref().is_some_and(|o| o.verified);
     let challenge_text = status_2xx
+        && !verified
         && final_ex
             .as_ref()
             .map(|e| crate::detect::walls::challenge_text(&e.markdown))
             .unwrap_or(false);
     let chrome_text = status_2xx
         && !is_pdf_content
+        && page_verdict.is_none()
         && final_ex
             .as_ref()
             .map(|e| crate::extract::quality::chrome_only(&e.markdown))
             .unwrap_or(false);
-    // Reddit can answer 200 with a logged-out JS shell. The same cheap
-    // session initialization used for explicit walls belongs before render.
-    if status_2xx
-        && (still_thin || shell_text || challenge_text || chrome_text)
-        && reddit_session_retry_eligible(&Verdict::Blocked, &host, args)
-    {
-        return reddit_session_fallback(daemon, args, &url, &mut trace, call).await;
-    }
-    let need_ghost = !is_pdf_content
-        && !adapter_host // adapter endpoints (reddit .json, registry APIs) are plain GETs
-        && !json_like // v4.7 V03: JSON data endpoints never escalate
-        && ((challenge && tier != "1" && !is_small_404)
-            || skip_tier1
-            || (still_thin && tier == "auto" && !is_small_404)
-            || (shell_text && tier == "auto")
-            || (challenge_text && tier == "auto")
-            || (chrome_text && tier == "auto" && !is_small_404));
-
-    if need_ghost {
-        // Render-cache shortcut: a previously recovered DOM.
-        // Verified non-thin AND non-challenge before serving : the
-        // cache used to store shells and challenge interstitials,
-        // re-serving them forever as ContentOk.
-        if ex_thin
-            && !stitch
-            && tier == "auto"
-            && let Some(rc) = daemon.state.lock().await.render_for(&final_url).cloned()
-            && let Ok(e2) = extract::extract(
-                rc.html.as_bytes(),
-                extract::charset::GHOST_TEXT_CT,
-                &final_url,
-                &opts,
-            )
-            && !e2.thin
-        {
-            // Defense in depth: even if a challenge page slipped into
-            // the cache (pre-fix), don't serve it as ContentOk.
-            let cached_verdict = crate::detect::walls::detect_dom_smart(rc.html.as_bytes());
-            if cached_verdict == Verdict::ContentOk {
-                let vstr = format!("{:?}", cached_verdict);
-                trace.step("cache", "render-hit", "ok", 0);
-                let mut res = finish_result(
-                    &e2,
-                    "render-cache",
-                    final_status,
-                    &vstr,
-                    &final_url,
-                    &trace,
-                    t0.elapsed().as_millis(),
-                );
-                res["_meta"]["ttlMs"] = json!(300_000);
-                res["_meta"]["cacheScope"] = json!("session");
-                if prewarmed {
-                    res["_meta"]["com.donsetch/fetch-debug"]["prewarmed_by_search"] = json!(true);
-                }
-                apply_link_handles(daemon, &mut res).await;
-                return res;
-            }
-        }
-
-        let ghost_result = ghost_escalate(
-            daemon,
-            &url,
-            &host,
-            &opts,
-            challenge || shell_warm || (skip_tier1 && tier != "2"),
-            tier == "2" || opts.selector.is_some(),
-            shot,
-            &mut trace,
-            budget,
-            &call.route,
-            persona_al.as_deref(),
-            &call.session_stamp,
-        )
-        .await;
-        match ghost_result {
-            Ok((e, tier2, status, furl, html)) => {
-                if stitch {
-                    ghost_html = Some((html.clone(), furl.clone()));
-                }
-                // raw passthrough: capture the browser's fully-rendered DOM
-                // so the caller receives post-challenge HTML, not markdown.
-                if want_raw {
-                    raw_html = Some(html);
-                } else {
-                    final_ex = Some(e);
-                }
-                final_tier = tier2;
-                final_status = status;
-                final_url = furl;
-                // Ghost beat the challenge : the verdict should reflect
-                // the actual content, not the tier-1 wall that was
-                // bypassed. Without this, a successfully rendered page
-                // shows "Challenge(DataDome)" in the verdict field.
-                final_verdict = "ContentOk".to_string();
-            }
-            // Before the unlocker gate below: a rule's default kind is
-            // `walled`, which that gate would pay to bypass.
-            Err(GhostFailure::Denied(e)) => {
-                return policy_error_value(&e, &url, Some(trace.value()));
-            }
-            Err(GhostFailure::Failed(msg, kind)) => {
-                // A ghost failure on a warm-routed fetch means the
-                // cookies no longer clear the wall : count it as the
-                // second warm failure so the vault clears (first was
-                // the tier-1 challenge that triggered escalation).
-                if is_warm {
-                    daemon.state.lock().await.record_warm_stale(&host);
-                }
-                // v3.4: ghost hit a hard wall (kind == "walled"),
-                // try bypass unlocker before giving up.
-                if kind == "walled"
-                    && !msg.starts_with("authentication required")
-                    && let Some(v3) = try_bypass(daemon, &url, &opts, &mut trace).await
-                {
-                    return v3;
-                }
-                let observed_gate = if msg.starts_with("authentication required") {
-                    Some(Verdict::AuthWall)
-                } else if msg.starts_with("not found:") {
-                    Some(Verdict::SoftNotFound)
-                } else if msg.starts_with("paywall:") {
-                    Some(Verdict::Paywall)
-                } else {
-                    None
-                };
-                let failed_verdict = if msg.starts_with("browser navigation error:")
-                    || msg.starts_with("browser launch failed:")
-                    || msg.starts_with("browser recovery failed")
-                {
-                    "Unknown".to_string()
-                } else if msg.starts_with("browser document incomplete") {
-                    "Incomplete".to_string()
-                } else {
-                    observed_gate
-                        .map(|v| format!("{v:?}"))
-                        .unwrap_or_else(|| failure_verdict(&final_verdict, kind))
-                };
-                let observed_status = trace
-                    .browser_document
+    // Wall-class: a challenge body, an extraction wall, or an
+    // interstitial behind a 2xx. Shell-class: a client-rendered page
+    // that never hydrated locally. Adapters, JSON payloads and PDFs
+    // are excluded (they are terminal at the local fetch already).
+    let sink_eligible = !is_pdf_content && !adapter_host && !json_like;
+    // Wave W / D5: a scripted micro-document with near-empty extraction is a
+    // throttle/block shell (bloomberg's 502-byte ok:true body), never ok.
+    let micro_shell = sink_eligible
+        && status_2xx
+        && !page_content
+        && out
+            .as_ref()
+            .map(|o| {
+                crate::detect::walls::js_micro_shell(
+                    &o.body,
+                    final_ex.as_ref().map(|e| e.markdown.len()).unwrap_or(0),
+                )
+            })
+            .unwrap_or(false);
+    let mut wall_like = sink_eligible && (challenge || challenge_text);
+    // A document whose structure says it is not content (an app frame, a
+    // sign-in page, a loading placeholder, a notice) is not served, whatever
+    // the fetch layer's contract counted: that contract counts visible
+    // characters, and a navigation frame has plenty.
+    let page_shell = sink_eligible && status_2xx && page_verdict.is_some() && still_thin;
+    // Without a verdict, a body the fetch layer verified as content is served
+    // as extracted: its contract already ruled out an empty shell.
+    let mut shell_like = sink_eligible
+        && !wall_like
+        && (page_shell
+            || (!(verified
+                && final_ex
                     .as_ref()
-                    .map(|d| d.status)
-                    .unwrap_or((final_status != 0).then_some(final_status));
-                // Honest advice: a stall the browser could not clear
-                // is not a network fault (v4.7 D2 : never send an agent
-                // to "another network" for a wall the browser could
-                // not pass).
-                let deadline_stall = msg.contains("deadline");
-                return tool_error_structured(
-                    msg,
-                    kind,
-                    Some(json!({
-                        "url": trace.browser_document.as_ref().map(|d| d.url.as_str()).unwrap_or(&url),
-                        "status": observed_status,
-                        "verdict": failed_verdict,
-                        "next_action": browser_failure_next_action(
-                            &failed_verdict,
-                            deadline_stall,
-                            observed_gate.or_else(|| out.as_ref().map(|o| o.verdict)),
-                            observed_status.unwrap_or(0),
-                            kind,
-                        ),
-                        "escalation": trace.value(),
-                    })),
-                );
-            }
-        }
-    }
-
-    // === v3 F3: article pagination stitching ===
-    // rel=next chains walked to a bounded budget: one call returns
-    // the whole article with part markers instead of eight calls.
-    let mut stitched_parts: usize = 1;
-    let mut stitch_next = None;
-    if stitch && output_opts.must_contain.is_none() && !output_opts.toc {
-        const STITCH_MAX_PARTS: usize = 6;
-        const STITCH_BUDGET: usize = 1_048_576;
-        let base = ghost_html.or_else(|| {
-            out.as_ref()
-                .filter(|o| o.verdict == Verdict::ContentOk && o.url == final_url)
-                .map(|o| {
-                    let ct = o
-                        .headers
-                        .iter()
-                        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default();
-                    (crate::extract::charset::decode(&o.body, &ct), o.url.clone())
-                })
-        });
-        if let Some((html, base_url)) = base
-            && let Some(ex) = final_ex.as_mut()
-        {
-            let base_host = url::Url::parse(&base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(String::from));
-            let mut visited = std::collections::HashSet::from([base_url.clone()]);
-            let mut next = find_rel_next(&html, &base_url);
-            if let Some(offset) = ex.next_offset.take() {
-                if let Some(marker) = ex.markdown.rfind("\n\n*[truncated : continue") {
-                    ex.markdown.truncate(marker);
-                }
-                stitch_next = Some(
-                    json!({"url": base_url, "offset": offset, "reason": "article collection limit"}),
-                );
-                next = None;
-            }
-            while let Some(next_url) = next.take() {
-                stitch_next = Some(
-                    json!({"url": next_url, "offset": 0, "reason": "part limit or unavailable part"}),
-                );
-                if stitched_parts >= STITCH_MAX_PARTS || ex.markdown.len() + 200 >= STITCH_BUDGET {
-                    break;
-                }
-                if !visited.insert(next_url.clone()) {
-                    stitch_next = Some(json!({"url": next_url, "reason": "pagination cycle"}));
-                    break;
-                }
-                // Hijack guard: never follow rel=next off-host.
-                let Ok(nu) = url::Url::parse(&next_url) else {
-                    break;
-                };
-                if nu.host_str().map(String::from) != base_host {
-                    break;
-                }
-                let fetched = match daemon.fetcher.fetch(&next_url).await {
-                    Ok(o2)
-                        if matches!(o2.verdict, Verdict::ContentOk)
-                            && url::Url::parse(&o2.url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(String::from))
-                                == base_host =>
-                    {
-                        o2
-                    }
-                    _ => break,
-                };
-                if fetched.url != next_url && !visited.insert(fetched.url.clone()) {
-                    stitch_next =
-                        Some(json!({"url": fetched.url, "reason": "redirected pagination cycle"}));
-                    break;
-                }
-                trace.step(
-                    "stitch",
-                    "fetch-part",
-                    &next_url,
-                    fetched.elapsed.as_millis(),
-                );
-                let ct2 = fetched
-                    .headers
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                let html2 = crate::extract::charset::decode(&fetched.body, &ct2);
-                let mut popts = opts.clone();
-                popts.max_chars = Some(
-                    STITCH_BUDGET
-                        .saturating_sub(ex.markdown.len() + 40)
-                        .max(200),
-                );
-                match extract::extract_off_worker(&fetched.body, &ct2, &fetched.url, &popts).await {
-                    Ok(mut pe) => {
-                        if pe.thin {
-                            break;
-                        }
-                        if let Some(offset) = pe.next_offset {
-                            if let Some(marker) = pe.markdown.rfind("\n\n*[truncated : continue") {
-                                pe.markdown.truncate(marker);
-                            }
-                            stitch_next = Some(
-                                json!({"url": fetched.url, "offset": offset, "reason": "article collection limit"}),
-                            );
-                        } else {
-                            stitch_next = None;
-                        }
-                        let md = strip_part_frontmatter(&pe.markdown);
-                        stitched_parts += 1;
-                        ex.markdown
-                            .push_str(&format!("\n\n---\n\n*(part {stitched_parts})*\n\n"));
-                        ex.markdown.push_str(&md);
-                        ex.total_chars = ex.markdown.len();
-                        if pe.next_offset.is_some() {
-                            break;
-                        }
-                        next = find_rel_next(&html2, &fetched.url);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
-    if stitch
-        && output_opts.must_contain.is_none()
-        && !output_opts.toc
-        && let Some(ex) = final_ex.as_mut()
+                    .is_some_and(|e| !e.markdown.trim().is_empty()))
+                && (shell_text || chrome_text || micro_shell || (still_thin && !is_small_404))));
+    // An anonymous read the site redirected to its sign-in endpoint: the
+    // final page is a login form, never the requested content.
+    let mut login_redirected = sink_eligible
+        && status_2xx
+        && out
+            .as_ref()
+            .is_some_and(|o| crate::detect::substance::login_redirect(&url, &o.url));
+    let mut auth_gate = login_redirected
+        || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
+        || (page_verdict.is_none()
+            && out
+                .as_ref()
+                .map(|o| crate::detect::walls::auth_shell(&o.body))
+                .unwrap_or(false));
+    // Post-extraction tier-2 rescue: when tier 1 returned HTTP 200 ContentOk so
+    // it skipped the first gate, yet our extractor proved the document is an
+    // unhydrated JS shell (e.g. Canva/Nordstrom) or an embedded challenge page,
+    // record the local miss (so tier2_first can learn the host) and escalate once.
+    if (wall_like || (shell_like && !auth_gate))
+        && tier2_mode != CallTier2::Off
+        && !trace.ran("tier2", "render")
+        && !final_fetch.starts_with("browser:")
+        && sink_eligible
+        && let Some(prev) = out.as_ref()
     {
-        let (slice, next) = extract::paginate_public(
-            &ex.markdown,
-            output_opts.offset,
-            output_opts.max_chars.unwrap_or(16_000),
+        {
+            let vendor = extraction_wall.and_then(|v| match v {
+                Verdict::Challenge(vendor) => Some(format!("{vendor:?}").to_lowercase()),
+                _ => None,
+            });
+            daemon
+                .state
+                .lock()
+                .await
+                .record_cold_walled(&host, vendor.as_deref());
+        }
+        let stub = crate::fetch::client::FetchOutcome {
+            route: prev.route.clone(),
+            url: prev.url.clone(),
+            status: prev.status,
+            alpn: prev.alpn.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            redirects: prev.redirects,
+            cache: prev.cache,
+            used_pool: prev.used_pool,
+            verdict: if wall_like {
+                extraction_wall.unwrap_or(Verdict::Challenge(Vendor::Generic))
+            } else {
+                prev.verdict
+            },
+            elapsed: prev.elapsed,
+            verified: false,
+            class: if wall_like {
+                donsetch_fetch::Class::WallIdentity
+            } else {
+                donsetch_fetch::Class::Shell
+            },
+            gate: prev.gate,
+        };
+        let proxied = call.route.proxy_for(&url).ok().flatten().is_some();
+        if let Some((rendered_out, age)) =
+            tier2_escalate(daemon, &host, &url, &stub, call, proxied, &mut trace).await
+        {
+            if age.is_some() {
+                rendered_age = age;
+            }
+            let read_opts = extract::ExtractOptions {
+                verified: false,
+                ..opts.clone()
+            };
+            match extract::extract_off_worker(
+                &rendered_out.body,
+                "text/html; charset=utf-8",
+                &rendered_out.url,
+                &read_opts,
+            )
+            .await
+            {
+                Ok(mut e) => {
+                    if not_the_page(&e.markdown, &rendered_out) {
+                        e.thin = true;
+                    } else {
+                        e.markdown = strip_metric_tables(&e.markdown);
+                    }
+                    let rendered_login =
+                        crate::detect::substance::login_redirect(&url, &rendered_out.url);
+                    let rendered_pv = e.page;
+                    page_content = rendered_pv.is_some_and(|v| v.is_content());
+                    login_redirected = rendered_login;
+                    auth_gate = rendered_login
+                        || rendered_pv == Some(crate::detect::substance::Verdict::AuthGate)
+                        || (rendered_pv.is_none()
+                            && crate::detect::walls::auth_shell(&rendered_out.body));
+                    final_fetch = rendered_out.alpn.clone();
+                    final_status = rendered_out.status;
+                    final_url = rendered_out.url.clone();
+                    final_verdict = "ContentOk".to_string();
+                    if !wall_like && !auth_gate && !e.thin {
+                        daemon.state.lock().await.note_browser_shell_rescue(&host);
+                    }
+                    out = Some(rendered_out);
+                    final_ex = Some(e);
+                    extraction_wall = None;
+                    wall_like = false;
+                    shell_like = false;
+                }
+                Err(extract::ExtractError::Wall(v)) => {
+                    extraction_wall = Some(v);
+                    final_verdict = format!("{v:?}");
+                    wall_like = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if wall_like {
+        let v = extraction_wall.unwrap_or(Verdict::Challenge(Vendor::Generic));
+        // The optional unlocker: a paid opt-in reached after a local
+        // failure, never a tier. No key = inert.
+        if matches!(v, Verdict::Challenge(_) | Verdict::Blocked)
+            && let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await
+        {
+            return v3;
+        }
+        let kind = verdict_kind(v, final_status);
+        let msg = match v {
+            Verdict::Challenge(Vendor::Generic) => format!(
+                "blocked at {url} : the page serves an anti-bot challenge that did not clear"
+            ),
+            _ => verdict_error(v, final_status, &url),
+        };
+        return tool_error_structured(
+            msg,
+            kind,
+            Some(json!({
+                "url": url,
+                "status": final_status,
+                "verdict": format!("{v:?}"),
+                "next_action": after_tier2(next_action_for(Some(v), final_status, kind), &trace),
+                "escalation": trace.value(),
+            })),
         );
-        ex.markdown = slice;
-        ex.next_offset = next;
-        ex.tokens_est = ex.markdown.len() / 4;
+    }
+    if shell_like || login_redirected {
+        // A document with no content that tells script-less clients where
+        // to go (`<noscript><meta http-equiv=refresh>`, duckduckgo's HTML
+        // site) is followed once, on the same site: it is the site's own
+        // answer for a client like this one.
+        if !login_redirected
+            && args.get("_noscript_hop").is_none()
+            && let Some(o) = out.as_ref()
+            && let Some(target) = noscript_hop(&o.body, &o.url)
+        {
+            trace.step("local", "noscript-redirect", &target, 0);
+            let prior = match trace.value() {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            };
+            let mut args2 = args.clone();
+            args2["_noscript_hop"] = json!(true);
+            let mut res = Box::pin(fetch_single_inner(daemon, &args2, &target, call)).await;
+            fold_trace_into_result(&mut res, prior);
+            return res;
+        }
+        // A thin shell whose visible content is sign-in prompts, or a read
+        // redirected to a sign-in endpoint, is an authentication gate, not a
+        // hydration failure: the honest answer a browser would give.
+        if login_redirected || auth_gate {
+            return tool_error_structured(
+                format!(
+                    "login required at {url} : the page is an authentication gate and served no public content"
+                ),
+                "permanent",
+                Some(json!({
+                    "url": url,
+                    "status": final_status,
+                    "verdict": "AuthWall",
+                    "next_action": "the page needs a signed-in session, which fetch does not carry; choose a public source for this content",
+                    "escalation": trace.value(),
+                })),
+            );
+        }
+        let (msg, kind, action) = shell_failure(&url, page_verdict, out.as_ref());
+        return tool_error_structured(
+            msg,
+            kind,
+            Some(json!({
+                "url": url,
+                "status": final_status,
+                "verdict": "Incomplete",
+                "next_action": after_tier2(action, &trace),
+                "escalation": trace.value(),
+            })),
+        );
     }
 
     let Some(ex) = final_ex else {
-        // raw passthrough: when raw=true and a tier (1 or 2) produced HTML,
-        // raw_html is set and final_ex is None.  Return the HTML directly,
-        // bypassing DonSift extraction, link-handle binding, and all
-        // post-extraction logic (none of which applies to a raw response).
-        if let Some(html) = raw_html {
-            let display_url = if adapter_used.is_some() {
-                orig_url.clone()
-            } else {
-                final_url.clone()
-            };
-            return json!({
-                "content": [{"type": "text", "text": html}],
-                "structuredContent": {
-                    "ok": true,
-                    "raw": true,
-                    "url": display_url,
-                    "tier": final_tier,
-                    "status": final_status,
-                },
-                "_meta": {
-                    "com.donsetch/fetch-debug": {
-                        "tier": final_tier,
-                        "status": (final_status != 0).then_some(final_status),
-                        "elapsed_ms": t0.elapsed().as_millis(),
-                        "raw": true,
-                    }
-                },
-            });
-        }
         return tool_error_structured(
-            "all fetch tiers exhausted : no response received",
+            "fetch produced no usable response",
             "permanent",
             Some(json!({
                 "url": url,
@@ -2669,10 +2571,16 @@ async fn fetch_single_inner(
     };
 
     // #282: a challenge interstitial or a chrome-only shell is not
-    // content, whatever tier produced it. The failure is "walled"
-    // so the escalation ladder (ghost, a configured unlocker) can
-    // engage instead of the agent trusting navigation boilerplate.
-    if let Some((msg, kind, action)) = content_fail(&ex.markdown, &url, final_status) {
+    // content, whatever produced it. The failure is "walled" so the
+    // optional unlocker can engage instead of the agent trusting
+    // navigation boilerplate.
+    if let Some((msg, kind, action)) = content_fail(
+        &ex.markdown,
+        &url,
+        final_status,
+        verified,
+        ex.page.is_some(),
+    ) {
         return tool_error_structured(
             msg,
             kind,
@@ -2680,18 +2588,20 @@ async fn fetch_single_inner(
                 "url": url,
                 "status": final_status,
                 "verdict": "Challenge(Generic)",
-                "next_action": action,
+                "next_action": after_tier2(action, &trace),
                 "escalation": trace.value(),
             })),
         );
     }
 
     // Final shell gate: a framework dump (React server renders)
-    // must never ship as successful content regardless of the tier
-    // that produced it (live case: facebook's solve returned React
-    // internals as markdown with a clean verdict). Honest fail
-    // with the repair hint instead of garbage "success".
-    if is_framework_shell(&ex) {
+    // must never ship as successful content regardless of what
+    // produced it (live case: facebook returned React internals
+    // as markdown with a clean verdict). Never override documents
+    // whose HTML structure already proved real content (`page_content`),
+    // PDFs, or JSON payloads — short code/changelog/contact pages
+    // legitimately carry paths, version numbers, and identifiers.
+    if !is_pdf_content && !page_content && !json_like && is_framework_shell(&ex) {
         return tool_error_structured(
             format!(
                 "blocked at {url} : the site renders an app shell without real content for non-interactive clients"
@@ -2700,16 +2610,18 @@ async fn fetch_single_inner(
             Some(json!({
                 "url": url,
                 "verdict": "Challenge(Generic)",
-                "next_action": "use an agent browser to browse sites like these; retry later",
+                "next_action": after_tier2(
+                    "open the page in an interactive browser session; retry later".to_string(),
+                    &trace,
+                ),
                 "escalation": trace.value(),
             })),
         );
     }
 
-    // Small 404 page: if we didn't escalate to ghost (is_small_404)
-    // and the extraction is still thin/empty, return "not found".
-    // This is honest : the page exists (HTTP 200) but has no content.
-    // Could be a non-existent product, a deleted page, or a soft 404.
+    // Small 404 page: a small error-status page with no content and
+    // no wall class is "not found", not a shell. The page may not
+    // exist, be deleted, or require JavaScript.
     if is_small_404 {
         return tool_error_structured(
             format!(
@@ -2734,80 +2646,105 @@ async fn fetch_single_inner(
     } else {
         final_url.clone()
     };
+    // The document is whole here; the view projects it. OCR text joins the
+    // document first, so every view (a probe, focus) searches it too.
+    let mut ex = ex;
+    let document = ex.markdown.clone();
+    let ocr_state = if image_text {
+        let (section, state) = image_ocr(daemon, &ex.images).await;
+        ex.markdown.push_str(&section);
+        Some(state)
+    } else {
+        None
+    };
+    let incomplete = ex
+        .partial
+        .as_ref()
+        .map(|p| match p.items_total {
+            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
+            None => format!("{}: {} items loaded", p.reason, p.items_found),
+        })
+        .or_else(|| {
+            ex.next_offset.map(|_| {
+                format!("the document is longer than the {DOCUMENT_MAX_CHARS}-char read limit")
+            })
+        });
+    let rendered =
+        extract::view::render_with_lang(&ex.markdown, &view, incomplete.as_deref(), Some(&ex.lang));
+    ex.markdown = rendered.text;
+    ex.next_offset = rendered.next_offset;
+    ex.tokens_est = ex.markdown.len() / 4;
+
     let mut res = finish_result(
         &ex,
-        final_tier,
+        &final_fetch,
         final_status,
         &final_verdict,
         &display_url,
         &trace,
         t0.elapsed().as_millis(),
     );
-    maybe_record_agent_outcome(daemon, &host, &opts, &ex, &final_verdict);
+    // A resumed read continues text the caller already holds: the title and
+    // source line belong to the first chunk, and repeating them would put a
+    // second H1 into the stitched document.
+    if view.offset > 0
+        && let Some(cell) = res.pointer_mut("/content/0/text")
+    {
+        *cell = json!(ex.markdown.trim_start_matches('\n'));
+    }
+    if let Some(sc) = res.pointer_mut("/structuredContent") {
+        if !ex.thin {
+            sc["read_status"] = json!(match (rendered.status, ex.partial.is_some()) {
+                ("content", true) => "partial",
+                (status, _) => status,
+            });
+            sc["content_complete"] = json!(rendered.complete && ex.partial.is_none());
+        }
+        if let Some(state) = rendered.state.as_object() {
+            for (key, value) in state {
+                sc[key] = value.clone();
+            }
+        }
+        if rendered.verdict.is_some()
+            && let Some(object) = sc.as_object_mut()
+        {
+            object.remove("content_kind");
+        }
+        if let Some(state) = ocr_state {
+            sc["image_text"] = state;
+        }
+        // A rendered answer is a snapshot of a live page, not a live HTTP read:
+        // the caller can tell, and knows a re-read may cost another render.
+        if final_fetch.starts_with("browser:") {
+            sc["rendered"] = json!(true);
+            sc["transport"] = json!(final_fetch);
+            if let Some(age) = rendered_age {
+                sc["rendered_age_ms"] = json!(age.saturating_mul(1000));
+            }
+        }
+        if let Some(tmeta) = yt_transcript_meta {
+            sc["transcript"] = tmeta;
+        } else if !yt_available_tracks.is_empty() {
+            sc["transcript_available"] = json!(yt_available_tracks);
+        }
+        if let Some(next) = out
+            .as_ref()
+            .filter(|o| o.verdict == Verdict::ContentOk && adapter_used.is_none())
+            .and_then(|o| next_page(&o.body, &o.url))
+        {
+            sc["next_page"] = json!(next.url);
+            sc["next_page_kind"] = json!(next.kind);
+        }
+    }
+    maybe_record_agent_outcome(daemon, &host, &view, &ex, &final_verdict, rendered.verdict);
     if daemon.state.lock().await.is_flaky(&host) {
         res["structuredContent"]["stability"] = json!("flaky");
     }
     if prewarmed {
         res["_meta"]["com.donsetch/fetch-debug"]["prewarmed_by_search"] = json!(true);
     }
-    if stitch
-        && output_opts.must_contain.is_none()
-        && !output_opts.toc
-        && let Some(sc) = res.pointer_mut("/structuredContent")
-    {
-        sc["stitched"] = json!(stitched_parts);
-        sc["stitch_complete"] = json!(stitch_next.is_none());
-        if let Some(next_part) = stitch_next {
-            sc["content_complete"] = json!(false);
-            sc["read_status"] = json!("partial");
-            sc["next_part"] = next_part;
-        }
-    }
-    apply_link_handles(daemon, &mut res).await;
-    // v3 anti-cloak: a known-walled domain passing tier-1 cold
-    // cleanly is suspicious. One equivalence check; a warning is
-    // stamped, never a silent pass.
-    let mut cloak_warning: Option<String> = None;
-    // Compare suspicious HTTP-only content once. A recovery already observed
-    // this browser document, and explicit tier 1 must not launch a browser.
-    // v4.7 V03: JSON data endpoints and PDFs are terminal at the HTTP
-    // tier : the equivalence comparison needs a browser-readable
-    // document, and a data payload is not one.
-    if known_walled
-        && !adapter_host
-        && !skip_tier1
-        && !is_warm
-        && !need_ghost
-        && !json_like
-        && !is_pdf_content
-        && tier != "1"
-    {
-        let started = std::time::Instant::now();
-        trace.step("2", "anti-cloak", "started", 0);
-        let outcome = match anticloak_check(daemon, &url, &ex.markdown, budget, &call.route).await {
-            CloakComparison::Equivalent => {
-                daemon.state.lock().await.record_cold_ok(&host);
-                "equivalent"
-            }
-            CloakComparison::Divergent(note) => {
-                cloak_warning = Some(note);
-                "divergent"
-            }
-            CloakComparison::Unavailable(reason) => reason,
-        };
-        trace.step("2", "anti-cloak", outcome, started.elapsed().as_millis());
-        res["_meta"]["com.donsetch/fetch-debug"]["escalation"] = trace.value();
-    }
-    if let Some(note) = &cloak_warning {
-        if let Some(cell) = res.pointer_mut("/content/0/text")
-            && let Some(md) = cell.as_str().map(String::from)
-        {
-            *cell = json!(format!("*[cloak_suspected: {note}]*\n\n{md}"));
-        }
-        if let Some(sc) = res.pointer_mut("/structuredContent") {
-            sc["cloak_suspected"] = json!(true);
-            sc["cloak_note"] = json!(note);
-        }
+    if !opts.link_urls {
+        apply_link_handles(daemon, &mut res).await;
     }
 
     // v3 freshness: the server's own Last-Modified, when it
@@ -2823,50 +2760,699 @@ async fn fetch_single_inner(
     {
         sc["server_modified"] = json!(lm);
     }
-    if opts.focus.is_none()
-        && opts.section.is_none()
-        && opts.selector.is_none()
-        && !opts.toc
-        && opts.must_contain.is_none()
-        && !stitch
-    {
-        apply_page_history(
-            daemon,
-            &mut res,
-            &display_url,
-            PageFacts {
-                fingerprint: ex.fingerprint.as_deref(),
-                markdown: &ex.markdown,
-                title: ex.title.as_deref(),
-                complete: opts.offset == 0
-                    && ex.next_offset.is_none()
-                    && !ex.thin
-                    && ex.partial.is_none(),
-            },
-            since_last,
-        );
-    }
-    if image_text {
-        apply_image_ocr(daemon, &mut res, &ex.images).await;
-    }
+    // Every read records the page for since_last; only a since_last call
+    // replaces its output with the change report. A path that builds its
+    // markdown without the block extractor (text fallback, feeds, data
+    // rescue) has no fingerprint of its own, so the page's text is
+    // fingerprinted here: an unfingerprinted read could never be checked
+    // for change, and a news front page paid full price on every call.
+    let own_fingerprint = ex.fingerprint.clone().or_else(|| {
+        (!ex.thin && !document.trim().is_empty())
+            .then(|| crate::pages::history::PageHistory::fingerprint(&document))
+    });
+    apply_page_history(
+        daemon,
+        &mut res,
+        &display_url,
+        PageFacts {
+            fingerprint: own_fingerprint.as_deref(),
+            markdown: &document,
+            title: ex.title.as_deref(),
+            complete: incomplete.is_none() && !ex.thin,
+        },
+        since_last,
+    );
     res
 }
 
-/// Unified tier-2: ghost render + cookie harvest + tier-1 retry,
-/// then pick the candidate with the best content yield. Ok ONLY
-/// when a candidate extracts as real content : a shell is a
-/// failure, never a success. This is the loop the design always
-/// promised: escalate, render, hand cookies back to tier 1.
+/// The same-host page an HTML document names as its next one
+/// (`rel="next"`), classified as `"pagination"` vs `"navigation"`.
+fn next_page(body: &[u8], base: &str) -> Option<NextLink> {
+    static REL_NEXT: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?i)<(?:link|a)\b[^>]*\brel\s*=\s*["']?[^"'>]*\bnext\b"#)
+            .expect("static regex")
+    });
+    if !REL_NEXT.is_match(body) {
+        return None;
+    }
+    let html = String::from_utf8_lossy(body);
+    let next = find_rel_next_classified(&html, base)?;
+    let host = |u: &str| {
+        url::Url::parse(u)
+            .ok()
+            .and_then(|u| u.host_str().map(String::from))
+    };
+    (next.url != base && host(&next.url).is_some() && host(&next.url) == host(base)).then_some(next)
+}
+
+/// Tier 2: one owned browser renders a page the local engine could only read as
+/// a wall or a shell.
 ///
-/// Anti-bot bypass fetch (v3.4): when ghost fails on a hard wall,
-/// hand the URL to Bright Data Web Unlocker API. Opt-in via
-/// `donsetch keys add unlocker <key>`. No key = inert, returns None.
-/// Only fires on wall verdicts (Challenge/Blocked) and ghost "walled"
-/// failures. Respects tier=1 (explicit no-escalation).
+/// The rendered DOM replaces the transport, never the judgement: the caller's
+/// extraction, wall detector and content contract run on it exactly as they run
+/// on a served document, so a rendered challenge page is still reported as a
+/// wall and `[meta]` names the browser as what answered. A render that produces
+/// no content is recorded as one, which is what stops this host from costing a
+/// browser cycle again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallTier2 {
+    Auto,
+    Force,
+    Off,
+}
+
+async fn tier2_escalate(
+    daemon: &Arc<Daemon>,
+    host: &str,
+    url: &str,
+    tier1: &crate::fetch::client::FetchOutcome,
+    call: &FetchCall,
+    proxied: bool,
+    trace: &mut Trace,
+) -> Option<(crate::fetch::client::FetchOutcome, Option<u64>)> {
+    use crate::fetch::browser;
+
+    // Never render the same request twice (e.g. if tier2_first already tried
+    // and fell back to tier 1).
+    if trace.ran("tier2", "render") {
+        return None;
+    }
+    // An anonymous request redirected to a sign-in endpoint cannot be solved by
+    // an owned browser (user logins are never seeded into lanes).
+    if crate::detect::substance::login_redirect(url, &tier1.url) {
+        trace.step("tier2", "skip", "login redirect", 0);
+        return None;
+    }
+    if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
+        trace.step("tier2", "skip", "off", 0);
+        return None;
+    }
+    let Some(tier) = browser::ensure_tier().await else {
+        trace.step("tier2", "skip", "no bladebro installed", 0);
+        return None;
+    };
+    let budget = browser_budget();
+    let memory = daemon.state.lock().await.browser_memory(host);
+    let vendor = match tier1.verdict {
+        crate::detect::walls::Verdict::Challenge(v) => Some(format!("{v:?}").to_lowercase()),
+        _ => None,
+    };
+    let decision = browser::policy::decide(&browser::policy::Ask {
+        tier: crate::config::cfg().browser.tier,
+        available: true,
+        budget,
+        launch_ms: tier.launch_ms_worst(),
+        proxied,
+        class: tier1.class,
+        status: tier1.status,
+        walled: match tier1.verdict {
+            crate::detect::walls::Verdict::Challenge(_)
+            | crate::detect::walls::Verdict::Blocked => true,
+            // HTTP 401 on bot-protected sites (e.g. Reuters DataDome) is often a
+            // bot wall rather than a sign-in form; skip real login pages so we
+            // never waste a browser render where no credentials exist.
+            crate::detect::walls::Verdict::AuthWall => {
+                tier1.status == 401 && !crate::detect::walls::auth_shell(&tier1.body)
+            }
+            _ => false,
+        },
+        vendor: vendor.as_deref(),
+        memory: &memory,
+        now: crate::state::now(),
+    });
+    if !decision.go {
+        trace.step("tier2", "skip", decision.why.as_ref(), 0);
+        return None;
+    }
+    // If tier 1 walled or shelled even though we held a proven harvest rung
+    // covering THIS URL (HTML cookies, or a contract matching this URL shape),
+    // record the break honestly and drop dead harvested cookies before rendering.
+    let harvest_covered = memory.allows_cookies_tier1()
+        || (memory.has_contract_rung() && daemon.fetcher.layer().has_contract_for(host, url));
+    if harvest_covered {
+        if memory.allows_cookies_tier1()
+            && let Some(id) =
+                browser::harvest::identity_for(daemon.fetcher.layer(), host, Some(&tier1.alpn))
+        {
+            daemon.fetcher.layer().forget_cookies(host, id);
+        }
+        daemon.state.lock().await.note_browser_harvest_broken(host);
+        trace.step(
+            "tier2",
+            "harvest-broke",
+            "previously harvested state did not clear tier 1",
+            0,
+        );
+    }
+    // Single-flight per canonical URL: if another concurrent request is already
+    // rendering this exact URL, wait inside our budget and reuse its cache entry.
+    let flight = render_flight_lock(url);
+    let Ok(_flight_guard) = tokio::time::timeout(budget, flight.lock()).await else {
+        trace.step(
+            "tier2",
+            "skip",
+            "deadline exhausted waiting on sibling render",
+            0,
+        );
+        return None;
+    };
+    let ceiling = crate::config::cfg().browser.render_ttl_secs;
+    let effective_ttl = if ceiling > 0 {
+        daemon
+            .state
+            .lock()
+            .await
+            .browser_memory(host)
+            .effective_render_ttl(ceiling)
+    } else {
+        0
+    };
+    if let Some(cached) = browser::store::fresh(url, effective_ttl) {
+        let age = cached.age_secs;
+        daemon.state.lock().await.note_browser_render_reused(host);
+        trace.step(
+            "tier2",
+            "render-cache",
+            &format!("coalesced ({age}s old)"),
+            0,
+        );
+        return Some((cached_render_outcome(call, cached), Some(age)));
+    }
+    let remaining_budget = browser_budget();
+    let is_challenge = matches!(
+        tier1.verdict,
+        crate::detect::walls::Verdict::Challenge(_) | crate::detect::walls::Verdict::Blocked
+    ) || matches!(
+        tier1.class,
+        donsetch_fetch::Class::WallState
+            | donsetch_fetch::Class::WallProgram
+            | donsetch_fetch::Class::WallContract
+            | donsetch_fetch::Class::WallIdentity
+    );
+    let hint = memory.render_hint(is_challenge);
+    let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            trace.step("tier2", "render-error", &format!("failed: {error}"), 0);
+            return None;
+        }
+    };
+    finish_render(daemon, host, url, call, rendered, Some(&tier1.alpn), trace)
+        .await
+        .map(|o| (o, None))
+}
+
+/// After a browser has already rendered the page, the old "open it in an
+/// interactive browser" advice is stale: the owned browser is exactly what just
+/// read it. The honest next move changes with the fact.
+fn after_tier2(action: impl Into<String>, trace: &Trace) -> String {
+    if trace.ran("tier2", "render") {
+        return "the local engine and the owned browser both read only this : try another egress, \
+                or web_search for another copy"
+            .to_string();
+    }
+    action.into()
+}
+
+/// The caller's remaining deadline for a render, capped: a browser that cannot
+/// start and read inside it is skipped by the gate, never allowed to overrun the
+/// caller's own deadline.
+fn browser_budget() -> std::time::Duration {
+    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(25);
+    const CAP: std::time::Duration = std::time::Duration::from_secs(45);
+    crate::fetch::layer::CALLER_DEADLINE
+        .try_with(|until| until.saturating_duration_since(std::time::Instant::now()))
+        .map(|left| left.min(CAP))
+        .unwrap_or(DEFAULT)
+}
+
+/// How long a learned `tier2_first` host skips plain HTTP before letting one
+/// cheap local attempt check whether the site dropped its bot wall (matches the
+/// background prober's 6 h cadence so CLI-only users graduate back to tier 1 too).
+const TIER2_FIRST_RECHECK_SECS: u64 = 6 * 3600;
+
+/// Convert a fresh cached render snapshot into the shared `FetchOutcome` shape.
+fn cached_render_outcome(
+    call: &FetchCall,
+    cached: crate::fetch::browser::store::Cached,
+) -> crate::fetch::client::FetchOutcome {
+    crate::fetch::client::FetchOutcome {
+        route: call.route.clone(),
+        url: cached.final_url,
+        status: 200,
+        alpn: "browser:cache".to_string(),
+        headers: vec![(
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        )],
+        body: cached.html.into_bytes(),
+        redirects: 0,
+        cache: crate::fetch::client::CacheState::None,
+        used_pool: false,
+        verdict: Verdict::ContentOk,
+        elapsed: std::time::Duration::ZERO,
+        verified: false,
+        class: donsetch_fetch::Class::Content,
+        gate: false,
+    }
+}
+
+/// Per-URL single-flight lock using weak references so idle entries reclaim
+/// automatically over long-lived MCP sessions.
+fn render_flight_lock(url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex as StdMutex, OnceLock, Weak};
+    static FLIGHTS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let key = crate::fetch::browser::store::canonical_url(url).to_string();
+    let mut map = FLIGHTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// Shared active set for [`HarvestSlot`] so `try_acquire` and `Drop` operate on
+/// the same table (previously two function-local statics leaked every host forever).
+static HARVEST_ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// RAII per-host guard preventing redundant concurrent background harvests on
+/// the same host during parallel batches.
+struct HarvestSlot(String);
+
+impl HarvestSlot {
+    fn try_acquire(host: &str) -> Option<Self> {
+        let key = host.to_ascii_lowercase();
+        let inserted = {
+            let mut set = HARVEST_ACTIVE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.insert(key.clone())
+        };
+        if inserted { Some(Self(key)) } else { None }
+    }
+}
+
+impl Drop for HarvestSlot {
+    fn drop(&mut self) {
+        if let Some(mutex) = HARVEST_ACTIVE.get() {
+            let mut set = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// Tier 2, first pass: this host's local reads have been failing and a render
+/// has carried content here before, so the browser goes first and the local
+/// engine is the fallback.
+///
+/// This is the learned half of the tier doing its job: a site with a slow wall
+/// can burn the caller's whole deadline in the local identity search, and then
+/// there is no budget left for the one thing that works. The ledger knows which
+/// hosts those are — `wall_fail_streak` says the local reads are failing,
+/// `browser.ok` says a render worked — and only those take this shortcut.
+async fn tier2_first(
+    daemon: &Arc<Daemon>,
+    host: &str,
+    url: &str,
+    call: &FetchCall,
+    trace: &mut Trace,
+) -> Option<(crate::fetch::client::FetchOutcome, Option<u64>)> {
+    let cfg = &crate::config::cfg().browser;
+    if cfg.tier == crate::config::BrowserTier::Off {
+        return None;
+    }
+    let tier = crate::fetch::browser::ensure_tier().await?;
+    let now_s = crate::state::now();
+    let (profile, local_failing, last_wall_fail) = {
+        let state = daemon.state.lock().await;
+        let profile = state.browser_memory(host);
+        let (failing, last_wall) = state.wall_failure_state(host);
+        (profile, failing, last_wall)
+    };
+    // If we hold proven HTML cookies, OR a mined API contract matching THIS
+    // specific URL shape, let tier 1 spend it first so the browser is used less
+    // over time (while non-matching URLs on contract-only SPAs still go browser-first!).
+    if profile.allows_cookies_tier1()
+        || (profile.has_contract_rung() && daemon.fetcher.layer().has_contract_for(host, url))
+    {
+        return None;
+    }
+    if profile.blocked_by_policy(now_s) {
+        return None;
+    }
+    let learned_shell = profile.is_learned_shell_host(now_s, TIER2_FIRST_RECHECK_SECS);
+    if !(profile.ok > 0 && profile.fail_streak == 0 && (local_failing || learned_shell)) {
+        return None;
+    }
+    // Natural graduation: if the last local wall observation is older than 6 h,
+    // let tier 1 try once so a site that dropped its wall graduates back to plain HTTP.
+    if local_failing
+        && !learned_shell
+        && last_wall_fail > 0
+        && now_s.saturating_sub(last_wall_fail) >= TIER2_FIRST_RECHECK_SECS
+    {
+        trace.step(
+            "tier2",
+            "recheck",
+            "wall memory >6h old; letting tier 1 probe first",
+            0,
+        );
+        return None;
+    }
+    let budget = browser_budget();
+    if budget < std::time::Duration::from_millis(cfg.deadline_floor_ms + tier.launch_ms_worst()) {
+        return None;
+    }
+    // Single-flight per canonical URL so parallel requests coalesce onto one render.
+    let flight = render_flight_lock(url);
+    let Ok(_flight_guard) = tokio::time::timeout(budget, flight.lock()).await else {
+        return None;
+    };
+    let effective_ttl = profile.effective_render_ttl(cfg.render_ttl_secs);
+    if let Some(cached) = crate::fetch::browser::store::fresh(url, effective_ttl) {
+        let age = cached.age_secs;
+        daemon.state.lock().await.note_browser_render_reused(host);
+        trace.step(
+            "tier2",
+            "render-cache",
+            &format!("coalesced ({age}s old)"),
+            0,
+        );
+        return Some((cached_render_outcome(call, cached), Some(age)));
+    }
+    trace.step(
+        "tier2",
+        "first",
+        if learned_shell && !local_failing {
+            "learned: local reads return unhydrated shell here, a render works"
+        } else {
+            "learned: local reads wall here, a render works"
+        },
+        0,
+    );
+    let remaining_budget = browser_budget();
+    let hint = profile.render_hint(local_failing);
+    let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            trace.step("tier2", "render-error", &format!("failed: {error}"), 0);
+            return None;
+        }
+    };
+    finish_render(daemon, host, url, call, rendered, None, trace)
+        .await
+        .map(|o| (o, None))
+}
+
+/// Record what a render produced and turn it into the answer the caller's
+/// pipeline expects. Shared by both escalation paths so they cannot drift.
+async fn finish_render(
+    daemon: &Arc<Daemon>,
+    host: &str,
+    url: &str,
+    call: &FetchCall,
+    rendered: crate::fetch::browser::Rendered,
+    alpn: Option<&str>,
+    trace: &mut Trace,
+) -> Option<crate::fetch::client::FetchOutcome> {
+    let judge_url = rendered
+        .final_url
+        .clone()
+        .unwrap_or_else(|| url.to_string());
+    let judged = crate::fetch::browser::judge::judge(&rendered, &judge_url).await;
+    let ms = rendered.elapsed.as_millis() as u64;
+    let status_note = rendered
+        .http_status
+        .map(|code| format!(", http {code}"))
+        .unwrap_or_default();
+    let wall_note = rendered
+        .walled
+        .as_deref()
+        .map(|vendor| format!(", blocked: {vendor}"))
+        .unwrap_or_default();
+    let reload_note = if rendered.reloaded {
+        format!(
+            ", pass1 {}ms + reload {}ms",
+            rendered.pass1_ms, rendered.pass2_ms
+        )
+    } else {
+        String::new()
+    };
+    trace.step(
+        "tier2",
+        "render",
+        &format!(
+            "lane{} {} {} bytes, lane read {} chars{status_note}{wall_note}{reload_note}",
+            rendered.lane,
+            if rendered.cold { "cold" } else { "warm" },
+            rendered.html.len(),
+            rendered.read_chars,
+        ),
+        ms as u128,
+    );
+    trace.step(
+        "tier2",
+        "judge",
+        if judged.login_redirected {
+            "login redirect"
+        } else if judged.ok {
+            "content"
+        } else {
+            "no content"
+        },
+        0,
+    );
+    let ceiling = crate::config::cfg().browser.render_ttl_secs;
+    let url_hash = crate::fetch::browser::store::url_hash(url);
+    let prev_obs = crate::fetch::browser::store::previous_observation(url);
+    let canonical_host = url::Url::parse(&judge_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let effective_ttl = if judged.login_redirected {
+        // Redirecting to a sign-in endpoint is neither content nor a browser failure:
+        // skip cache, skip harvest, and let the caller's login_redirected gate return AuthWall.
+        0
+    } else {
+        let mut state = daemon.state.lock().await;
+        state.note_browser_render(
+            host,
+            judged.ok,
+            ms,
+            rendered.walled.as_deref(),
+            rendered.http_status,
+            url_hash,
+            judged.text_hash,
+            prev_obs,
+            ceiling,
+        );
+        state.note_browser_reload_outcome(
+            host,
+            canonical_host.as_deref(),
+            rendered.reloaded,
+            judged.ok,
+            rendered.pass1_ms,
+            rendered.cold,
+        );
+        if let Some(ref canon) = canonical_host
+            && !canon.eq_ignore_ascii_case(host)
+            && crate::state::GhostState::sibling_host(host).eq_ignore_ascii_case(canon)
+        {
+            state.note_browser_render(
+                canon,
+                judged.ok,
+                ms,
+                rendered.walled.as_deref(),
+                rendered.http_status,
+                url_hash,
+                judged.text_hash,
+                prev_obs,
+                ceiling,
+            );
+        }
+        state.browser_memory(host).effective_render_ttl(ceiling)
+    };
+    // A render that produced no content (blocked, 429, empty, or extractor wall)
+    // must never overwrite tier 1's honest wall with a fake 200 ContentOk.
+    if !judged.ok {
+        return None;
+    }
+    // A render our own extractor could read is what the next read of this URL
+    // gets, until its learned host window lapses: the browser pays once per page,
+    // not once per read.
+    if judged.cacheable {
+        crate::fetch::browser::store::put_verified(
+            url,
+            Some(&judge_url),
+            &rendered.html,
+            judged.text_hash,
+            effective_ttl,
+            rendered.verified_redirect,
+        );
+    }
+    // Harvest: what the render proved, kept only where a local read proves it
+    // again. In a persistent MCP server, run the live HTTP proofs in the
+    // background so the rendered page returns with zero extra latency; in
+    // one-shot CLI commands, run bounded 2.5 s proofs inline before exiting.
+    let html_bytes = rendered.html.as_bytes().to_vec();
+    let lane = rendered.lane;
+    let elapsed = rendered.elapsed;
+    if !judged.login_redirected && crate::fetch::browser::harvest_configured() {
+        if daemon.background_harvest {
+            if let Some(slot) = HarvestSlot::try_acquire(host) {
+                let fetcher = Arc::clone(&daemon.fetcher);
+                let state = Arc::clone(&daemon.state);
+                let host_owned = host.to_string();
+                let alpn_owned = alpn.map(str::to_string);
+                trace.step("tier2", "harvest", "scheduled (background)", 0);
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    if let Some(report) = crate::fetch::browser::harvest::run(
+                        fetcher.layer(),
+                        &host_owned,
+                        &rendered,
+                        alpn_owned.as_deref(),
+                        // Background MCP proofs add 0 ms to caller latency, so give
+                        // high-RTT origins 4.5 s to answer cleanly.
+                        std::time::Duration::from_millis(4500),
+                    )
+                    .await
+                    {
+                        let mut st = state.lock().await;
+                        st.note_browser_harvest(&host_owned, report.rung(), report.kept());
+                        if report.kept() && !report.host.eq_ignore_ascii_case(&host_owned) {
+                            st.note_browser_harvest(&report.host, report.rung(), true);
+                        }
+                    }
+                });
+            } else {
+                trace.step("tier2", "harvest", "skipped (already running for host)", 0);
+            }
+        } else {
+            let harvest_t0 = std::time::Instant::now();
+            let report = crate::fetch::browser::harvest::run(
+                daemon.fetcher.layer(),
+                host,
+                &rendered,
+                alpn,
+                std::time::Duration::from_millis(2500),
+            )
+            .await;
+            if let Some(report) = report {
+                trace.step(
+                    "tier2",
+                    "harvest",
+                    &format!("{} ({})", report.note, report.identity),
+                    harvest_t0.elapsed().as_millis(),
+                );
+                let mut st = daemon.state.lock().await;
+                st.note_browser_harvest(host, report.rung(), report.kept());
+                if report.kept() && !report.host.eq_ignore_ascii_case(host) {
+                    st.note_browser_harvest(&report.host, report.rung(), true);
+                }
+            }
+        }
+    }
+    Some(crate::fetch::client::FetchOutcome {
+        route: call.route.clone(),
+        url: judge_url,
+        status: 200,
+        alpn: format!("browser:lane{lane}"),
+        headers: vec![(
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        )],
+        body: html_bytes,
+        redirects: 0,
+        cache: crate::fetch::client::CacheState::None,
+        used_pool: false,
+        verdict: crate::detect::walls::Verdict::ContentOk,
+        elapsed,
+        // Not verified: nothing has read this body against a contract yet, so the
+        // extractor's own wall detection stays armed on it. That is the rule that
+        // keeps a rendered challenge page from ever shipping as content.
+        verified: false,
+        class: donsetch_fetch::Class::Content,
+        gate: false,
+    })
+}
+
+/// Run a future under a deadline that leaves the browser its share.
+///
+/// A local attempt with no reserve can spend the caller's whole deadline in the
+/// identity search, and then the one thing that would have worked has no time
+/// left (measured: a 46 s local wall on an escalatable host). The reserve is the
+/// lane's start plus the floor, taken off the local attempt only; the caller's
+/// deadline is never extended.
+async fn with_tier2_reserve<F: std::future::Future>(reserve_ms: u64, future: F) -> F::Output {
+    let Ok(left) = crate::fetch::layer::CALLER_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+    else {
+        return future.await;
+    };
+    let reserve = std::time::Duration::from_millis(reserve_ms);
+    if reserve.is_zero() {
+        return future.await;
+    }
+    let local_cap = if left > reserve + std::time::Duration::from_secs(2) {
+        left - reserve
+    } else if left >= std::time::Duration::from_secs(6) {
+        // Under a tight caller deadline (e.g. 10-17s with a cold lane), still
+        // bound tier 1 so tier 2 retains enough budget to attempt a render.
+        (left / 3).max(std::time::Duration::from_secs(2))
+    } else {
+        return future.await;
+    };
+    let until = std::time::Instant::now() + local_cap;
+    crate::fetch::layer::CALLER_DEADLINE
+        .scope(until, future)
+        .await
+}
+
+/// What the local attempt must leave for the browser: nothing when tier 2 cannot
+/// run here or has given up on this host.
+fn tier2_reserve_ms(daemon: &Arc<Daemon>, host: &str) -> u64 {
+    let cfg = &crate::config::cfg().browser;
+    if cfg.tier == crate::config::BrowserTier::Off {
+        return 0;
+    }
+    let Some(tier) = crate::fetch::browser::tier() else {
+        return 0;
+    };
+    let memory = daemon
+        .state
+        .try_lock()
+        .map(|state| state.browser_memory(host))
+        .unwrap_or_default();
+    if memory.blocked_by_policy(crate::state::now()) {
+        return 0;
+    }
+    cfg.deadline_floor_ms + tier.launch_ms_worst()
+}
+
+/// The optional unlocker (Bright Data Web Unlocker): when a local fetch hits a
+/// hard wall (Challenge/Blocked), hand the URL to the paid API once. Opt-in via
+/// `donsetch keys add unlocker <key>`; no key = inert, returns None. A challenge
+/// or empty shell that comes back stays a failed fetch. Skipped when tier 2
+/// already paid for this page: a browser that rendered the same wall is the
+/// answer, and a second, paid attempt buys the same wall twice.
 pub(super) async fn try_bypass(
     daemon: &Arc<Daemon>,
     url: &str,
     opts: &ExtractOptions,
+    view: &extract::view::View,
     trace: &mut Trace,
 ) -> Option<Value> {
     let cfg = crate::fetch::bypass::BypassConfig::from_env();
@@ -2897,29 +3483,50 @@ pub(super) async fn try_bypass(
         );
         return None;
     }
-    let ex =
-        match extract::extract_off_worker(&outcome.body, &outcome.content_type, url, opts).await {
-            Ok(e) => e,
-            Err(e) => {
-                trace.step(
-                    "bypass",
-                    "extract",
-                    &format!("{e}"),
-                    t0.elapsed().as_millis(),
-                );
-                return None;
-            }
-        };
+    // The unlocker hands the page over inside a JSON string, so the body
+    // is UTF-8 whatever charset the target's Content-Type names: extract
+    // gets the target's MIME type with charset=utf-8. An empty MIME type
+    // becomes text/html, the type parse_response gives a target that sent
+    // no Content-Type; extract routes it as it routes an empty type.
+    let mime = match outcome
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+    {
+        "" => "text/html",
+        mime => mime,
+    };
+    let unlocked_ct = format!("{mime}; charset=utf-8");
+    let mut ex = match extract::extract_off_worker(&outcome.body, &unlocked_ct, url, opts).await {
+        Ok(e) => e,
+        Err(e) => {
+            trace.step(
+                "bypass",
+                "extract",
+                &format!("{e}"),
+                t0.elapsed().as_millis(),
+            );
+            return None;
+        }
+    };
     let failure = if ex.blocks_total == 0 || ex.markdown.trim().is_empty() {
         Some("unlocker returned no extracted content".to_string())
     } else {
-        content_fail(&ex.markdown, url, outcome.status).map(|(msg, _, _)| msg)
+        content_fail(&ex.markdown, url, outcome.status, false, false).map(|(msg, _, _)| msg)
     };
     if let Some(msg) = failure {
         crate::fetch::bypass::invalidate_cached(&cache_dir, url, cfg.render);
         trace.step("bypass", "unlocker", &msg, t0.elapsed().as_millis());
         return None;
     }
+    // The unlocker returns the whole page; the caller's view is still the
+    // caller's view. Apply the same projection every local read gets.
+    let rendered = extract::view::render(&ex.markdown, view, None);
+    ex.markdown = rendered.text;
+    ex.next_offset = rendered.next_offset;
+    ex.tokens_est = ex.markdown.len() / 4;
     trace.step(
         "bypass",
         "unlocker",
@@ -2931,656 +3538,136 @@ pub(super) async fn try_bypass(
         ),
         t0.elapsed().as_millis(),
     );
-    let tier = if outcome.cached {
-        "3-cached"
-    } else {
-        "3-bypass"
-    };
     let mut res = finish_result(
         &ex,
-        tier,
+        "unlocker",
         outcome.status,
         "ContentOk",
         url,
         trace,
         t0.elapsed().as_millis(),
     );
+    if view.offset > 0
+        && let Some(cell) = res.pointer_mut("/content/0/text")
+    {
+        *cell = json!(ex.markdown.trim_start_matches('\n'));
+    }
+    if let Some(sc) = res.pointer_mut("/structuredContent") {
+        if !ex.thin {
+            sc["read_status"] = json!(rendered.status);
+            sc["content_complete"] = json!(rendered.complete);
+        }
+        if let Some(state) = rendered.state.as_object() {
+            for (key, value) in state {
+                sc[key] = value.clone();
+            }
+        }
+        if rendered.verdict.is_some()
+            && let Some(object) = sc.as_object_mut()
+        {
+            object.remove("content_kind");
+        }
+    }
     res["_meta"]["com.donsetch/fetch-debug"]["bypass"] = json!({
         "provider": "brightdata",
-        "tier": if outcome.cached { "cache" } else { "unlocker" },
         "cache": outcome.cached,
     });
-    apply_link_handles(daemon, &mut res).await;
+    if !opts.link_urls {
+        apply_link_handles(daemon, &mut res).await;
+    }
     Some(res)
 }
 
-/// Why `ghost_escalate` returned no page.
-pub(super) enum GhostFailure {
-    /// The browser lane failed: the agent-facing message and its
-    /// `errorKind`.
-    Failed(String, &'static str),
-    /// A local rule refused a URL on the browser lane. Always
-    /// `FetchError::Denied`; the caller reports it as the rule's policy
-    /// error and never escalates it.
-    Denied(FetchError),
+/// The same-site page a contentless document sends script-less clients
+/// to: its `<noscript>` refresh, or, for a document with no text at all,
+/// its declared English alternate (where its script would send a
+/// browser). None when it leads nowhere new.
+fn noscript_hop(body: &[u8], page_url: &str) -> Option<String> {
+    let page = crate::detect::substance::assess_html(body, page_url);
+    if page.verdict.is_content() {
+        return None;
+    }
+    let target = page.noscript_redirect.or(page.language_hop)?;
+    let (from, to) = (
+        url::Url::parse(page_url).ok()?,
+        url::Url::parse(&target).ok()?,
+    );
+    let site = |u: &url::Url| {
+        u.host_str()
+            .map(|h| psl::domain_str(h).unwrap_or(h).to_ascii_lowercase())
+    };
+    (matches!(to.scheme(), "http" | "https")
+        && site(&from).is_some()
+        && site(&from) == site(&to)
+        && !same_fetch_url(&target, page_url))
+    .then_some(target)
 }
 
-/// `learn` = this escalation was WALL-DRIVEN (challenge seen, warm
-/// cookies bought a shell, or the profile routed skip-to-solve).
-/// A wall-driven success records the solve so the next fetch can
-/// ride warm tier 1 : with `replay_ok` set from the tier-1 retry's
-/// actual outcome. A pure SPA render (thin content, no wall) never
-/// touches the domain profile: the site isn't walled, it's JS-only.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn ghost_escalate(
-    daemon: &Arc<Daemon>,
+/// The honest failure for a document that carries no content: what it is,
+/// quoted where it says so itself, and what to do instead. Not "retry": the
+/// same document comes back.
+fn shell_failure(
     url: &str,
-    host: &str,
-    opts: &ExtractOptions,
-    learn: bool,
-    browser_only: bool,
-    shot: Option<&str>,
-    trace: &mut Trace,
-    budget: Budget,
-    route: &crate::transport::request_route::RequestRoute,
-    accept_language: Option<&str>,
-    session_stamp: &str,
-) -> Result<(extract::Extracted, &'static str, u16, String, String), GhostFailure> {
-    // Test-only seam: when DONSETCH_GHOST_MOCK_HTML is set, skip all browser
-    // machinery and return the env-var value as if the browser had rendered it.
-    // This enables deterministic unit tests for the tier-2 raw passthrough path
-    // without launching Chromium.  Production builds never set this variable;
-    // the guard is #[cfg(test)] so it is compiled out entirely in release mode.
-    #[cfg(test)]
-    if let Ok(mock_html) = std::env::var("DONSETCH_GHOST_MOCK_HTML") {
-        let e = extract::Extracted {
-            markdown: mock_html.clone(),
-            title: None,
-            byline: None,
-            published: None,
-            site: None,
-            total_chars: mock_html.len(),
-            next_offset: None,
-            blocks_total: 0,
-            blocks_shown: 0,
-            focus_omitted: false,
-            tokens_est: mock_html.len() / 4,
-            thin: false,
-            content_kind: extract::ContentKind::Page,
-            lang: "en".into(),
-            quality: 1.0,
-            pdf_pages: None,
-            images: vec![],
-            fingerprint: None,
-            via: None,
-            partial: None,
-        };
-        return Ok((e, "ghost-mock", 200, url.to_string(), mock_html));
-    }
-
-    let render_state = GhostState::load();
-    let t0 = std::time::Instant::now();
-    // v4 E2: ghost agrees with the persona pin (viewport + locale).
-    let mut wire = {
-        let state = daemon.state.lock().await;
-        state
-            .personas
-            .get(host)
-            .filter(|p| p.quarantine_reason.is_none())
-            .map(|p| p.ghost_wire())
-            .unwrap_or_default()
-    };
-    wire.route = Some(route.clone());
-    trace.step("2", "browser-launch", "started", 0);
-    let g = daemon
-        .ghost_mgr
-        .acquire_for_wire(&daemon.profile, Some(host), wire)
-        .await
-        .map_err(|e| GhostFailure::Failed(format!("browser launch failed: {e}"), "permanent"))?;
-    trace.step("2", "browser-launch", "ok", t0.elapsed().as_millis());
-    trace.step(
-        "2",
-        "browser-queue",
-        if g.reused { "reused" } else { "launched" },
-        g.queue_wait.as_millis(),
-    );
-    let t1 = std::time::Instant::now();
-    let read = daemon
-        .ghost_mgr
-        .read_document(g, &daemon.profile, url, budget.pass(20))
-        .await
-        .map_err(|error| {
-            let message = error.to_string();
-            trace.step("2", "ghost-render", &message, t1.elapsed().as_millis());
-            // A denial must not become a transient browser failure: that
-            // reads as worth a retry against a host the operator denied.
-            if matches!(error, FetchError::Denied { .. }) {
-                return GhostFailure::Denied(error);
-            }
-            GhostFailure::Failed(format!("browser navigation error: {message}"), "transient")
-        })?;
-    if let Some(recovery) = read.recovery {
-        trace.step(
-            "2",
-            "browser-read-retry",
-            recovery.reason,
-            recovery.elapsed.as_millis(),
-        );
-    }
-    let mut g = read.guard;
-    let mut page = read.page;
-    trace.step(
-        "2",
-        "ghost-render",
-        &format!(
-            "outcome={:?} dom={}KB",
-            page.outcome,
-            page.html.len() / 1024
-        ),
-        t1.elapsed().as_millis(),
-    );
-    trace.observe_browser(&page.document);
-    if crate::config::cfg().debug.ghost {
-        let p = dump_ghost_dom(
-            &crate::paths::cache_dir().join("ghost-debug"),
-            host,
-            &page.html,
-        );
-        crate::diag!(
-            "[ghost_escalate] dom={}B dumped to {}",
-            page.html.len(),
-            p.display()
-        );
-    }
-    if crate::ghost::is_chrome_error_html(&page.html) {
-        return Err(GhostFailure::Failed(
-            format!("browser network error at {url}: Chrome could not load the document"),
-            "transient",
-        ));
-    }
-    let gate = crate::detect::walls::detect_dom_smart(page.html.as_bytes());
-    if matches!(
-        gate,
-        Verdict::AuthWall | Verdict::Paywall | Verdict::SoftNotFound
-    ) {
-        let status = page.document.status.unwrap_or(0);
-        return Err(GhostFailure::Failed(
-            verdict_error(gate, status, &page.document.url),
-            verdict_kind(gate, status),
-        ));
-    }
-    if page.outcome.is_wall() {
-        // Interactive widgets are outside this solver's capabilities. The
-        // first real DOM is decisive; another navigation cannot answer a
-        // human challenge. Turnstile keeps its bounded warm second pass.
-        if page.outcome == ops::BrowserOutcome::HumanRequired {
-            trace.step(
-                "2",
-                "solve",
-                "human challenge required",
-                t1.elapsed().as_millis(),
-            );
-            if let Some(path) = shot {
-                record_shot(&g, path, trace).await;
-            }
-            {
-                let mut state = daemon.state.lock().await;
-                state.record_wall_failed(host);
-                state.record_human_wall(host, url, &route.id(), session_stamp);
-            }
-            return Err(GhostFailure::Failed(
-                format!("blocked at {url} : interactive captcha requires a human browser session"),
-                "walled",
-            ));
+    verdict: Option<crate::detect::substance::Verdict>,
+    out: Option<&crate::fetch::client::FetchOutcome>,
+) -> (String, &'static str, &'static str) {
+    use crate::detect::substance::Verdict as V;
+    const ELSEWHERE: &str = "the content renders in a browser after scripts run: look for the same content in a server-rendered page, a feed or an API of this site, or another source (web_search)";
+    let notice = match verdict {
+        Some(V::Notice | V::Loading | V::Shell) => {
+            out.and_then(|o| crate::detect::substance::assess_html(&o.body, &o.url).notice)
         }
-        // Solve-grade second pass: some vendors (Akamai) run the
-        // sensor on the first load and only clear on a follow-up
-        // navigation once their first-party state is planted. The
-        // browser is warm now: one bounded re-render, then a
-        // settle re-check. Never more: two passes is the ceiling,
-        // an honest captcha stays an honest captcha.
-        let t1b = std::time::Instant::now();
-        let page2 = ops::ghost_fetch(&mut g, url, budget.pass(20)).await;
-        match page2 {
-            Ok(p2) if !p2.outcome.is_wall() => {
-                trace.observe_browser(&p2.document);
-                trace.step(
-                    "2",
-                    "solve-pass2",
-                    &format!(
-                        "cleared: captcha={} dom={}KB",
-                        p2.outcome.is_wall(),
-                        p2.html.len() / 1024
-                    ),
-                    t1b.elapsed().as_millis(),
-                );
-                // Fall through into the normal harvest/retry flow.
-                page = p2;
-            }
-            Ok(p2) if p2.outcome.is_wall() => {
-                trace.observe_browser(&p2.document);
-                // A failed second pass must leave the same trail a
-                // successful one does. The debug log showed two
-                // attempts while the escalation listed one, so the
-                // trail implied the wall had been met once (#258).
-                trace.step(
-                    "2",
-                    "solve-pass2",
-                    &format!(
-                        "still walled: captcha={} dom={}KB",
-                        p2.outcome.is_wall(),
-                        p2.html.len() / 1024
-                    ),
-                    t1b.elapsed().as_millis(),
-                );
-                if let Some(p) = shot {
-                    record_shot(&g, p, trace).await;
-                }
-                // The wall survived BOTH passes in a real browser:
-                // this is wall-persisting evidence, recorded.
-                daemon.state.lock().await.record_wall_failed(host);
-                // #282: different recoveries get different codes. A
-                // page holding an interactive captcha widget needs a
-                // human or a vendor solver; a vendor-less challenge
-                // that never finished is the retry-or-unlocker class.
-                let msg = if crate::detect::walls::interactive_captcha(p2.html.as_bytes()) {
-                    "interactive captcha or challenge could not be solved automatically. Use an Agent browser to browse sites like these".to_string()
+        _ => None,
+    };
+    match (verdict, notice) {
+        (Some(V::Notice), Some(text)) => {
+            let transient = {
+                let l = text.to_lowercase();
+                l.contains("try again") || l.contains("temporar")
+            };
+            (
+                format!(
+                    "no readable content at {url} : the page shows a notice instead of its content: \"{text}\""
+                ),
+                if transient { "transient" } else { "permanent" },
+                if transient {
+                    "the site reports a temporary failure: retry later, or choose another source"
                 } else {
-                    "the page is an anti-bot challenge that did not clear (the challenge never finished on its own; retry later or let a configured unlocker solve this class)".to_string()
-                };
-                return Err(GhostFailure::Failed(
-                    format!("blocked at {url} : {msg}"),
-                    "walled",
-                ));
-            }
-            // A rule refused the second navigation: the rule's error,
-            // never a retryable recovery failure.
-            Err(error @ FetchError::Denied { .. }) => {
-                return Err(GhostFailure::Denied(error));
-            }
-            // ghost_fetch errored on the retry (automation failure,
-            // not a wall): no wall memory recorded.
-            Err(error) => {
-                if let Some(p) = shot {
-                    record_shot(&g, p, trace).await;
-                }
-                return Err(GhostFailure::Failed(
-                    format!("browser recovery failed at {url}: {error}"),
-                    "transient",
-                ));
-            }
-            _ => unreachable!(),
+                    "the notice is the site's answer for this client: choose another source for this content (web_search)"
+                },
+            )
         }
-    }
-    let status = page.document.status.unwrap_or(0);
-    let observed_gate = match status {
-        401 => Some(Verdict::AuthWall),
-        402 => Some(Verdict::Paywall),
-        404 | 410 => Some(Verdict::SoftNotFound),
-        _ => crate::detect::walls::content_gate(page.html.as_bytes()),
-    };
-    if let Some(verdict) = observed_gate {
-        return Err(GhostFailure::Failed(
-            verdict_error(verdict, status, &page.document.url),
-            verdict_kind(verdict, status),
-        ));
-    }
-    if page.outcome == ops::BrowserOutcome::Incomplete {
-        return Err(GhostFailure::Failed(
-            format!("browser document incomplete at {url}: content did not settle"),
-            "transient",
-        ));
-    }
-    if !page.outcome.is_wall() {
-        // Solve-grade pass for invisible walls: Akamai-class vendors
-        // render a "still checking" page that settles (no captcha
-        // form) but whose DOM classifies as a wall. The sensor fires
-        // during pass 1 and plants first-party state; a warm re-render
-        // right after is the pass that gets the real page. One
-        // attempt only, then fall into the normal flow regardless.
-        let dom_verdict = crate::detect::walls::detect_dom_smart(page.html.as_bytes());
-        // Gate: a stuck wall burns the FULL 20s in pass 1; a second
-        // 20s pass2b on top = 40s of dead air. Only re-render when
-        // pass 1 returned fast (the wall cleared mid-flight and the
-        // re-render catches the real page).
-        if matches!(
-            dom_verdict,
-            crate::detect::walls::Verdict::Challenge(_) | crate::detect::walls::Verdict::Blocked
-        ) && page.took < std::time::Duration::from_secs(12)
-        {
-            let t1b = std::time::Instant::now();
-            if let Ok(p2) = ops::ghost_fetch(&mut g, url, budget.pass(20)).await {
-                let v2 = crate::detect::walls::detect_dom_smart(p2.html.as_bytes());
-                if !p2.outcome.is_wall()
-                    && !matches!(
-                        v2,
-                        crate::detect::walls::Verdict::Challenge(_)
-                            | crate::detect::walls::Verdict::Blocked
-                    )
-                {
-                    trace.step(
-                        "2",
-                        "solve-pass2",
-                        &format!("cleared after re-render: {}KB", p2.html.len() / 1024),
-                        t1b.elapsed().as_millis(),
-                    );
-                    page = p2;
-                    trace.observe_browser(&page.document);
-                }
-            }
-        }
-    }
-    if !page.cookies.is_empty() {
-        // A pooled browser can predate a logout for one of its
-        // domains: a dead session must not ride back into the jar
-        // or the vault.
-        let cookies = crate::ghost::cache::session_cookies_since(&page.cookies, g.launched_epoch);
-        daemon.fetcher.import_vault_cookies(&cookies).await;
-        crate::ghost::cache::store_session_cookies(&cookies);
-    }
-    // Retry tier 1 with fresh cookies : the cheap path back to
-    // normal HTTP when the gate was cookie-driven.
-    let t2 = std::time::Instant::now();
-    let retry = if !browser_only && !page.cookies.is_empty() {
-        let r = daemon
-            .fetcher
-            .fetch_persona_on_route(url, accept_language, Some(route))
-            .await
-            .ok();
-        trace.step(
-            "1",
-            "http-retry-with-ghost-cookies",
-            &format!(
-                "cookies={} status={}",
-                page.cookies.len(),
-                r.as_ref().map(|o| o.status).unwrap_or(0)
+        (Some(V::Loading), _) => (
+            format!(
+                "no readable content at {url} : the page is a loading placeholder; its content is fetched by scripts in a browser"
             ),
-            t2.elapsed().as_millis(),
-        );
-        r
-    } else {
-        None
-    };
-
-    // Replay verification: cookies are only "warm-worthy" when the
-    // tier-1 retry returned real content with them. A walled or
-    // shell retry means the vendor binds clearance to the browser
-    // fingerprint : record replay_ok=false so route_for never
-    // serves a doomed Warm roundtrip again.
-    let mut replay_content_ok = false;
-
-    // HTTP replay is an independent candidate. A failed replay cannot
-    // override the browser's observed response or usable document.
-
-    // Candidates: retry bytes (cheap path) and the ghost's own
-    // rendered DOM. Non-thin always beats thin; within a class,
-    // bigger yield wins. The old code always preferred the retry
-    // and discarded the browser's work : the core tier-2 bug.
-    let mut best: Option<(bool, extract::Extracted, &'static str, u16, String)> = None;
-
-    if let Some(r) = &retry
-        && matches!(r.verdict, Verdict::ContentOk)
-    {
-        let ct = r
-            .headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        if !crate::fetch::guards::is_binary(&r.body, &ct)
-            && let Ok(e) = extract::extract_off_worker(&r.body, &ct, &r.url, opts).await
-        {
-            let thin = e.thin;
-            replay_content_ok = !thin;
-            let better = match &best {
-                None => true,
-                Some((bt, be, ..)) => {
-                    (!thin && *bt) || (thin == *bt && e.total_chars > be.total_chars)
-                }
-            };
-            if better {
-                best = Some((thin, e, "1+ghost-solve", r.status, r.url.clone()));
-            }
-        }
-    }
-    if let Ok(e2) = extract::extract(
-        page.html.as_bytes(),
-        extract::charset::GHOST_TEXT_CT,
-        &page.document.url,
-        opts,
-    ) {
-        let thin = e2.thin;
-        let better = match &best {
-            None => true,
-            Some((bt, be, ..)) => {
-                (!thin && *bt) || (thin == *bt && e2.total_chars > be.total_chars)
-            }
-        };
-        if better {
-            best = Some((
-                thin,
-                e2,
-                "ghost-dom",
-                page.document.status.unwrap_or(0),
-                page.document.url.clone(),
-            ));
-        }
-    }
-
-    // Links fallback: listing/feed pages (marketplaces, SERPs,
-    // thread indexes) are link-dense by nature : the prose-tuned
-    // pipeline kills them. Re-extract with links kept as a last
-    // candidate before conceding.
-    if best.as_ref().map(|(thin, ..)| *thin).unwrap_or(true) {
-        let mut lopts = opts.clone();
-        lopts.include_links = true;
-        if let Ok(e3) = extract::extract(
-            page.html.as_bytes(),
-            extract::charset::GHOST_TEXT_CT,
-            &page.document.url,
-            &lopts,
-        ) {
-            let thin = e3.thin;
-            let better = match &best {
-                None => true,
-                Some((bt, be, ..)) => {
-                    (!thin && *bt) || (thin == *bt && e3.total_chars > be.total_chars)
-                }
-            };
-            if better {
-                best = Some((
-                    thin,
-                    e3,
-                    "ghost-dom(links)",
-                    page.document.status.unwrap_or(0),
-                    page.document.url.clone(),
-                ));
-            }
-        }
-    }
-
-    if let Some((thin, e, t, s, u)) = best
-        && !thin
-    {
-        // #282: a challenge interstitial or chrome-only shell that
-        // passed the thin gate must not be served (or learned from)
-        // as content.
-        if let Some((msg, kind, _)) = content_fail(&e.markdown, url, s) {
-            return Err(GhostFailure::Failed(msg, kind));
-        }
-        // Learning is gated on WALL-DRIVEN escalation AND gated on
-        // CONTENT : success is "we got content", not "we got HTTP
-        // 200". The replay probe (or its absence) sets replay_ok.
-        if learn || page.vendor.is_some() {
-            // A pooled browser can predate a logout for one of its
-            // domains: a dead session must not ride back into the
-            // learned route or the vault.
-            let cookies =
-                crate::ghost::cache::session_cookies_since(&page.cookies, g.launched_epoch);
-            daemon.state.lock().await.record_solved(
-                host,
-                &cookies,
-                page.vendor.as_deref(),
-                replay_content_ok,
-            );
-            crate::ghost::cache::store_session_cookies(&cookies);
-        }
-        // Don't cache challenge/wall DOMs : defense in depth alongside
-        // the ghost_fetch timeout check. A challenge page that has
-        // enough block structure to pass !thin would otherwise be
-        // cached and re-served as ContentOk forever.
-        let dom_verdict = crate::detect::walls::detect_dom_smart(page.html.as_bytes());
-        if dom_verdict == Verdict::ContentOk {
-            daemon.state.lock().await.record_render_session(
-                &page.document.url,
-                &page.html,
-                &render_state.render_stamp(&page.document.url),
-            );
-        }
-        return Ok((e, t, s, u, page.html));
-    }
-
-    // JSON endpoints recovered through the ghost (reddit .json,
-    // registry APIs): Chrome wraps raw JSON in a <pre>; unwrap it
-    // and run the adapter over the true bytes instead of
-    // misclassifying a JSON page as a wall or a thin shell. This
-    // closes the adapter-after-solve gap: a reddit listing walled
-    // on tier-1 re-parses cleanly here after ghost recovery.
-    let pre = scraper::Html::parse_document(&page.html)
-        .select(&scraper::Selector::parse("pre").unwrap_or(scraper::Selector::parse("*").unwrap()))
-        .next()
-        .map(|n| n.text().collect::<String>());
-    let candidate = pre.as_deref().unwrap_or(&page.html);
-    let trimmed = candidate.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Some(ext) = crate::adapters::extract_json(
-            trimmed.as_bytes(),
-            "application/json",
-            &page.document.url,
-            opts,
-        ) {
-            return Ok((
-                ext,
-                "ghost-json",
-                page.document.status.unwrap_or(0),
-                page.document.url.clone(),
-                page.html,
-            ));
-        }
-        // No adapter: DonSift's generic pass for the raw body.
-        if let Ok(ext) = extract::extract(
-            trimmed.as_bytes(),
-            "application/json",
-            &page.document.url,
-            opts,
-        ) {
-            return Ok((
-                ext,
-                "ghost-json",
-                page.document.status.unwrap_or(0),
-                page.document.url.clone(),
-                page.html,
-            ));
-        }
-    }
-
-    // Last resort: raw text fallback. If the ghost DOM has real
-    // visible text but DonSift's block extraction couldn't parse
-    // it (complex DOM, non-standard structure), strip tags and
-    // return the visible text. This makes "found DOM but failed
-    // to extract content" IMPOSSIBLE when the DOM has real text.
-    //
-    // BUT: only return Ok when the fallback is non-thin (>= 800
-    // chars of visible text). A captcha/challenge page with 300
-    // chars of "Please verify you are a human" must NOT be
-    // returned as ContentOk : the agent would trust it.
-    if !page.outcome.is_wall() {
-        let doc = scraper::Html::parse_document(&page.html);
-        let meta = crate::extract::metadata::metadata(&doc);
-        let max_chars = opts.max_chars.unwrap_or(16_000).max(200);
-        if let Some(fb) = crate::extract::fallback::text_fallback(
-            &page.html,
-            &meta,
-            &page.document.url,
-            opts,
-            max_chars,
-        ) {
-            // The fallback is the LAST resort. A real page render
-            // whose useful text is short must still succeed (live
-            // case: instagram's profile card = 279 collectible
-            // chars, all of it the useful content; the old gate
-            // failed the whole fetch because the 800-char thin bar
-            // is tuned for articles). Only a login-only shell or a
-            // sub-sentence fragment stays a fail.
-            let login_only = fb.markdown.len() < 60
-                && (fb.markdown.to_ascii_lowercase().contains("log in")
-                    || fb.markdown.to_ascii_lowercase().contains("sign up"));
-            // The last resort must not resurrect junk (#282): a
-            // challenge interstitial or chrome-only shell stays a
-            // failure even though its text is technically non-empty.
-            let status = page.document.status.unwrap_or(0);
-            if content_fail(&fb.markdown, url, status).is_none()
-                && (!fb.thin || (fb.markdown.len() >= 40 && !login_only))
-            {
-                return Ok((
-                    fb,
-                    "ghost-text",
-                    page.document.status.unwrap_or(0),
-                    page.document.url.clone(),
-                    page.html,
-                ));
-            }
-        }
-    }
-
-    // Differentiate: small DOM with no content = not found / blocked.
-    // Large DOM with no extractable content = genuine extraction failure.
-    // A challenge page (captcha, bot wall) must ALWAYS return "blocked"
-    // with kind="walled" (exit 3), regardless of DOM size : never "not
-    // found" (exit 1). This fixes the Medium URL that gave different
-    // verdicts across runs: sometimes the challenge page was < 5KB
-    // (→ "not found"), sometimes larger (→ "blocked").
-    let dom_verdict = crate::detect::walls::detect_dom_smart(page.html.as_bytes());
-    if matches!(dom_verdict, Verdict::Challenge(_) | Verdict::Blocked) {
-        daemon.state.lock().await.record_wall_failed(host);
-        // #282: the code must say which recovery applies. An
-        // interactive widget needs a human or a vendor solver; a
-        // bare challenge that never finished is retry-or-unlocker.
-        let msg = if crate::detect::walls::interactive_captcha(page.html.as_bytes()) {
-            "interactive captcha or challenge could not be solved automatically. Use an Agent browser to browse sites like these".to_string()
-        } else {
-            "the page is an anti-bot challenge that did not clear (the challenge never finished on its own; retry later or let a configured unlocker solve this class)".to_string()
-        };
-        return Err(GhostFailure::Failed(
-            format!("blocked at {url} : {msg}"),
-            "walled",
-        ));
-    }
-    if matches!(dom_verdict, Verdict::AuthWall | Verdict::Paywall) {
-        return Err(GhostFailure::Failed(
-            format!("login or payment required at {url}"),
-            "walled",
-        ));
-    }
-    if page.html.len() < 5_000 {
-        return Err(GhostFailure::Failed(
-            format!("browser document incomplete at {url}: no extractable content"),
-            "transient",
-        ));
-    }
-    Err(GhostFailure::Failed(
-        format!(
-            "content could not be extracted at {url}: browser returned a {}KB document without readable content",
-            page.html.len() / 1024
+            "permanent",
+            ELSEWHERE,
         ),
-        "permanent",
-    ))
+        (Some(V::Empty), _) => (
+            format!(
+                "no readable content at {url} : the document has no visible text; the page is built by scripts in a browser"
+            ),
+            "permanent",
+            ELSEWHERE,
+        ),
+        (Some(_), _) => (
+            format!(
+                "no readable content at {url} : the page is a client-side app frame (navigation, labels, legal lines) without its content"
+            ),
+            "permanent",
+            ELSEWHERE,
+        ),
+        (None, _) => (
+            format!(
+                "no readable content at {url} : the page renders client-side and did not hydrate"
+            ),
+            "transient",
+            "retry later, or choose another source for this page",
+        ),
+    }
 }
 
-/// PDF-shaped URL check for the actions guard (before the main
-/// flow computes its own is_pdf_url). Covers both the .pdf
-/// suffix convention and the /pdf/ path convention (arXiv:
-/// arxiv.org/pdf/1706.03762 serves a PDF with no extension).
 /// Short, sentence-free, identifier-dominated extraction = a
 /// framework shell (React server dumps leak identifiers as DOM
 /// text nodes). Real prose has sentences.
@@ -3632,18 +3719,86 @@ fn looks_like_shell_text(markdown: &str) -> bool {
 /// Positive content tests (#282): a challenge interstitial or a
 /// chrome-only shell that made it through as "some text" is not
 /// content. Returns the honest failure for the extracted shape, or
-/// None when the text is real content.
+/// None when the text is real content. A `verified` body (the fetch layer's
+/// contract found content) is not failed on bot-wall words alone.
+/// The page a failed fetch class or a locale picker really is. The extractor
+/// can read data the visible page does not carry (a shell's server-rendered
+/// JSON), so a shell whose extraction is a real document stays content; a
+/// short shell or a failed contract is not the page, and neither is a
+/// country/currency picker the site served instead.
+/// Remove vertical key/value metric tables (a WAF quota blob fused beside a
+/// real page) from a document that is otherwise prose. The table is noise the
+/// page never showed a reader; the prose is what they came for.
+fn strip_metric_tables(markdown: &str) -> String {
+    if crate::extract::metric_table(markdown) {
+        return markdown.to_string();
+    }
+    fn flush<'a>(block: &mut Vec<&'a str>, out: &mut Vec<&'a str>) {
+        let metric = block
+            .iter()
+            .filter(|line| line.trim_start().starts_with('|'))
+            .filter(|line| {
+                let cells: Vec<&str> = line
+                    .trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                cells.len() == 2
+                    && cells[0]
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && cells[0].chars().any(|c| c == '_')
+            })
+            .count()
+            >= 3;
+        if !metric {
+            out.append(block);
+        }
+        block.clear();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    for line in markdown.lines() {
+        if line.trim_start().starts_with('|') {
+            block.push(line);
+        } else {
+            flush(&mut block, &mut out);
+            out.push(line);
+        }
+    }
+    flush(&mut block, &mut out);
+    out.join("\n")
+}
+
+fn not_the_page(markdown: &str, outcome: &crate::fetch::client::FetchOutcome) -> bool {
+    let chars = markdown.chars().count();
+    // A shell whose extraction carries a real document (server-rendered JSON)
+    // is content; a shell with a short extraction is not. A failed contract is
+    // only a gate when the contract named one, so a short ordinary page keeps
+    // its own (thin) verdict.
+    let short_shell = outcome.class == donsetch_fetch::Class::Shell && chars < 800;
+    outcome.gate
+        || short_shell
+        || crate::extract::metric_table(markdown)
+        || donsetch_fetch::contract::locale_picker_text(markdown)
+}
+
 fn content_fail(
     markdown: &str,
     url: &str,
     status: u16,
+    verified: bool,
+    has_verdict: bool,
 ) -> Option<(String, &'static str, &'static str)> {
-    if let Some(wall) = crate::detect::walls::text_wall(markdown) {
+    if let Some(wall) = crate::detect::walls::text_wall(markdown)
+        && !(verified && matches!(wall, Verdict::Challenge(_) | Verdict::Blocked))
+    {
         if wall == Verdict::AuthWall {
             return Some((
                 format!("login required at {url}"),
                 "walled",
-                "authenticate with donsetch login <domain>, or use an accessible source",
+                "the page needs a signed-in session, which fetch does not carry; use an accessible source",
             ));
         }
         return Some((
@@ -3651,44 +3806,30 @@ fn content_fail(
                 "blocked at {url} : the page is an anti-bot challenge that did not clear (the extracted text is the interstitial, not content)"
             ),
             "walled",
-            "retry later : the challenge may clear; tier=auto renders with a browser, and a configured unlocker solves this class",
+            "retry later : the challenge may clear; a configured unlocker can try this class",
         ));
     }
-    if (200..300).contains(&status) && crate::extract::quality::chrome_only(markdown) {
+    // A document verdict already judged the frame; the markdown test is
+    // for reads without one.
+    if !has_verdict
+        && (200..300).contains(&status)
+        && crate::extract::quality::chrome_only(markdown)
+    {
         return Some((
             format!(
                 "blocked at {url} : the page rendered only navigation and login chrome (an empty shell or a login wall), no content"
             ),
             "walled",
-            "use an agent browser to browse sites like these : the page may be a client-rendered shell or a login wall",
+            "use an interactive browser session for sites like these : the page may be a client-rendered shell or a login wall",
         ));
     }
     None
 }
 
-/// Whether the URL is PDF-shaped: its path (query stripped,
-/// case-insensitive) ends in `.pdf`, has a `pdf` segment, or ends in
-/// `/pdf`. `fetch_route` routes such URLs Cold.
-pub(crate) fn is_pdf_url_like(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url).to_lowercase();
-    if path.ends_with(".pdf") {
-        return true;
-    }
-    // Path-segment "/pdf/" or trailing "/pdf" (arXiv, IACR,
-    // many journal endpoints).
-    let no_scheme = path
-        .strip_prefix("https://")
-        .or_else(|| path.strip_prefix("http://"))
-        .unwrap_or(&path);
-    let path_part = no_scheme.split_once('/').map(|(_, p)| p).unwrap_or("");
-    let segs: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
-    segs.contains(&"pdf") || path_part.ends_with("/pdf")
-}
-
 /// v4.7 V03: JSON data-endpoint URL check : the path names a `.json`
 /// document (reddit `.json`, API dumps; query and fragment stripped,
-/// case-insensitive). A structured payload is terminal at the HTTP
-/// tier : a browser cannot improve it.
+/// case-insensitive). A structured payload is terminal at the local
+/// fetch : a rendered document cannot improve it.
 pub(super) fn is_json_url_like(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
     path.ends_with(".json")
@@ -3708,346 +3849,27 @@ fn is_json_endpoint(o: &crate::fetch::client::FetchOutcome) -> bool {
     is_json_url_like(&o.url) || ct_is_json(&o.headers)
 }
 
-/// v2: fetch with an action script : navigate, act (click /
-/// type / press / scroll / wait), then run the NORMAL DonSift
-/// extraction over the final DOM. focus/section/toc all work
-/// on the interacted-with page. One call replaces hound's
-/// navigate→act→act→read round-trips.
-#[allow(clippy::too_many_arguments)]
-async fn fetch_with_actions(
+/// OCR the page's first content images (up to 4, 5 MB each,
+/// SSRF-guarded): the `image text` section to append to the document,
+/// and the state for the structured result. Runs only when asked.
+pub(super) async fn image_ocr(
     daemon: &Arc<Daemon>,
-    url: &str,
-    host: &str,
-    opts: &ExtractOptions,
-    actions: &[crate::ghost::actions::Action],
-    shot: Option<&str>,
-    image_text: bool,
-    call: &FetchCall,
-) -> Value {
-    let budget = call.budget;
-    let mut trace = Trace::default();
-    trace.step("route", "actions", "browser-script", 0);
-
-    let t0 = std::time::Instant::now();
-    let mut wire = {
-        let state = daemon.state.lock().await;
-        state
-            .personas
-            .get(host)
-            .filter(|p| p.quarantine_reason.is_none())
-            .map(|p| p.ghost_wire())
-            .unwrap_or_default()
-    };
-    wire.route = Some(call.route.clone());
-    let g = match daemon
-        .ghost_mgr
-        .acquire_for_wire(&daemon.profile, Some(host), wire)
-        .await
-    {
-        Ok(g) => g,
-        Err(e) => {
-            return tool_error_structured(
-                format!("browser launch failed: {e}"),
-                "permanent",
-                Some(json!({
-                    "url": url,
-                    "status": 0,
-                    "next_action": "run `donsetch doctor` : the browser path is broken on this machine",
-                    "escalation": trace.value(),
-                })),
-            );
-        }
-    };
-    trace.step("2", "browser-launch", "ok", t0.elapsed().as_millis());
-
-    // Initial render through the standard ghost oracle: navigate,
-    // settle, challenge handling, content checks.
-    let t1 = std::time::Instant::now();
-    let read = match daemon
-        .ghost_mgr
-        .read_document(g, &daemon.profile, url, budget.pass(25))
-        .await
-    {
-        Ok(read) => read,
-        Err(error @ FetchError::Denied { .. }) => {
-            return policy_error_value(&error, url, Some(trace.value()));
-        }
-        Err(error) => {
-            return tool_error_structured(
-                format!("browser navigation error: {error}"),
-                "transient",
-                Some(json!({ "url": url, "status": null, "escalation": trace.value() })),
-            );
-        }
-    };
-    if let Some(recovery) = read.recovery {
-        trace.step(
-            "2",
-            "browser-read-retry",
-            recovery.reason,
-            recovery.elapsed.as_millis(),
-        );
-    }
-    let mut g = read.guard;
-    let page = read.page;
-    trace.step(
-        "2",
-        "ghost-render",
-        &format!(
-            "captcha={} dom={}KB",
-            page.outcome.is_wall(),
-            page.html.len() / 1024
-        ),
-        t1.elapsed().as_millis(),
-    );
-    trace.observe_browser(&page.document);
-    if page.outcome.is_wall() {
-        if let Some(p) = shot {
-            record_shot(&g, p, &mut trace).await;
-        }
-        return tool_error_structured(
-            format!(
-                "blocked at {url} : interactive captcha before actions could run. Use an Agent browser to browse sites like these"
-            ),
-            "walled",
-            Some(json!({
-                "url": url,
-                "status": page.document.status,
-                "verdict": "Challenge",
-                "next_action": next_action_for(Some(Verdict::Challenge(Vendor::Generic)), 200, "walled"),
-                "escalation": trace.value(),
-            })),
-        );
-    }
-
-    let initial_gate = match page.document.status {
-        Some(401) => Some(Verdict::AuthWall),
-        Some(402) => Some(Verdict::Paywall),
-        Some(404 | 410) => Some(Verdict::SoftNotFound),
-        _ => crate::detect::walls::content_gate(page.html.as_bytes()),
-    };
-    if let Some(gate) = initial_gate {
-        return tool_error_structured(
-            verdict_error(gate, page.document.status.unwrap_or(0), &page.document.url),
-            verdict_kind(gate, page.document.status.unwrap_or(0)),
-            Some(
-                json!({"url":page.document.url, "status":page.document.status,
-                "verdict":format!("{gate:?}"), "escalation":trace.value()}),
-            ),
-        );
-    }
-
-    // Run the script.
-    let t2 = std::time::Instant::now();
-    trace.step("2", "action-execution", "started", 0);
-    let outcomes = match crate::ghost::actions::run(&mut g, actions).await {
-        Ok(o) => {
-            trace.step(
-                "2",
-                "actions",
-                &format!("{} steps ok", o.len()),
-                t2.elapsed().as_millis(),
-            );
-            o
-        }
-        Err((step, reason, partial)) => {
-            for o in &partial {
-                trace.step("2", &format!("action[{}]", o.step), &o.outcome, o.ms);
-            }
-            if let Some(p) = shot {
-                record_shot(&g, p, &mut trace).await;
-            }
-            let steps_json: Vec<Value> = partial
-                .iter()
-                .map(|o| json!({"step": o.step, "action": o.action, "outcome": o.outcome, "ms": o.ms}))
-                .collect();
-            return tool_error_structured(
-                format!(
-                    "actions[{step}] failed: {reason} : an action may already have completed (see structuredContent.actions)"
-                ),
-                "permanent",
-                Some(json!({
-                    "url": url,
-                    "status": page.document.status,
-                    "actions": steps_json,
-                    "escalation": trace.value(),
-                    "next_action": "inspect the page with a plain fetch (no actions), correct the failing step's selector/text, re-run",
-                })),
-            );
-        }
-    };
-
-    // Post-action DOM + optional screenshot for visual debugging.
-    let before = g.document();
-    let html = match g.outer_html().await {
-        Ok(h) => h,
-        Err(e) => {
-            return tool_error_structured(
-                format!("post-action DOM read failed: {e}"),
-                "transient",
-                Some(json!({
-                    "url": url,
-                    "status": page.document.status,
-                    "escalation": trace.value(),
-                })),
-            );
-        }
-    };
-    let document = g.document();
-    if before.generation != document.generation {
-        return tool_error_structured(
-            "post-action document changed during extraction; add a wait for the destination",
-            "transient",
-            Some(json!({"url": url, "status": null, "escalation": trace.value()})),
-        );
-    }
-    trace.observe_browser(&document);
-    // Actions can navigate; the final URL is part of the DOM's provenance.
-    if let Err(e) = crate::fetch::guards::ensure_url_safe(&document.url).await {
-        if matches!(e, FetchError::Denied { .. }) {
-            return policy_error_value(&e, &document.url, Some(trace.value()));
-        }
-        return tool_error_structured(
-            format!("post-action navigation failed: {e}"),
-            fetch_error_kind(&e),
-            Some(
-                json!({"url": document.url, "code": fetch_error_code(&e), "escalation": trace.value()}),
-            ),
-        );
-    }
-    let gate = match document.status {
-        Some(401) => Verdict::AuthWall,
-        Some(402) => Verdict::Paywall,
-        Some(404 | 410) => Verdict::SoftNotFound,
-        _ => crate::detect::walls::detect_dom_smart(html.as_bytes()),
-    };
-    if gate != Verdict::ContentOk {
-        return tool_error_structured(
-            verdict_error(gate, document.status.unwrap_or(0), &document.url),
-            verdict_kind(gate, document.status.unwrap_or(0)),
-            Some(
-                json!({"url": document.url, "status": document.status, "escalation": trace.value()}),
-            ),
-        );
-    }
-    if let Some(p) = shot {
-        record_shot(&g, p, &mut trace).await;
-    }
-
-    // Cookie write-back : same discipline as ghost_escalate:
-    // the browser's clearance cookies flow to tier 1 for future
-    // plain-HTTP fetches of this domain. record_solved ONLY when
-    // a challenge was actually cleared (page.vendor set) :
-    // marking a never-walled domain needs_tier2 would poison its
-    // route to skip-to-solve forever (the v1.1 reddit-poisoning
-    // bug class). Replay is unverified in the actions flow (no
-    // tier-1 retry happens) : false until the fetch path proves it.
-    if let Ok(Ok(cookies)) =
-        tokio::time::timeout(std::time::Duration::from_secs(3), g.cookies()).await
-        && !cookies.is_empty()
-    {
-        // A pooled browser can predate a logout for one of its
-        // domains: a dead session must not ride back into the jar
-        // or the vault.
-        let cookies = crate::ghost::cache::session_cookies_since(&cookies, g.launched_epoch);
-        daemon.fetcher.import_vault_cookies(&cookies).await;
-        crate::ghost::cache::store_session_cookies(&cookies);
-        if page.vendor.is_some() {
-            daemon
-                .state
-                .lock()
-                .await
-                .record_solved(host, &cookies, page.vendor.as_deref(), false);
-        }
-    }
-
-    // Standard extraction over the final DOM, with the same
-    // candidate ladder as ghost_escalate: prose → links-keeping
-    // → raw text. A shell after actions is still a shell.
-    let mut best: Option<extract::Extracted> = None;
-    if let Ok(e) = extract::extract(
-        html.as_bytes(),
-        extract::charset::GHOST_TEXT_CT,
-        &document.url,
-        opts,
-    ) && !e.thin
-    {
-        best = Some(e);
-    }
-    if best.is_none() {
-        let mut lopts = opts.clone();
-        lopts.include_links = true;
-        if let Ok(e2) = extract::extract(
-            html.as_bytes(),
-            extract::charset::GHOST_TEXT_CT,
-            &document.url,
-            &lopts,
-        ) && !e2.thin
-        {
-            best = Some(e2);
-        }
-    }
-    let Some(ex) = best else {
-        return tool_error_structured(
-            format!(
-                "actions succeeded but the resulting page yielded no extractable content ({}KB DOM) : inspect the resulting page without repeating actions",
-                html.len() / 1024
-            ),
-            "transient",
-            Some(json!({
-                "url": document.url,
-                "status": document.status,
-                "verdict": "Incomplete",
-                "escalation": trace.value(),
-                "next_action": "add {\"do\":\"wait_text\",\"text\":\"<expected>\"} or {\"do\":\"wait\",\"ms\":2000} before extraction",
-            })),
-        );
-    };
-
-    let steps_json: Vec<Value> = outcomes
-        .iter()
-        .map(|o| json!({"step": o.step, "action": o.action, "outcome": o.outcome, "ms": o.ms}))
-        .collect();
-    let mut res = finish_result(
-        &ex,
-        "2-actions",
-        document.status.unwrap_or(0),
-        "ContentOk",
-        &document.url,
-        &trace,
-        t0.elapsed().as_millis(),
-    );
-    maybe_record_agent_outcome(daemon, host, opts, &ex, "ContentOk");
-    res["structuredContent"]["actions"] = Value::Array(steps_json);
-    apply_link_handles(daemon, &mut res).await;
-    if image_text {
-        apply_image_ocr(daemon, &mut res, &ex.images).await;
-    }
-    res
-}
-
-/// v3 image OCR: fetch + OCR the page's content images (up to 4,
-/// 5MB each, SSRF-guarded) and append an `## image text` section
-/// to the result. On-demand only : OCR models are heavy and most
-/// pages never need it.
-pub(super) async fn apply_image_ocr(
-    daemon: &Arc<Daemon>,
-    res: &mut Value,
     images: &[(String, String)],
-) {
+) -> (String, Value) {
     #[cfg(not(feature = "ocr"))]
     {
         let _ = (daemon, images);
-        if let Some(sc) = res.pointer_mut("/structuredContent") {
-            sc["image_text"] = json!("unavailable : this build lacks the ocr feature");
-        }
+        (
+            String::new(),
+            json!("unavailable : this build lacks the ocr feature"),
+        )
     }
     #[cfg(feature = "ocr")]
     {
         const MAX_IMAGES: usize = 4;
         const MAX_BYTES: usize = 5 * 1024 * 1024;
         if images.is_empty() {
-            return;
+            return (String::new(), json!({"images": 0, "ocred": 0}));
         }
         let mut section = String::from("\n## image text (OCR)\n");
         let mut ocred = 0usize;
@@ -4144,100 +3966,24 @@ pub(super) async fn apply_image_ocr(
                 Err(error) => section.push_str(&format!("- {src}: [OCR task failed: {error}]\n")),
             }
         }
-        if let Some(cell) = res.pointer_mut("/content/0/text")
-            && let Some(md) = cell.as_str().map(String::from)
-        {
-            *cell = json!(md + &section);
-        }
-        if let Some(sc) = res.pointer_mut("/structuredContent") {
-            sc["image_text"] = json!({ "images": images.len().min(MAX_IMAGES), "ocred": ocred });
-        }
+        (
+            section,
+            json!({ "images": images.len().min(MAX_IMAGES), "ocred": ocred }),
+        )
     }
 }
 
-enum CloakComparison {
-    Equivalent,
-    Divergent(String),
-    Unavailable(&'static str),
-}
-
-/// v3 anti-cloak: a domain KNOWN to be walled (needs_tier2 in the
-/// profile) suddenly serving clean tier-1 content is suspicious :
-/// bot walls sometimes serve benign-looking bait to suspected
-/// bots. Render the same URL in the real browser and compare word
-/// sets. Material divergence → `cloak_suspected` with a trust
-/// recommendation. Cost: one browser render, only on suspicion.
-async fn anticloak_check(
-    daemon: &Arc<Daemon>,
-    url: &str,
-    tier1_markdown: &str,
-    budget: Budget,
-    route: &RequestRoute,
-) -> CloakComparison {
-    let host = crate::search::rank::host_of(url);
-    let mut wire = {
-        let state = daemon.state.lock().await;
-        state
-            .personas
-            .get(host.as_str())
-            .filter(|p| p.quarantine_reason.is_none())
-            .map(|p| p.ghost_wire())
-            .unwrap_or_default()
-    };
-    wire.route = Some(route.clone());
-    let Ok(g) = daemon
-        .ghost_mgr
-        .acquire_for_wire(&daemon.profile, Some(host.as_str()), wire)
-        .await
-    else {
-        return CloakComparison::Unavailable("unavailable:launch");
-    };
-    let Ok(read) = daemon
-        .ghost_mgr
-        .read_document(g, &daemon.profile, url, budget.pass(20))
-        .await
-    else {
-        return CloakComparison::Unavailable("unavailable:transport");
-    };
-    let _guard = read.guard;
-    let page = read.page;
-    if page.outcome.is_wall() {
-        return CloakComparison::Divergent(
-            "browser sees a challenge where HTTP saw content".to_string(),
-        );
-    }
-    if page.outcome != ops::BrowserOutcome::Content {
-        return CloakComparison::Unavailable("unavailable:access");
-    }
-    let Ok(ex) = extract::extract(
-        page.html.as_bytes(),
-        extract::charset::GHOST_TEXT_CT,
-        url,
-        &ExtractOptions::default(),
-    ) else {
-        return CloakComparison::Unavailable("unavailable:extraction");
-    };
-    pub(super) fn words(s: &str) -> std::collections::HashSet<&str> {
-        s.split_whitespace().collect()
-    }
-    let a = words(tier1_markdown);
-    let b = words(&ex.markdown);
-    if b.is_empty() {
-        return CloakComparison::Unavailable("unavailable:empty");
-    }
-    let inter = a.intersection(&b).count();
-    let union = a.union(&b).count();
-    let sim = if union == 0 {
-        1.0
-    } else {
-        inter as f64 / union as f64
-    };
-    if sim < 0.55 {
-        CloakComparison::Divergent(format!(
-            "HTTP and browser content diverge (similarity {sim:.2}) : the HTTP copy may be bot-bait; browser tier text is the one to trust"
-        ))
-    } else {
-        CloakComparison::Equivalent
+/// How this read was obtained, in the words written into the change notice:
+/// a fresh browser render, a cached browser render, or a local read with no
+/// browser.
+fn read_route(res: &Value) -> &'static str {
+    match res
+        .pointer("/structuredContent/transport")
+        .and_then(Value::as_str)
+    {
+        Some("browser:cache") => "browser cache",
+        Some(t) if t.starts_with("browser:") => "browser",
+        _ => "no browser",
     }
 }
 
@@ -4301,9 +4047,10 @@ pub(super) fn apply_page_history(
     hist.flush();
     drop(hist);
 
-    let (changed, delta, ago) = match &prev {
+    let (changed, delta, excerpt, ago) = match &prev {
         Some(p) if p.fingerprint == fp => (
             "unchanged".to_string(),
+            None,
             None,
             now_unix().saturating_sub(p.at),
         ),
@@ -4311,35 +4058,87 @@ pub(super) fn apply_page_history(
             let old = p.text.as_deref().unwrap_or("");
             let kind = crate::pages::history::classify_change(old, ex_markdown);
             let delta = crate::pages::history::section_delta_report(old, ex_markdown);
+            let excerpt = crate::pages::history::changed_excerpt(old, ex_markdown, 2_000);
             (
                 kind.label().to_string(),
                 Some(delta),
+                excerpt,
                 now_unix().saturating_sub(p.at),
             )
         }
-        Some(p) => ("changed".to_string(), None, now_unix().saturating_sub(p.at)),
-        None => ("new".to_string(), None, 0),
+        Some(p) => (
+            "changed".to_string(),
+            None,
+            None,
+            now_unix().saturating_sub(p.at),
+        ),
+        None => ("new".to_string(), None, None, 0),
     };
 
-    // since_last: collapse the payload to the verdict.
+    // since_last: collapse the payload to the verdict. When there is
+    // nothing to compare against (a first read, or a copy too large to
+    // keep) the page itself is the answer, so the agent never pays a
+    // second call for what this one already fetched. When the changed
+    // block is small or the whole document is one block (e.g. JSON / UUID),
+    // include the bounded new content / diff directly.
     if since_last {
         let title_line = ex_title.map(|t| format!("# {t}\n")).unwrap_or_default();
-        let body = match (changed.as_str(), &delta) {
-            ("unchanged", _) => {
-                format!("{title_line}{url}\n\n*unchanged since last fetch ({ago}s ago)*\n")
+        let collapsed = match (changed.as_str(), &delta) {
+            ("unchanged", _) => Some(format!(
+                "{title_line}{url}\n\n*unchanged since last fetch ({ago}s ago)*\n"
+            )),
+            (_, Some(d)) => {
+                let mut report = format!(
+                    "{title_line}{url}\n\n*changed since last fetch ({changed}, {ago}s ago):*\n\n- {d}\n"
+                );
+                match &excerpt {
+                    Some((body, truncated)) => {
+                        report.push('\n');
+                        report.push_str(body);
+                        report.push('\n');
+                        if *truncated {
+                            report.push_str(
+                                "\n*(truncated — refetch without since_last for full content)*\n",
+                            );
+                        }
+                    }
+                    None => {
+                        report.push_str("\n*(full content: refetch without since_last)*\n");
+                    }
+                }
+                Some(report)
             }
-            ("new", _) => format!(
-                "{title_line}{url}\n\n*no prior snapshot for this URL : refetch without since_last for full content*\n"
-            ),
-            (_, Some(d)) => format!(
-                "{title_line}{url}\n\n*changed since last fetch ({changed}, {ago}s ago):*\n\n- {d}\n\n*(full content: refetch without since_last)*\n"
-            ),
-            _ => format!(
-                "{title_line}{url}\n\n*{changed} since last fetch ({ago}s ago) : refetch without since_last for full content*\n"
-            ),
+            _ => None,
         };
+        if let Some(body) = &collapsed {
+            // The answer is a change report, not the page: no cut-off to
+            // resume, and the size is the report's.
+            if let Some(sc) = res.pointer_mut("/structuredContent") {
+                if let Some(object) = sc.as_object_mut() {
+                    object.remove("next_offset");
+                }
+                sc["read_status"] = json!("change_report");
+                sc["content_complete"] = json!(false);
+            }
+            res["_meta"]["com.donsetch/fetch-debug"]["tokens_est"] = json!(body.len() / 4);
+        }
         if let Some(cell) = res.pointer_mut("/content/0/text") {
-            *cell = json!(body);
+            match collapsed {
+                Some(body) => *cell = json!(body),
+                None => {
+                    let note = if changed == "new" {
+                        "no earlier read of this URL to compare with".to_string()
+                    } else {
+                        format!(
+                            "changed since last fetch ({changed}, {ago}s ago), and no stored copy to compare with"
+                        )
+                    };
+                    let md = cell.as_str().unwrap_or_default().to_string();
+                    *cell = json!(format!(
+                        "*[since_last: {note} : full content follows]*\n\n{md}"
+                    ));
+                }
+            }
         }
     } else if changed != "new" && !ex_markdown.starts_with("probe: ") {
         // A change note in the content: ONE line, never the delta
@@ -4347,17 +4146,25 @@ pub(super) fn apply_page_history(
         // to structuredContent.changed_sections); the unasked prepend
         // repeated every extracted fragment into the header and was
         // 34% of a product-page answer (#289).
+        // Read before `cell` borrows `res` mutably below.
+        let route = read_route(res);
         if delta.is_some()
             && let Some(cell) = res.pointer_mut("/content/0/text")
             && let Some(md) = cell.as_str().map(String::from)
         {
+            // The fingerprint of this read's markdown is compared with this
+            // server's previous read of the URL, whichever route produced
+            // either: a browser render after a local read differs while the
+            // site serves the same content. This read's route is in the line
+            // so the reader can attribute the difference to it; the line is
+            // short because it is prepended to every changed read.
             let ago_part = if ago > 0 {
-                format!(", {ago}s ago")
+                format!(" {ago}s ago")
             } else {
                 String::new()
             };
             *cell = json!(format!(
-                "*[changed since last fetch ({changed}{ago_part}) : since_last=true returns just the delta]*\n\n{md}"
+                "*[differs vs donsetch read{ago_part}; this read: {route}; to get only changed sections: since_last=true]*\n\n{md}"
             ));
         }
     }
@@ -4475,9 +4282,10 @@ pub(super) fn format_fetch_markdown(
 fn maybe_record_agent_outcome(
     daemon: &Daemon,
     host: &str,
-    opts: &ExtractOptions,
+    view: &extract::view::View,
     ex: &extract::Extracted,
     verdict: &str,
+    probe: Option<extract::view::Verdict>,
 ) {
     if !crate::config::cfg().search.outcome_feedback {
         return;
@@ -4488,10 +4296,10 @@ fn maybe_record_agent_outcome(
         return;
     }
     let class = crate::search::outcome_class(
-        opts.must_contain.is_some(),
-        opts.focus.is_some() || opts.toc || opts.section.is_some(),
+        !view.must_contain.is_empty(),
+        view.focus.is_some() || view.toc || view.section.is_some(),
     );
-    let probe_miss = opts.must_contain.is_some() && ex.markdown.starts_with("probe: NO MATCH");
+    let probe_miss = probe == Some(extract::view::Verdict::NoMatch);
     let unreadable = ex.thin || verdict == "SoftNotFound";
     if probe_miss || unreadable {
         daemon.searcher.observe_outcome_miss(class, host);
@@ -4500,7 +4308,7 @@ fn maybe_record_agent_outcome(
 
 pub(super) fn finish_result(
     ex: &extract::Extracted,
-    tier: &str,
+    fetch: &str,
     status: u16,
     verdict: &str,
     url: &str,
@@ -4548,14 +4356,6 @@ pub(super) fn finish_result(
             structured["items_total"] = json!(total);
         }
     }
-    if ex.markdown.starts_with("probe: ") {
-        structured["read_status"] = json!("probe");
-        structured["content_complete"] = json!(false);
-        structured.as_object_mut().unwrap().remove("content_kind");
-        if ex.markdown.starts_with("probe: MATCH") || ex.markdown.starts_with("probe: NO MATCH") {
-            structured["matched"] = json!(ex.markdown.starts_with("probe: MATCH"));
-        }
-    }
     if ex.thin {
         structured["thin"] = json!(true);
     }
@@ -4569,8 +4369,13 @@ pub(super) fn finish_result(
     if omitted > 0 {
         structured["omitted_repeats"] = json!(omitted);
     }
-    if !ex.markdown.starts_with("probe: ") && !matches!(ex.lang.as_str(), "" | "und" | "unknown") {
+    if !matches!(ex.lang.as_str(), "" | "und" | "unknown") {
         structured["lang"] = json!(ex.lang);
+    }
+    if let Some(script) = ex.script
+        && !matches!(script.as_str(), "" | "latin" | "other")
+    {
+        structured["script"] = json!(script.as_str());
     }
     if let Some(next_offset) = ex.next_offset {
         structured["next_offset"] = json!(next_offset);
@@ -4586,7 +4391,7 @@ pub(super) fn finish_result(
     // no longer competes with source evidence in model context.
     let debug = json!({
         "status": (status != 0).then_some(status),
-        "tier": tier,
+        "fetch": fetch,
         "verdict": verdict,
         "quality": ex.quality,
         "title": ex.title,
@@ -4610,8 +4415,8 @@ pub(super) fn finish_result(
 }
 
 /// v3 F2: per-result route hints from the self-improving store :
-/// domains that consistently need the browser carry the cost in
-/// the open so the agent can budget or pick a faster source.
+/// domains that consistently wall automated fetches carry the cost
+/// in the open so the agent can budget or pick a faster source.
 pub(super) async fn route_hints(
     daemon: &Arc<Daemon>,
     out: &crate::search::SearchOutcome,
@@ -4623,7 +4428,7 @@ pub(super) async fn route_hints(
             let host = crate::search::rank::host_of(&r.url);
             state
                 .is_known_walled(&host)
-                .then(|| "· ⚠ may need browser; challenge latency varies".to_string())
+                .then(|| "· ⚠ often walled; the fetch may fail".to_string())
         })
         .collect()
 }
@@ -4648,20 +4453,6 @@ pub(super) async fn bind_search_urls(daemon: &Arc<Daemon>, urls: &[String]) -> V
     hs
 }
 
-/// Writes a rendered page's DOM to `dir/dom-<host>.html` for the
-/// `debug.ghost` dump, readable by its owner only, and returns that
-/// path. Best effort: a failed write is not an error for the fetch.
-fn dump_ghost_dom(dir: &std::path::Path, host: &str, html: &str) -> std::path::PathBuf {
-    let safe: String = host
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect();
-    let _ = std::fs::create_dir_all(dir);
-    let p = dir.join(format!("dom-{safe}.html"));
-    let _ = crate::config::write_private(&p, html.as_bytes());
-    p
-}
-
 #[cfg(test)]
 mod bypass_content_tests {
     use super::*;
@@ -4670,7 +4461,7 @@ mod bypass_content_tests {
 
     // Nextest isolates the process-wide key store and daemon state.
     #[tokio::test]
-    async fn tier_three_rejects_and_evicts_shells_but_returns_real_content() {
+    async fn unlocker_rejects_and_evicts_shells_but_returns_real_content() {
         let cache = crate::paths::cache_dir();
         ByokConfig {
             default: "local".into(),
@@ -4728,11 +4519,21 @@ mod bypass_content_tests {
                     .cached
             );
             let mut trace = Trace::default();
-            let result = try_bypass(&daemon, &url, &ExtractOptions::default(), &mut trace).await;
+            let result = try_bypass(
+                &daemon,
+                &url,
+                &ExtractOptions::default(),
+                &extract::view::View {
+                    max_chars: 16_000,
+                    ..Default::default()
+                },
+                &mut trace,
+            )
+            .await;
             assert_eq!(
                 result.is_some(),
                 accepted,
-                "{name}: tier-three content contract: {result:?}"
+                "{name}: unlocker content contract: {result:?}"
             );
             if accepted {
                 assert!(
@@ -4752,23 +4553,105 @@ mod bypass_content_tests {
             }
         }
     }
-}
 
-#[cfg(test)]
-mod ghost_dom_dump_tests {
-    // The dump is the DOM the ghost rendered with the session vault
-    // replanted: a logged-in page's markup.
-    #[cfg(unix)]
-    #[test]
-    fn the_ghost_debug_dom_dump_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("donsetch-dom-mode-{}", std::process::id()));
-        let p = super::dump_ghost_dom(&dir, "app.example.com", "<html>inbox</html>");
-        assert_eq!(p, dir.join("dom-app_example_com.html"));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "<html>inbox</html>");
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(mode, 0o600);
+    // The unlocker's answer carries the page inside a JSON string, so its
+    // bytes are UTF-8 whatever charset the target's Content-Type names.
+    // Nextest isolates the process-wide key store and daemon state.
+    #[tokio::test]
+    async fn an_unlocked_page_reads_as_utf8_whatever_charset_the_target_names() {
+        let cache = crate::paths::cache_dir();
+        ByokConfig {
+            default: "local".into(),
+            providers: vec![ProviderConfig {
+                name: "unlocker".into(),
+                keys: vec![KeyEntry {
+                    key: "fixture-token::fixture-zone".into(),
+                    state: KeyState::Active,
+                    ts: 0,
+                }],
+            }],
+        }
+        .save();
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let ru = "Привет, мир! Это обычная страница из разблокировщика, в ней достаточно \
+                  текста, чтобы извлечение не сочло её пустой оболочкой. Съешь же ещё этих \
+                  мягких французских булок да выпей чаю. Вторая фраза тоже на русском языке.";
+        let text = format!("{ru}\n{ru}\n");
+        let article = format!("<article><h1>Заголовок страницы</h1><p>{ru}</p></article>");
+        let html =
+            format!("<html><head><title>Страница</title></head><body>{article}</body></html>");
+        let feed = format!(
+            "<?xml version=\"1.0\" encoding=\"windows-1251\"?><rss version=\"2.0\"><channel>\
+             <title>Новости</title><link>https://news.example/</link><item>\
+             <title>Первая новость дня</title><link>https://news.example/1</link>\
+             <description>{ru}</description></item></channel></rss>"
+        );
+        // The last two are negatives: a UTF-8 label, and an empty type, which
+        // must still take the HTML route (a body without <html> is not shown
+        // as raw markup).
+        let doc = format!("<body>{article}</body>");
+        let mut wrong = Vec::new();
+        for (name, ct, body) in [
+            ("text-1251", "text/plain; charset=windows-1251", &text),
+            (
+                "feed-1251",
+                "application/rss+xml; charset=windows-1251",
+                &feed,
+            ),
+            ("html-1251", "text/html; charset=windows-1251", &html),
+            ("text-utf8", "text/plain; charset=utf-8", &text),
+            ("doc-no-type", "", &doc),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/request", listener.local_addr().unwrap());
+            let answer =
+                json!({"status_code":200,"headers":{"content-type":ct},"body":body}).to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let cfg = crate::fetch::bypass::BypassConfig {
+                endpoint,
+                ..Default::default()
+            };
+            let url = format!("https://fixture.example/{name}");
+            // Primes the solve cache; try_bypass reads the page from it.
+            crate::fetch::bypass::unlock("fixture-token::fixture-zone", &url, &cfg, &cache)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            let mut trace = Trace::default();
+            match try_bypass(
+                &daemon,
+                &url,
+                &ExtractOptions::default(),
+                &extract::view::View {
+                    max_chars: 16_000,
+                    ..Default::default()
+                },
+                &mut trace,
+            )
+            .await
+            {
+                None => wrong.push(format!("{name}: refused: {}", trace.value())),
+                Some(result) => {
+                    let shown = result["content"][0]["text"].as_str().unwrap_or_default();
+                    if !shown.contains("Привет, мир!") || shown.contains("<article>") {
+                        wrong.push(format!(
+                            "{name} ({ct}): {} {shown}",
+                            result["structuredContent"]
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
 
@@ -4829,8 +4712,157 @@ mod page_history_signal_tests {
             true,
         );
         assert_eq!(res["structuredContent"]["changed"], "new");
+        // The page is the answer on a first read: one call, not two.
         let text = res["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("no prior snapshot"), "got: {text}");
+        assert!(text.contains("no earlier read"), "got: {text}");
+        assert!(text.contains("full content follows"), "got: {text}");
+        assert!(text.contains("\nbody"), "got: {text}");
+    }
+
+    // An unchanged page collapses to one line on the second since_last
+    // read, whatever path produced it; a page with no fingerprint of its
+    // own (a text fallback, a feed) is fingerprinted from its text.
+    #[tokio::test]
+    async fn since_last_collapses_an_unchanged_page_on_the_second_read() {
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let url = format!("https://x.test/second-read-{unique}");
+        let fp = crate::pages::history::PageHistory::fingerprint("body of the page");
+        let mut texts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut has_next = Vec::new();
+        for _ in 0..2 {
+            let mut res = json!({
+                "content": [{"type": "text", "text": "# T\nhttps://x.test/\n\nbody of the page"}],
+                "structuredContent": {"ok": true, "read_status": "partial", "next_offset": 15706},
+            });
+            apply_page_history(
+                &daemon,
+                &mut res,
+                &url,
+                PageFacts {
+                    fingerprint: Some(&fp),
+                    markdown: "body of the page",
+                    title: Some("T"),
+                    complete: true,
+                },
+                true,
+            );
+            texts.push(res["content"][0]["text"].as_str().unwrap().to_string());
+            statuses.push(
+                res["structuredContent"]["read_status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            has_next.push(res["structuredContent"].get("next_offset").is_some());
+        }
+        assert_eq!(statuses[1], "change_report");
+        assert!(!has_next[1], "a change report has nothing to resume");
+        assert!(
+            texts[0].contains("full content follows"),
+            "got: {}",
+            texts[0]
+        );
+        assert!(
+            texts[1].contains("unchanged since last fetch"),
+            "got: {}",
+            texts[1]
+        );
+        assert!(!texts[1].contains("body of the page"), "got: {}", texts[1]);
+    }
+
+    /// Two plain (non-since_last) reads of one URL; returns the second read's
+    /// text. `second_transport` is the second read's route, or None for a
+    /// local read, which carries no `transport` field.
+    async fn second_read_text(first: &str, second: &str, second_transport: Option<&str>) -> String {
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let url = format!("https://x.test/route-note-{unique}");
+        let mut last = String::new();
+        for (body, transport) in [(first, None), (second, second_transport)] {
+            let fp = crate::pages::history::PageHistory::fingerprint(body);
+            let mut sc = json!({"ok": true});
+            if let Some(t) = transport {
+                sc["transport"] = json!(t);
+            }
+            let mut res = json!({
+                "content": [{"type": "text", "text": format!("# T\nhttps://x.test/\n\n{body}")}],
+                "structuredContent": sc,
+            });
+            apply_page_history(
+                &daemon,
+                &mut res,
+                &url,
+                PageFacts {
+                    fingerprint: Some(&fp),
+                    markdown: body,
+                    title: Some("T"),
+                    complete: true,
+                },
+                false,
+            );
+            last = res["content"][0]["text"].as_str().unwrap().to_string();
+        }
+        last
+    }
+
+    // A changed read with no `transport` field (a local read): the notice
+    // carries `this read: no browser` instead of the words "changed since last fetch".
+    #[tokio::test]
+    async fn change_notice_names_a_local_read() {
+        let text = second_read_text("## A\n\none", "## A\n\ntwo", None).await;
+        assert!(
+            text.starts_with("*[differs vs donsetch read"),
+            "got: {text}"
+        );
+        assert!(text.contains("this read: no browser;"), "got: {text}");
+        assert!(
+            text.contains("to get only changed sections: since_last=true]*"),
+            "got: {text}"
+        );
+        assert!(!text.contains("changed since last fetch"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn change_notice_names_browser_and_cache_routes() {
+        let fresh = second_read_text("## A\n\none", "## A\n\ntwo", Some("browser:lane0")).await;
+        assert!(fresh.contains("this read: browser;"), "got: {fresh}");
+        let cached = second_read_text("## A\n\none", "## A\n\ntwo", Some("browser:cache")).await;
+        assert!(
+            cached.contains("this read: browser cache;"),
+            "got: {cached}"
+        );
+    }
+
+    // Negative: an unchanged second read carries no notice at all.
+    #[tokio::test]
+    async fn unchanged_read_gets_no_change_notice() {
+        let text = second_read_text("## A\n\nsame", "## A\n\nsame", Some("browser:cache")).await;
+        assert!(!text.contains("differs vs donsetch read"), "got: {text}");
+        assert!(text.starts_with("# T"), "got: {text}");
+    }
+}
+
+#[cfg(test)]
+mod link_mode_tests {
+    use super::{LinkMode, link_mode};
+    use serde_json::json;
+
+    #[test]
+    fn links_are_off_handles_or_urls() {
+        assert_eq!(link_mode(&json!({})), LinkMode::Off);
+        assert_eq!(link_mode(&json!({"links": false})), LinkMode::Off);
+        assert_eq!(link_mode(&json!({"links": true})), LinkMode::Urls);
+        assert_eq!(link_mode(&json!({"links": "handles"})), LinkMode::Handles);
+        assert_eq!(link_mode(&json!({"links": "urls"})), LinkMode::Urls);
+        assert_eq!(link_mode(&json!({"links": "nonsense"})), LinkMode::Off);
     }
 }
 
@@ -4843,7 +4875,7 @@ mod batch_budget_tests {
     // old accounting left member headers and the slicing marker
     // uncounted (measured ~9% over on a real batch).
     #[test]
-    fn a_batch_stays_within_its_token_budget() {
+    fn a_batch_stays_within_its_max_chars() {
         let urls: Vec<String> = (0..6).map(|i| format!("https://ex.test/{i}")).collect();
         let big = "x".repeat(9_000);
         let results: Vec<Value> = urls
@@ -4859,18 +4891,95 @@ mod batch_budget_tests {
         let mut markdowns: Vec<Option<String>> =
             results.iter().map(|_| Some(big.clone())).collect();
         let mut flags = vec![false; urls.len()];
-        slice_batch_markdowns(&urls, &results, &mut markdowns, 2_000, &mut flags);
+        slice_batch_markdowns(&urls, &results, &mut markdowns, 8_000, &mut flags);
         assert!(
             flags.iter().all(|f| *f),
             "every over-share member gets sliced"
         );
-        let out = render_fetch_batch(&urls, &results, &markdowns, Some(2_000), &flags);
+        let out = render_fetch_batch(&urls, &results, &markdowns, 8_000, &flags);
         let text = out["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.len() <= 2_000 * 4,
-            "batch output {} bytes exceeds its {} byte budget",
-            text.len(),
-            2_000 * 4
+            text.len() <= 8_000,
+            "batch output {} bytes exceeds its 8000-char budget",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn batch_900_chars_for_three_urls_delivers_content_and_impossible_budget_fails_honestly() {
+        let urls = vec![
+            "https://httpbin.org/json".to_string(),
+            "https://httpbin.org/html".to_string(),
+            "https://httpbin.org/xml".to_string(),
+        ];
+        let body = "A".repeat(413);
+        let results: Vec<Value> = urls
+            .iter()
+            .map(|_| {
+                json!({
+                    "content": [{"type": "text", "text": body.clone()}],
+                    "_meta": {"com.donsetch/fetch-debug": {"title": "Sample"}},
+                    "structuredContent": {"ok": true},
+                })
+            })
+            .collect();
+        let mut markdowns: Vec<Option<String>> =
+            results.iter().map(|_| Some(body.clone())).collect();
+        let mut flags = vec![false; 3];
+        slice_batch_markdowns(&urls, &results, &mut markdowns, 900, &mut flags);
+        let out = render_fetch_batch(&urls, &results, &markdowns, 900, &flags);
+        assert_eq!(out["structuredContent"]["ok"], true);
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("AAA"),
+            "must deliver real body chars, got: {text}"
+        );
+        assert!(
+            !text.contains("0/413"),
+            "must never deliver 0 chars with ok:true"
+        );
+        assert!(
+            text.len() <= 900,
+            "rendered batch {} exceeds 900",
+            text.len()
+        );
+
+        // Impossibly tiny budget (150 chars for 3 URLs) must fail honestly with input.budget.
+        let mut tiny_mds: Vec<Option<String>> =
+            results.iter().map(|_| Some(body.clone())).collect();
+        let mut tiny_flags = vec![false; 3];
+        slice_batch_markdowns(&urls, &results, &mut tiny_mds, 150, &mut tiny_flags);
+        let tiny_out = render_fetch_batch(&urls, &results, &tiny_mds, 150, &tiny_flags);
+        assert_eq!(tiny_out["structuredContent"]["ok"], false);
+        assert_eq!(tiny_out["structuredContent"]["code"], "input.budget");
+    }
+
+    #[test]
+    fn next_link_distinguishes_pagination_from_chapter_navigation() {
+        let paginated = r#"<html><head><link rel="next" href="/articles/1?page=2"></head></html>"#;
+        let next =
+            super::find_rel_next_classified(paginated, "https://site.test/articles/1").unwrap();
+        assert_eq!(next.url, "https://site.test/articles/1?page=2");
+        assert_eq!(next.kind, "pagination");
+
+        let book = r#"<html><body><nav class="nav-wrapper"><a rel="next" href="ch02-00-guessing-game.html">Next chapter</a></nav></body></html>"#;
+        let nav =
+            super::find_rel_next_classified(book, "https://doc.rust-lang.org/book/ch01-00.html")
+                .unwrap();
+        assert_eq!(nav.kind, "navigation");
+    }
+
+    #[test]
+    fn harvest_slot_releases_on_drop() {
+        let host = "harvest-slot-release-test.example";
+        {
+            let first = super::HarvestSlot::try_acquire(host);
+            assert!(first.is_some());
+            assert!(super::HarvestSlot::try_acquire(host).is_none());
+        }
+        assert!(
+            super::HarvestSlot::try_acquire(host).is_some(),
+            "HarvestSlot must release its host on Drop"
         );
     }
 }
@@ -4944,6 +5053,7 @@ mod fetch_output_contract_tests {
 
     pub(super) fn extracted(markdown: &str) -> Extracted {
         Extracted {
+            page: None,
             markdown: markdown.into(),
             title: Some("Example".into()),
             byline: Some("A. Author".into()),
@@ -4958,6 +5068,9 @@ mod fetch_output_contract_tests {
             thin: false,
             content_kind: ContentKind::Article,
             lang: "en".into(),
+
+            lang_source: None,
+            script: None,
             quality: 0.91,
             pdf_pages: None,
             images: Vec::new(),
@@ -4970,10 +5083,10 @@ mod fetch_output_contract_tests {
     #[test]
     pub(super) fn fetch_renders_identity_once_and_hides_diagnostics_from_model_state() {
         let mut trace = Trace::default();
-        trace.step("1", "http-fetch", "ok", 12);
+        trace.step("local", "http-fetch", "ok", 12);
         let output = finish_result(
             &extracted("https://example.com/page\n\n# Example\n\nEvidence."),
-            "1",
+            "local",
             200,
             "ContentOk",
             "https://example.com/page",
@@ -4989,7 +5102,7 @@ mod fetch_output_contract_tests {
         let state = output["structuredContent"].as_object().unwrap();
         for absent in [
             "title",
-            "tier",
+            "fetch",
             "quality",
             "tokens_est",
             "escalation",
@@ -5001,7 +5114,10 @@ mod fetch_output_contract_tests {
             );
         }
         assert_eq!(state["url"], "https://example.com/page");
-        assert_eq!(output["_meta"]["com.donsetch/fetch-debug"]["tier"], "1");
+        assert_eq!(
+            output["_meta"]["com.donsetch/fetch-debug"]["fetch"],
+            "local"
+        );
 
         let unrelated = extracted("# Actual first section\n\nEvidence.");
         assert!(
@@ -5015,8 +5131,8 @@ mod fetch_output_contract_tests {
     }
 
     // Framework-junk shells must never ship as successful content:
-    // the classifier that gates the tier-2 escalation (live case:
-    // facebook's tier-1 markdown was React internals).
+    // the classifier that gates the shell class (live case:
+    // facebook's markdown was React internals).
     #[test]
     fn shell_text_classifier_rejects_react_dumps_and_flags_spinners() {
         let fb = "# is_latency_sensitive_broadcast\n# Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -5195,7 +5311,6 @@ mod raw_passthrough_tests {
                         let args = serde_json::json!({
                             "url": url,
                             "raw": true,
-                            "tier": "1",
                         });
                         let u = args["url"].as_str().unwrap().to_string();
                         let result = super::fetch_single(&daemon, &args, &u).await;
@@ -5214,12 +5329,10 @@ mod raw_passthrough_tests {
                         assert_eq!(sc["ok"], true, "structuredContent.ok must be true");
                         assert_eq!(sc["raw"], true, "structuredContent.raw must be true");
 
-                        // tier must be "1"; status must be 200.
+                        // v5 has no numbered tiers: a local-engine read is labelled
+                        // "local"; status must be 200.
                         let tier = sc["tier"].as_str().expect("structuredContent.tier");
-                        assert!(
-                            tier.starts_with('1'),
-                            "structuredContent.tier must start with '1', got {tier:?}"
-                        );
+                        assert_eq!(tier, "local", "a local read must say so");
                         assert_eq!(sc["status"], 200, "structuredContent.status must be 200");
 
                         // url must be a non-empty string.
@@ -5277,7 +5390,6 @@ mod raw_passthrough_tests {
                             std::sync::Arc::new(super::Daemon::new().await.expect("daemon init"));
                         let args = serde_json::json!({
                             "url": url,
-                            "tier": "1",
                             // raw is intentionally absent
                         });
                         let u = args["url"].as_str().unwrap().to_string();
@@ -5311,49 +5423,31 @@ mod raw_passthrough_tests {
             .unwrap();
     }
 
-    /// Tier-2 raw passthrough: with raw=true and tier=2 the call must route
-    /// through ghost_escalate and return the injected DOM exactly in
-    /// content[0].text, with structuredContent.raw==true.
+    /// Tier-2 raw passthrough: when a browser render answers the read, `raw=true`
+    /// must return that rendered DOM exactly in content[0].text, with
+    /// structuredContent.raw==true.
     ///
-    /// Uses the DONSETCH_GHOST_MOCK_HTML env-var seam added to ghost_escalate
-    /// (#[cfg(test)] only) to inject a known fixed HTML string as if the
-    /// browser had navigated and solved a challenge.  This replaces the old
-    /// inverted assertion that relied on browser *failure* in CI — that
-    /// approach validated absence of capability, not the capability itself,
-    /// and would have failed in an environment where Chromium actually works.
-    ///
-    /// Asserts:
-    ///  - content[0].text is EXACTLY the injected HTML (not markdown, not truncated)
-    ///  - structuredContent.raw == true
-    ///  - structuredContent.tier contains "ghost" (from the mock seam's "ghost-mock" label)
-    ///  - structuredContent.status == 200
-    ///  - structuredContent.url is non-empty
+    /// v5 removed `ghost_escalate` (and with it the `DONSETCH_GHOST_MOCK_HTML`
+    /// seam this test used in v4) and the numbered `tier` argument. The seam is
+    /// now the tier-2 render store: a fresh stored render is served as the
+    /// `browser:cache` outcome, which is the same code path a live render takes
+    /// into the raw branch, without launching a browser.
     ///
     /// Requires nextest: sets process-wide env vars.
     #[test]
     fn raw_tier2_returns_injected_dom_as_raw_passthrough() {
         // SAFETY: nextest gives each test its own process; no other thread reads
         // or writes these variables concurrently during this test.
+        let cache = std::env::temp_dir().join(format!("donsetch-raw-tier2-{}", std::process::id()));
         unsafe {
             std::env::set_var("DONSETCH_ALLOW_PRIVATE_EGRESS", "1");
             std::env::set_var("DONSETCH_NO_CONFIG_FILE", "1");
-            // The mock seam in ghost_escalate (#[cfg(test)]) reads this and
-            // returns it immediately without launching Chromium.
-            std::env::set_var(
-                "DONSETCH_GHOST_MOCK_HTML",
-                "<html><body><p>Ghost mock DOM content injected by test</p></body></html>",
-            );
+            std::env::set_var("DONSETCH_CACHE_DIR", &cache);
         }
         const MOCK_HTML: &str =
-            "<html><body><p>Ghost mock DOM content injected by test</p></body></html>";
-
-        // The URL can be any reachable local address; tier=2 skips tier-1 HTTP
-        // entirely (SkipToSolve) and goes straight to ghost_escalate, which the
-        // mock seam short-circuits before any browser launch.
-        let (url, _listener) = one_shot_server(
-            "<html><body>not used by tier=2</body></html>",
-            "text/html; charset=utf-8",
-        );
+            "<html><body><p>Rendered DOM content injected by test</p></body></html>";
+        const URL: &str = "https://raw-tier2.example.test/page";
+        crate::fetch::browser::store::put(URL, None, MOCK_HTML, None, 900);
 
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -5365,45 +5459,32 @@ mod raw_passthrough_tests {
                     .block_on(async move {
                         let daemon =
                             std::sync::Arc::new(super::Daemon::new().await.expect("daemon init"));
-                        let args = serde_json::json!({
-                            "url": url,
-                            "raw": true,
-                            "tier": "2",
-                        });
-                        let u = args["url"].as_str().unwrap().to_string();
-                        let result = super::fetch_single(&daemon, &args, &u).await;
+                        let args = serde_json::json!({ "url": URL, "raw": true });
+                        let result = super::fetch_single(&daemon, &args, URL).await;
 
                         let sc = &result["structuredContent"];
 
-                        // The injected HTML must appear verbatim in content[0].text —
+                        // The rendered HTML must appear verbatim in content[0].text:
                         // no markdown extraction, no truncation, no transformation.
-                        let text = result["content"][0]["text"]
-                            .as_str()
-                            .expect("content[0].text must be a string");
+                        let text = result["content"][0]["text"].as_str().unwrap_or_else(|| {
+                            panic!("content[0].text must be a string: {result}")
+                        });
                         assert_eq!(
                             text, MOCK_HTML,
-                            "tier-2 raw must return the injected DOM exactly; \
-                             got: {text:.200}"
+                            "tier-2 raw must return the rendered DOM exactly; got: {text:.200}"
                         );
-
-                        // structuredContent.raw must be true.
+                        assert_eq!(sc["ok"], true);
                         assert_eq!(
                             sc["raw"], true,
                             "structuredContent.raw must be true for tier-2 raw passthrough"
                         );
-
-                        // tier must indicate ghost/tier-2 (the mock seam returns
-                        // "ghost-mock" as the tier label).
+                        // The answer says a browser render served it.
                         let tier = sc["tier"].as_str().expect("structuredContent.tier");
                         assert!(
-                            tier.contains("ghost") || tier.starts_with('2'),
-                            "structuredContent.tier must indicate ghost/tier-2, got {tier:?}"
+                            tier.starts_with("browser:"),
+                            "structuredContent.tier must name the browser transport, got {tier:?}"
                         );
-
-                        // status must be 200 (the mock returns 200).
                         assert_eq!(sc["status"], 200, "structuredContent.status must be 200");
-
-                        // url must be non-empty.
                         assert!(
                             sc["url"].as_str().map(|u| !u.is_empty()).unwrap_or(false),
                             "structuredContent.url must be a non-empty string"
@@ -5413,6 +5494,7 @@ mod raw_passthrough_tests {
             .unwrap()
             .join()
             .unwrap();
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }
 
@@ -5430,7 +5512,7 @@ mod batch_output_contract_tests {
         ];
         let success = finish_result(
             &extracted("# Example\nhttps://example.com/a\n\nAlpha."),
-            "1",
+            "local",
             200,
             "ContentOk",
             &urls[0],
@@ -5452,7 +5534,7 @@ mod batch_output_contract_tests {
             ),
             None,
         ];
-        let output = render_fetch_batch(&urls, &results, &markdowns, Some(2_000), &[false, false]);
+        let output = render_fetch_batch(&urls, &results, &markdowns, 8_000, &[false, false]);
         assert_eq!(output["content"].as_array().unwrap().len(), 1);
         let text = output["content"][0]["text"].as_str().unwrap();
         assert!(text.find("Alpha.").unwrap() < text.find("request timed out").unwrap());
@@ -5466,9 +5548,9 @@ mod batch_output_contract_tests {
         assert!(first.get("content_kind").is_none());
         assert!(first.get("thin").is_none());
         assert!(first.get("changed").is_none());
-        assert!(first.get("tier").is_none());
+        assert!(first.get("fetch").is_none());
         let first_debug = &output["_meta"]["com.donsetch/fetch-batch-debug"]["results"][0];
-        assert_eq!(first_debug["tier"], "1");
+        assert_eq!(first_debug["fetch"], "local");
         assert!(first_debug.get("tokens_est").is_some());
         assert!(first_debug.get("quality").is_none());
         assert!(first_debug.get("escalation").is_none());
@@ -5488,7 +5570,7 @@ mod batch_output_contract_tests {
             &urls[..1],
             &[flagged],
             &[Some("# Thin\nhttps://example.com/a".into())],
-            None,
+            48_000,
             &[false],
         );
         let flagged_state = &flagged_output["structuredContent"]["results"][0];
@@ -5525,13 +5607,7 @@ mod budget_tests {
     fn wave450_batch_preserves_partial_state_and_never_skips_sliced_content() {
         let url = "https://example.org/".to_string();
         let result = json!({"content":[{"type":"text","text":"evidence"}], "structuredContent":{"content_ok":true,"partial":true,"content_complete":false,"read_status":"partial","items_found":3,"next_offset":16000}});
-        let batch = render_fetch_batch(
-            &[url],
-            &[result],
-            &[Some("evidence".into())],
-            Some(200),
-            &[true],
-        );
+        let batch = render_fetch_batch(&[url], &[result], &[Some("evidence".into())], 800, &[true]);
         let sc = &batch["structuredContent"]["results"][0];
         assert_eq!(sc["partial"], true);
         assert_eq!(sc["items_found"], 3);
@@ -5577,73 +5653,6 @@ mod budget_tests {
     }
     use super::*;
 
-    fn args_with(ms: Option<u64>) -> Value {
-        match ms {
-            Some(v) => json!({ "deadline_ms": v }),
-            None => json!({}),
-        }
-    }
-
-    #[test]
-    fn no_deadline_keeps_the_fixed_pass() {
-        let b = Budget::of(&args_with(None));
-        assert_eq!(b.pass(20), std::time::Duration::from_secs(20));
-        assert_eq!(b.pass(25), std::time::Duration::from_secs(25));
-    }
-
-    #[test]
-    fn a_short_deadline_shrinks_the_pass_instead_of_being_cut_off() {
-        // 12s of budget: a 20s pass runs past it, so the caller gets a clock
-        // hit instead of the wall verdict that pass had already seen.
-        let b = Budget::of(&args_with(Some(12_000)));
-        let p = b.pass(20);
-        assert!(
-            p < std::time::Duration::from_secs(12),
-            "the pass must fit the budget, got {p:?}"
-        );
-        assert!(
-            p >= std::time::Duration::from_secs(3),
-            "the floor must keep it usable, got {p:?}"
-        );
-    }
-
-    #[test]
-    fn a_deadline_larger_than_the_default_still_caps_at_the_default() {
-        let b = Budget::of(&args_with(Some(600_000)));
-        assert_eq!(b.pass(20), std::time::Duration::from_secs(20));
-        assert_eq!(b.pass(25), std::time::Duration::from_secs(25));
-    }
-
-    #[test]
-    fn stealth_v3_short_budget_still_allocates_a_browser_pass() {
-        for ms in [500, 1000, 2000] {
-            let b = Budget::of(&args_with(Some(ms)));
-            let pass = b.pass(20);
-            assert!(
-                pass >= std::time::Duration::from_millis(ms / 2),
-                "the envelope reserve cannot consume the whole {ms}ms budget: {pass:?}"
-            );
-            assert!(pass < std::time::Duration::from_millis(ms));
-        }
-        let expired = Budget {
-            deadline: Some(std::time::Duration::from_millis(500)),
-            start: std::time::Instant::now() - std::time::Duration::from_millis(501),
-        };
-        assert_eq!(
-            expired.pass(20),
-            std::time::Duration::ZERO,
-            "expired budget cannot gain time"
-        );
-    }
-
-    #[test]
-    fn a_tiny_deadline_never_allocates_time_beyond_the_call() {
-        let b = Budget::of(&args_with(Some(500)));
-        let pass = b.pass(20);
-        assert!(pass > std::time::Duration::ZERO);
-        assert!(pass < std::time::Duration::from_millis(500));
-    }
-
     #[tokio::test]
     async fn wave450_deadline_retains_observed_escalation() {
         let witness = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5685,181 +5694,13 @@ mod adapter_hop_tests {
     use super::*;
     use crate::detect::walls::Vendor;
 
-    // Nextest owns config/state; match the production runtime's 8 MiB stack.
     #[test]
-    fn stealth_v3_adapter_fallback_keeps_the_callers_selected_lane() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all().build().unwrap();
-                runtime.block_on(async {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    unsafe {
-                        std::env::set_var("DONSETCH_FETCH_ROTATE", "1");
-                        std::env::remove_var("DONSETCH_NO_FETCH_ROTATE");
-                        std::env::set_var("DONSETCH_NO_ENV_PROXY", "1");
-                        std::env::set_var("DONSETCH_ALLOW_PRIVATE_EGRESS", "1");
-                        std::env::set_var("DONSETCH_NO_ROUTE_PROBES", "1");
-                    }
-                    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    let proxies = [&a, &b].map(|listener| {
-                        crate::transport::proxy::Proxy::parse(&format!(
-                            "http://{}", listener.local_addr().unwrap()
-                        )).unwrap()
-                    });
-                    let pool = Arc::new(crate::search::egress::EgressPool::new(proxies.to_vec()));
-                    crate::search::egress::install_global(Arc::clone(&pool));
-                    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                    let (stop, stopped) = tokio::sync::watch::channel(false);
-                    let mut servers = Vec::new();
-                    for (lane, listener) in [("A", a), ("B", b)] {
-                        let events = Arc::clone(&events);
-                        let mut stopped = stopped.clone();
-                        servers.push(tokio::spawn(async move {
-                            loop {
-                                let mut socket = tokio::select! {
-                                    _ = stopped.changed() => break,
-                                    accepted = listener.accept() => accepted.unwrap().0,
-                                };
-                                let mut head = Vec::new();
-                                while !head.ends_with(b"\r\n\r\n") {
-                                    assert!(head.len() < 16384);
-                                    head.push(socket.read_u8().await.unwrap());
-                                }
-                                let request = String::from_utf8(head).unwrap();
-                                let target = request.split_whitespace().nth(1).unwrap().to_owned();
-                                events.lock().unwrap().push((lane, target.clone()));
-                                let (status, body) = if target.contains(".json") {
-                                    (429, "<html><body>Too many requests</body></html>".to_string())
-                                } else {
-                                    (200, format!("<article><h1>Owned fallback lane {lane}</h1><p>{}</p></article>",
-                                        "This complete research document must retain the proxy selected for the original call. ".repeat(40)))
-                                };
-                                socket.write_all(format!("HTTP/1.1 {status} Owned\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                            }
-                        }));
-                    }
-                    let mut daemon = Daemon::new().await.unwrap();
-                    daemon.fetcher = Arc::new(Fetcher::new(daemon.profile.clone()).unwrap().with_egress(Arc::clone(&pool)));
-                    let daemon = Arc::new(daemon);
-                    let result = tokio::time::timeout(std::time::Duration::from_secs(8),
-                        fetch_single(&daemon, &json!({"tier":"1"}), "http://old.reddit.com/r/owned/")
-                    ).await.unwrap();
-                    stop.send(true).unwrap();
-                    for server in servers { tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap(); }
-                    assert_eq!(result["structuredContent"]["ok"], true, "{result}");
-                    let events = events.lock().unwrap();
-                    assert_eq!(events.len(), 2, "one adapter read and one fallback: {events:?}");
-                    assert!(events[0].1.contains(".json"), "{events:?}");
-                    assert!(!events[1].1.contains(".json"), "{events:?}");
-                    assert!(events.iter().all(|(lane, _)| *lane == "A"),
-                        "a related fallback must not repick after the adapter burns its lane: {events:?}");
-                    assert!(result["content"][0]["text"].as_str().unwrap().contains("Owned fallback lane A"), "{result}");
-                    assert!(!pool.is_dead(&proxies[0].id()),
-                        "an origin 429 must not globally bench a reachable proxy");
-                });
-            }).unwrap().join().unwrap();
-    }
-
-    #[test]
-    fn browser_controls_keep_the_requested_website_url() {
+    fn the_adapter_rewrite_runs_unless_the_read_is_its_own_fallback() {
+        // Views apply to the adapter's markdown like any other, so no view
+        // argument turns the rewrite off; only the adapter fallback does.
         let url = url::Url::parse("https://stackoverflow.com/questions/42917566/example").unwrap();
-        let cases = [
-            json!({"tier":"2"}),
-            json!({"actions":[{"do":"wait","ms":10}]}),
-            json!({"actions":[]}),
-            json!({"tier":"1"}),
-            json!({"section":"Answer 1"}),
-            json!({"selector":"article"}),
-        ];
-        let rewrites: Vec<bool> = cases
-            .iter()
-            .map(|args| fetch_url_rewrite(&url, args, false).is_some())
-            .collect();
-        assert_eq!(rewrites, vec![false, false, true, true, true, false]);
-        assert!(fetch_url_rewrite(&url, &json!({}), true).is_none());
-    }
-
-    #[test]
-    fn recovery_retries_recheck_http_despite_saved_wall_routes() {
-        use crate::ghost::cache::{DomainProfile, GhostState};
-        let host = "www.reddit.com";
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut state = GhostState::default();
-        state.profiles.insert(
-            host.into(),
-            DomainProfile {
-                needs_tier2: true,
-                last_cold_check: now,
-                ..Default::default()
-            },
-        );
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, false, false, false),
-            RouteDecision::SkipToSolve
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, false, false, true),
-            RouteDecision::Cold
-        ));
-        let profile = state.profiles.get_mut(host).unwrap();
-        profile.wall_fail_streak = 2;
-        profile.last_wall_fail = now;
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, false, false, false),
-            RouteDecision::SolveCooldown(_)
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, false, false, true),
-            RouteDecision::Cold
-        ));
-        state
-            .profiles
-            .insert("stackoverflow.com".into(), state.profiles[host].clone());
-        assert!(matches!(
-            fetch_route(
-                &state,
-                "stackoverflow.com",
-                "auto",
-                false,
-                false,
-                false,
-                true
-            ),
-            RouteDecision::SolveCooldown(_)
-        ));
-        // Explicit browser requests and other remembered walls keep their route.
-        assert!(matches!(
-            fetch_route(&state, host, "2", false, false, false, true),
-            RouteDecision::SkipToSolve
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "1", false, false, false, false),
-            RouteDecision::Cold
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "2", true, false, false, false),
-            RouteDecision::Cold
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, false, true, false),
-            RouteDecision::Cold
-        ));
-        // v4.7 V03: JSON data endpoints are terminal at the HTTP tier
-        // : tier 2 stays Cold and a learned wall never skips tier 1.
-        assert!(matches!(
-            fetch_route(&state, host, "2", false, true, false, false),
-            RouteDecision::Cold
-        ));
-        assert!(matches!(
-            fetch_route(&state, host, "auto", false, true, false, false),
-            RouteDecision::Cold
-        ));
+        assert!(fetch_url_rewrite(&url, false).is_some());
+        assert!(fetch_url_rewrite(&url, true).is_none());
     }
 
     #[test]
@@ -5888,8 +5729,8 @@ mod adapter_hop_tests {
 
     // #287: a challenge (or any non-content verdict) on an adapter
     // endpoint must retry the caller's URL. Before this, the
-    // `Challenge(_) if tier != "1"` arm swallowed it and the ladder
-    // ended after one HTTP request.
+    // adapter's refusal ended the whole fetch after one HTTP
+    // request.
     #[test]
     fn a_refusal_on_an_adapter_endpoint_falls_back() {
         assert!(adapter_hop_failed(
@@ -5909,66 +5750,6 @@ mod adapter_hop_tests {
         ));
         // The retry itself must not bounce (`_no_adapter`).
         assert!(!adapter_hop_failed(Verdict::Blocked, true, true));
-    }
-
-    // V02: `loid` is the gateway cookie for the direct `.json`
-    // endpoint. When the jar holds it, the pre-emptive hop is
-    // skipped; the refusal ladder still covers a revoked session.
-    #[test]
-    fn a_live_loid_gates_the_preemptive_reddit_hop() {
-        let cookie = |name: &str| CookieRecord {
-            name: name.into(),
-            value: "v".into(),
-            domain: ".reddit.com".into(),
-            path: "/".into(),
-            expires_at: None,
-            secure: true,
-            http_only: true,
-            same_site: "Lax".into(),
-        };
-        assert!(reddit_session_live(&[cookie("loid")]));
-        assert!(reddit_session_live(&[
-            cookie("session_tracker"),
-            cookie("loid")
-        ]));
-        assert!(!reddit_session_live(&[cookie("session_tracker")]));
-        assert!(!reddit_session_live(&[]));
-    }
-
-    // The session retry: reddit page refusals at tier 1 get one
-    // session-init attempt; never twice, never off the content host.
-    #[test]
-    fn reddit_session_retry_eligibility() {
-        let args = serde_json::json!({});
-        assert!(reddit_session_retry_eligible(
-            &Verdict::Challenge(Vendor::Generic),
-            "www.reddit.com",
-            &args
-        ));
-        assert!(reddit_session_retry_eligible(
-            &Verdict::Blocked,
-            "reddit.com",
-            &args
-        ));
-        // Other hosts keep their own escalation rules.
-        assert!(!reddit_session_retry_eligible(
-            &Verdict::Blocked,
-            "registry.npmjs.org",
-            &args
-        ));
-        // Served content is content.
-        assert!(!reddit_session_retry_eligible(
-            &Verdict::ContentOk,
-            "www.reddit.com",
-            &args
-        ));
-        // The retry is one-shot.
-        let done = serde_json::json!({"_reddit_session": true});
-        assert!(!reddit_session_retry_eligible(
-            &Verdict::Blocked,
-            "www.reddit.com",
-            &done
-        ));
     }
 
     // The adapter hop's steps fold in FRONT of the retry's own trail
@@ -6003,8 +5784,7 @@ mod adapter_hop_tests {
 #[cfg(test)]
 mod rules_tests {
     use super::*;
-    use crate::ghost::cache::GhostState;
-    use crate::rules::{RuleAction, RuleSet, RuleTier, RulesSection, UrlRule};
+    use crate::rules::{RuleAction, RulesSection, UrlRule};
 
     const MESSAGE: &str = "ask the human operator to download the file";
 
@@ -6025,14 +5805,6 @@ mod rules_tests {
         }
     }
 
-    fn pin(tier: RuleTier, tier_enforce: bool) -> UrlRule {
-        UrlRule {
-            tier: Some(tier),
-            tier_enforce,
-            ..UrlRule::default()
-        }
-    }
-
     fn denial(kind: &'static str) -> FetchError {
         FetchError::Denied {
             rule: "banned.example".into(),
@@ -6041,103 +5813,6 @@ mod rules_tests {
             reason: Some("ip_ban".into()),
             url: "https://www.banned.example/".into(),
         }
-    }
-
-    fn url(s: &str) -> url::Url {
-        url::Url::parse(s).unwrap()
-    }
-
-    #[test]
-    fn rule_tier_follows_the_precedence_table() {
-        let none = UrlRule::default();
-        let advisory_two = pin(RuleTier::Two, false);
-        let enforced_two = pin(RuleTier::Two, true);
-        let enforced_one = pin(RuleTier::One, true);
-        // No tier in the rule: the call keeps whatever it asked for.
-        for requested in [None, Some("auto"), Some("1"), Some("2")] {
-            assert_eq!(rule_tier(requested, &none), None, "{requested:?}");
-            assert_eq!(rule_tier(requested, &deny(None)), None, "{requested:?}");
-        }
-        // An advisory rule fills auto, absent or spelled out.
-        assert_eq!(rule_tier(None, &advisory_two), Some("2"));
-        assert_eq!(rule_tier(Some("auto"), &advisory_two), Some("2"));
-        // The explicit argument beats an advisory rule...
-        assert_eq!(rule_tier(Some("1"), &advisory_two), None);
-        // ...and loses to an enforced one, in both directions.
-        assert_eq!(rule_tier(Some("1"), &enforced_two), Some("2"));
-        assert_eq!(rule_tier(Some("2"), &enforced_one), Some("1"));
-    }
-
-    #[test]
-    fn an_enforced_auto_tier_overrides_an_explicit_tier() {
-        let enforced_auto = pin(RuleTier::Auto, true);
-        assert_eq!(rule_tier(Some("2"), &enforced_auto), Some("auto"));
-        assert_eq!(rule_tier(Some("1"), &enforced_auto), Some("auto"));
-        assert_eq!(rule_tier(None, &enforced_auto), Some("auto"));
-    }
-
-    #[test]
-    fn an_advisory_auto_tier_leaves_an_explicit_tier_as_asked() {
-        let advisory_auto = pin(RuleTier::Auto, false);
-        assert_eq!(rule_tier(Some("2"), &advisory_auto), None);
-        assert_eq!(rule_tier(Some("1"), &advisory_auto), None);
-        // An absent tier already means auto, so filling it changes nothing.
-        assert!(matches!(
-            rule_tier(None, &advisory_auto),
-            None | Some("auto")
-        ));
-    }
-
-    #[test]
-    fn a_rule_tier_pins_only_the_url_it_matches() {
-        let rules =
-            RuleSet::compile(&section(&[("pinned.example", pin(RuleTier::Two, false))])).unwrap();
-        // A batch hands every URL the same arguments; the pin is per URL.
-        let args = json!({"max_chars": 2000});
-        let pinned = rule_pinned_args(&args, &rules, &url("https://www.pinned.example/a"))
-            .expect("the rule pins its host and subdomains");
-        assert_eq!(pinned["tier"], "2");
-        assert_eq!(pinned["max_chars"], 2000, "every other argument is kept");
-        assert!(
-            rule_pinned_args(&args, &rules, &url("https://other.example/a")).is_none(),
-            "an unpinned URL in the same batch keeps the caller's arguments"
-        );
-        assert!(
-            rule_pinned_args(
-                &json!({"tier": "1"}),
-                &rules,
-                &url("https://pinned.example/a")
-            )
-            .is_none(),
-            "an explicit tier beats an advisory rule"
-        );
-    }
-
-    #[test]
-    fn a_rule_tier_routes_like_an_explicit_tier() {
-        let rules =
-            RuleSet::compile(&section(&[("www.reddit.com", pin(RuleTier::Two, false))])).unwrap();
-        let page = url("https://www.reddit.com/r/rust/");
-        let pinned = rule_pinned_args(&json!({}), &rules, &page).unwrap();
-        let tier = pinned["tier"].as_str().unwrap();
-        let state = GhostState::default();
-        // Tier "2" skips tier 1 (`2-direct`) ...
-        assert!(matches!(
-            fetch_route(&state, "www.reddit.com", tier, false, false, false, false),
-            RouteDecision::SkipToSolve
-        ));
-        // ... except for the cold routes, which win over any tier.
-        assert!(matches!(
-            fetch_route(&state, "www.reddit.com", tier, true, false, false, false),
-            RouteDecision::Cold
-        ));
-        assert!(matches!(
-            fetch_route(&state, "www.reddit.com", tier, false, true, false, false),
-            RouteDecision::Cold
-        ));
-        // The adapter gate reads the same pinned argument: no rewrite.
-        assert!(fetch_url_rewrite(&page, &json!({}), false).is_some());
-        assert!(fetch_url_rewrite(&page, &pinned, false).is_none());
     }
 
     #[test]
@@ -6164,7 +5839,7 @@ mod rules_tests {
             None,
             None,
         ];
-        let out = render_fetch_batch(&urls, &results, &markdowns, None, &[false; 3]);
+        let out = render_fetch_batch(&urls, &results, &markdowns, 48_000, &[false; 3]);
         let rows = &out["structuredContent"]["results"];
         assert_eq!(rows[1]["code"], "policy.denied.ip_ban");
         assert_eq!(rows[1]["errorKind"], "permanent");
@@ -6186,7 +5861,7 @@ mod rules_tests {
             .iter()
             .map(|u| policy_error_value(&denial("walled"), u, None))
             .collect();
-        let out = render_fetch_batch(&urls, &denied, &[None, None, None], None, &[false; 3]);
+        let out = render_fetch_batch(&urls, &denied, &[None, None, None], 48_000, &[false; 3]);
         assert_eq!(out["structuredContent"]["ok"], false);
         assert_eq!(out["structuredContent"]["code"], "policy.denied.ip_ban");
         assert_eq!(out["errorKind"], "walled");
@@ -6202,7 +5877,7 @@ mod rules_tests {
                 )
             })
             .collect();
-        let out = render_fetch_batch(&urls, &walled, &[None, None, None], None, &[false; 3]);
+        let out = render_fetch_batch(&urls, &walled, &[None, None, None], 48_000, &[false; 3]);
         assert_eq!(out["structuredContent"]["code"], "wall.blocked");
         assert_eq!(out["errorKind"], "walled");
 
@@ -6216,7 +5891,7 @@ mod rules_tests {
             ),
             walled[2].clone(),
         ];
-        let out = render_fetch_batch(&urls, &mixed, &[None, None, None], None, &[false; 3]);
+        let out = render_fetch_batch(&urls, &mixed, &[None, None, None], 48_000, &[false; 3]);
         assert_ne!(out["structuredContent"]["code"], "policy.denied.ip_ban");
         assert_eq!(out["errorKind"], "transient");
         let rows = &out["structuredContent"]["results"];
@@ -6255,7 +5930,7 @@ mod rules_tests {
                     let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let proxies = [&a, &b].map(|listener| {
-                        crate::transport::proxy::Proxy::parse(&format!(
+                        crate::egress::proxy::Proxy::parse(&format!(
                             "http://{}",
                             listener.local_addr().unwrap()
                         ))
@@ -6305,7 +5980,7 @@ mod rules_tests {
                     }
                     let mut daemon = Daemon::new().await.unwrap();
                     daemon.fetcher = Arc::new(
-                        Fetcher::new(daemon.profile.clone())
+                        Fetcher::new(daemon.fetcher.profile().clone())
                             .unwrap()
                             .with_egress(Arc::clone(&pool)),
                     );
@@ -6344,12 +6019,9 @@ mod rules_tests {
         let (results, targets) = fetch_through_owned_lanes(
             section(&[("banned.example", deny(Some("ip_ban")))]),
             vec![
-                (
-                    json!({"tier": "1"}),
-                    "http://www.banned.example/publication/1",
-                ),
-                (json!({"tier": "1"}), "http://allowed.example/doc"),
-                (json!({"tier": "1"}), "http://allowed.example/hop"),
+                (json!({}), "http://www.banned.example/publication/1"),
+                (json!({}), "http://allowed.example/doc"),
+                (json!({}), "http://allowed.example/hop"),
             ],
         );
         let denied = &results[0]["structuredContent"];
@@ -6391,14 +6063,10 @@ mod rules_tests {
         let (results, targets) = fetch_through_owned_lanes(
             section(&[("www.reddit.com", deny(None))]),
             vec![
-                // The adapter rewrites old. onto www. for its JSON read, and
-                // its fallback retries on www. as well.
-                (json!({"tier": "1"}), "http://old.reddit.com/r/owned/"),
-                // A wiki page has no JSON shape: it stays on the allowed host.
-                (
-                    json!({"tier": "1"}),
-                    "http://old.reddit.com/r/owned/wiki/books",
-                ),
+                // The adapter sends a legacy-host URL to the content host. That
+                // host is denied, and the rewrite's target is judged before
+                // anything leaves: the caller's host is never even dialled.
+                (json!({}), "http://old.reddit.com/r/owned/"),
             ],
         );
         let denied = &results[0]["structuredContent"];
@@ -6409,115 +6077,9 @@ mod rules_tests {
         );
         assert_eq!(denied["rule"], "www.reddit.com");
         assert_eq!(denied["next_action"], MESSAGE);
-        assert_eq!(
-            results[1]["structuredContent"]["ok"], true,
-            "{}",
-            results[1]
-        );
         assert!(
             targets.iter().all(|t| !t.contains("www.reddit.com")),
             "nothing reaches the denied host: {targets:?}"
-        );
-        assert!(
-            targets.iter().any(|t| t.contains("old.reddit.com")),
-            "{targets:?}"
-        );
-    }
-
-    // Installs a ruleset into the process config: depends on nextest's
-    // process-per-test.
-    #[test]
-    fn a_rule_tier_replaces_the_tier_argument() {
-        let (results, targets) = fetch_through_owned_lanes(
-            section(&[
-                ("enforced.example", pin(RuleTier::One, true)),
-                ("advisory.example", pin(RuleTier::Two, false)),
-            ]),
-            vec![
-                // Tier "2" would skip HTTP for the browser; the enforced pin
-                // sends the call over HTTP instead.
-                (json!({"tier": "2"}), "http://enforced.example/doc"),
-                // An advisory pin loses to the explicit tier (negative case).
-                (json!({"tier": "1"}), "http://advisory.example/doc"),
-            ],
-        );
-        assert_eq!(
-            results[0]["structuredContent"]["ok"], true,
-            "{}",
-            results[0]
-        );
-        assert_eq!(
-            results[1]["structuredContent"]["ok"], true,
-            "{}",
-            results[1]
-        );
-        // The tier that ran, not just a success: a browser on the runner
-        // could serve call 1 even with the pin ignored.
-        for result in &results {
-            assert_eq!(
-                result["_meta"]["com.donsetch/fetch-debug"]["tier"], "1",
-                "{result}"
-            );
-        }
-        assert!(
-            targets.iter().any(|t| t.contains("enforced.example")),
-            "{targets:?}"
-        );
-        assert!(
-            targets.iter().any(|t| t.contains("advisory.example")),
-            "{targets:?}"
-        );
-    }
-    // Installs config and rewrites the owned cache; nextest's process isolation is required.
-    #[tokio::test]
-    async fn reliability_running_daemon_reloads_same_size_same_timestamp_login() {
-        let mut config = crate::config::DonsetchConfig::default();
-        config.proxy.from_environment = false;
-        crate::config::install(config).unwrap();
-        let path = crate::paths::cache_dir().join("ghost-state.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let state = |value: &str, revision: &str, epoch: u64| {
-            json!({
-                "version": 3, "vault_epoch": epoch,
-                "session_revision": revision,
-                "profiles": {"example.test": {"session_cookies":[{
-                    "domain":"example.test","name":"xs","path":"/","value":value,
-                    "expires_at":2000000000u64,"http_only":true,"secure":true,"same_site":"Lax"
-                }]}}
-            })
-            .to_string()
-        };
-        let first = state("aaaa", "11111111111111111111111111111111", 10);
-        let second = state("bbbb", "22222222222222222222222222222222", 11);
-        assert_eq!(first.len(), second.len());
-        std::fs::write(&path, first).unwrap();
-        let daemon = Arc::new(super::Daemon::new().await.unwrap());
-        daemon.refresh_vault().await;
-        assert!(
-            daemon
-                .fetcher
-                .jar_all_snapshot()
-                .await
-                .iter()
-                .any(|c| c.name == "xs" && c.value == "aaaa")
-        );
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::fs::write(&path, second).unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(modified))
-            .unwrap();
-        daemon.refresh_vault().await;
-        assert!(
-            daemon
-                .fetcher
-                .jar_all_snapshot()
-                .await
-                .iter()
-                .any(|c| c.name == "xs" && c.value == "bbbb"),
-            "session rotation was missed because size and timestamp matched"
         );
     }
 }
@@ -6700,7 +6262,6 @@ mod proxy_lane_unit_tests {
                             std::sync::Arc::new(super::Daemon::new().await.expect("daemon init"));
                         let args = serde_json::json!({
                             "url": "https://example.com/",
-                            "tier": "1",
                             "proxy": "testlane_connect",
                         });
                         let u = args["url"].as_str().unwrap().to_string();
@@ -6753,7 +6314,6 @@ mod proxy_lane_unit_tests {
                         // echo any configured lane's value.
                         let args = serde_json::json!({
                             "url": "https://example.com/",
-                            "tier": "1",
                             "proxy": "nonexistent_lane_xyz",
                         });
                         let u = args["url"].as_str().unwrap().to_string();
@@ -6841,7 +6401,6 @@ mod proxy_lane_unit_tests {
                         // No "proxy" key in args — must use normal routing.
                         let args = serde_json::json!({
                             "url": &target_url,
-                            "tier": "1",
                         });
                         let u = args["url"].as_str().unwrap().to_string();
                         let _ = super::fetch_single(&daemon, &args, &u).await;
@@ -6863,11 +6422,12 @@ mod proxy_lane_unit_tests {
         );
     }
 
-    /// Prove that proxy with tier != "1" is rejected before any route is used.
+    /// Prove that proxy combined with tier2="force" is rejected before any route is
+    /// used (v5 replaced the `tier` argument; the owned browser cannot ride a lane).
     ///
     /// Requires nextest.
     #[test]
-    fn proxy_with_non_tier1_rejected() {
+    fn proxy_with_tier2_force_rejected() {
         unsafe {
             std::env::set_var("DONSETCH_ALLOW_PRIVATE_EGRESS", "1");
             std::env::set_var("DONSETCH_NO_CONFIG_FILE", "1");
@@ -6887,11 +6447,11 @@ mod proxy_lane_unit_tests {
                     .block_on(async move {
                         let daemon =
                             std::sync::Arc::new(super::Daemon::new().await.expect("daemon init"));
-                        // tier=auto (default) with a proxy arg — must be rejected.
+                        // tier2=force with a proxy arg — must be rejected.
                         let args = serde_json::json!({
                             "url": "https://example.com/",
                             "proxy": "guardtest",
-                            // no tier key => defaults to "auto"
+                            "tier2": "force",
                         });
                         let u = args["url"].as_str().unwrap().to_string();
                         let result = super::fetch_single(&daemon, &args, &u).await;
@@ -6907,8 +6467,8 @@ mod proxy_lane_unit_tests {
         }
 
         assert!(
-            error_str.contains("tier"),
-            "error must mention tier requirement: {error_str}"
+            error_str.contains("tier2"),
+            "error must mention the tier2 conflict: {error_str}"
         );
         assert!(
             error_str.contains("proxy.tier_required") || error_str.contains("tier_required"),

@@ -1,6 +1,6 @@
 {
   "name": "donsetch",
-  "version": "4.10.2",
+  "version": "5.7.7",
   "description": "MCP server that gives AI agents the web: fetch, search, crawl and screenshot from one local Rust binary. Zero API keys, zero accounts, Chrome-true TLS.",
   "license": "AGPL-3.0-only",
   "author": "Bishesh Bhandari",
@@ -49,7 +49,6 @@
     "donsetch": "bin/donsetch.js"
   },
   "scripts": {
-    "postinstall": "node install.js",
     "test": "node --test --test-timeout=90000 tests/*.test.js"
   },
   "files": [

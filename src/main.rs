@@ -1,3 +1,5 @@
+use std::io::IsTerminal;
+
 use donsetch::cli;
 use donsetch::config;
 use donsetch::dev;
@@ -21,6 +23,8 @@ fn load_and_install_config(args: &[String]) -> &'static config::DonsetchConfig {
     let c = &mut loaded.config;
     if args.iter().any(|a| a == "--http") {
         c.transport.kind = config::TransportKind::Http;
+    } else if args.iter().any(|a| a == "--stdio" || a == "--supervised") {
+        c.transport.kind = config::TransportKind::Stdio;
     }
     if let Some(h) = get_arg_value(args, "--host") {
         c.transport.host = h;
@@ -35,7 +39,7 @@ fn load_and_install_config(args: &[String]) -> &'static config::DonsetchConfig {
         }
     }
     // `--ignore-rules` is the same switch as `[rules] mode = "off"`, so
-    // the two cannot drift apart: tier pins go with the denies. Only the
+    // the two cannot drift apart. Only the
     // commands that declare the flag honor it; clap rejects it anywhere
     // else before any work runs.
     if args
@@ -92,6 +96,59 @@ fn config_cli(args: &[String]) {
 /// are used.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// Say once, on stderr, that a v4 install is now running the v5 fetch engine.
+///
+/// The signal is the v4 state file: it carries the session-vault and tier-1
+/// fields this binary no longer writes. A fresh v5 install never has them, so
+/// this cannot fire for one. The stamp makes it once per cache directory.
+fn announce_upgrade_once(cmd: &str, args: &[String]) {
+    use std::io::IsTerminal;
+    if cmd == "mcp" || args.iter().any(|a| a == "--json") || !std::io::stderr().is_terminal() {
+        return;
+    }
+    let cache = donsetch::paths::cache_dir();
+    let stamp = cache.join("upgrade-notice");
+    if stamp.exists() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(cache.join("ghost-state.json")) else {
+        return;
+    };
+    if !has_v4_state(&bytes) {
+        return;
+    }
+    // diag!, not eprintln!: a closed stderr must not abort the process
+    // (src/diag.rs, and the crate denies print_stderr).
+    donsetch::diag!();
+    donsetch::diag!("  DonSeTch v5 is a different fetch engine, not a v4 patch.");
+    donsetch::diag!(
+        "    - The fetch path embeds V8 and carries identity and state; no browser runs it."
+    );
+    donsetch::diag!(
+        "    - `donsetch login` and the session vault are gone. A login wall is reported,"
+    );
+    donsetch::diag!(
+        "      never crossed; authenticated browsing belongs to a browser driver (bladebro)."
+    );
+    donsetch::diag!("    - v4 state is left in place and ignored by the new engine.");
+    donsetch::diag!(
+        "  Run `donsetch doctor` to see what this install uses, `donsetch help` for commands."
+    );
+    donsetch::diag!();
+    let _ = std::fs::create_dir_all(&cache);
+    let _ = std::fs::write(&stamp, env!("CARGO_PKG_VERSION"));
+}
+
+/// Does this state file carry the v4 session vault? The fields are never
+/// written by this binary, so their presence dates the file to v4.
+fn has_v4_state(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(65_536)];
+    let text = String::from_utf8_lossy(head);
+    text.contains("\"vault_epoch\"")
+        || text.contains("\"session_cookies\"")
+        || text.contains("\"tier1_cookies\"")
+}
+
 /// Every top-level command, for the suggestion on a typo.
 const KNOWN_COMMANDS: &[&str] = &[
     "fetch",
@@ -100,10 +157,12 @@ const KNOWN_COMMANDS: &[&str] = &[
     "screenshot",
     "tools",
     "mcp",
+    "setup",
+    "settings",
     "keys",
-    "login",
     "proxy",
     "rules",
+    "browser",
     "status",
     "adapters",
     "stop",
@@ -112,6 +171,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "rollback",
     "version",
     "config",
+    "search-bench",
     "help",
 ];
 
@@ -143,7 +203,7 @@ async fn run() {
     //
     // NOT for `mcp`, though : SIG_DFL is process-wide, and in the
     // daemon it turns every EPIPE into an instant kill. That
-    // bypasses stdio.rs's clean broken-transport shutdown (ghost
+    // bypasses stdio.rs's clean broken-transport shutdown (browser-child
     // cleanup included; macOS Chrome has no pdeathsig to fall
     // back on), lets a BYOK plugin that exits without reading its
     // stdin take the whole daemon down through the request write,
@@ -156,9 +216,12 @@ async fn run() {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
     }
+    if cmd != "mcp" {
+        cli::init();
+    }
 
     // `--help`/`-h` right after a command name always means HELP, never a
-    // run. The spec-driven tools plus keys/proxy/login/adapters carry their
+    // run. The spec-driven tools plus keys/proxy/adapters carry their
     // own help; every other management command used to EXECUTE on the flag
     // (`status --help` printed the status, `doctor --help` ran the whole
     // health check, `update --help` checked the network, `rollback --help`
@@ -168,7 +231,7 @@ async fn run() {
     if matches!(args.get(2).map(String::as_str), Some("--help" | "-h"))
         && !matches!(
             cmd,
-            "fetch" | "search" | "crawl" | "screenshot" | "keys" | "proxy" | "login" | "adapters"
+            "fetch" | "search" | "crawl" | "screenshot" | "keys" | "proxy" | "adapters"
         )
     {
         route_help(cmd).await;
@@ -182,16 +245,49 @@ async fn run() {
     // version read no config at all.
     if !matches!(
         cmd,
-        "config" | "help" | "--help" | "-h" | "version" | "-v" | "-V" | "--version"
+        "config"
+            | "settings"
+            | "setting"
+            | "setup"
+            | "help"
+            | "--help"
+            | "-h"
+            | "version"
+            | "-v"
+            | "-V"
+            | "--version"
     ) {
         load_and_install_config(&args);
     }
 
+    // A v4 install updated in place lands on a different fetch engine, and
+    // the v4 binary that performed the update could not warn (it shipped
+    // before this check existed). The first interactive run after the
+    // update says what changed, once. stderr only: stdout belongs to the
+    // command's own result, and `mcp`/`--json` must stay machine-clean.
+    announce_upgrade_once(cmd, &args);
+
     match cmd {
         // ── Agent tools (spec-driven, shared core, clap-parsed) ──
+        // `search --sources` / `search --doctor`: source health, not a search.
+        "search" if donsetch::search::doctor::wants(&args[2..]) => {
+            let code = donsetch::search::doctor::run(&args[2..]).await;
+            std::process::exit(code);
+        }
+        // `search --explain <query>`: each result's features and weights.
+        "search" if donsetch::search::explain::wants(&args[2..]) => {
+            let code = donsetch::search::explain::run(&args[2..]).await;
+            std::process::exit(code);
+        }
         "fetch" | "search" | "crawl" | "screenshot" => {
             let code = cli::tool::run(cmd, &args[2..]).await;
             std::process::exit(code as i32);
+        }
+
+        // ── Developer: the search gold-set bench (live web, paced) ──
+        "search-bench" => {
+            let code = donsetch::search::bench::run(&args[2..]).await;
+            std::process::exit(code);
         }
 
         // ── Discovery ──
@@ -211,11 +307,20 @@ async fn run() {
             .reject(&args[2..]);
             config_cli(&args);
         }
+        "setup" => cli::mcp_setup::run_cli(&args).await,
         "mcp" => {
+            if cli::mcp_setup::is_setup_invocation(&args) {
+                cli::mcp_setup::run_cli(&args).await;
+                return;
+            }
+            if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+                cli::mcp_setup::mcp_help();
+                return;
+            }
             cli::args::Spec::new(
                 "mcp",
-                "donsetch mcp [--http] [--host HOST] [--port PORT] [--supervised]",
-                &["--http", "--supervised"],
+                "donsetch mcp [--supervised | --stdio | --http] [--host HOST] [--port PORT]",
+                &["--http", "--supervised", "--stdio"],
             )
             .with_valued(&["--host", "--port"])
             .reject(&args[2..]);
@@ -256,6 +361,11 @@ async fn run() {
                 );
                 std::process::exit(1);
             }
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                donsetch::diag!(
+                    "[mcp] serving MCP on stdio; press Ctrl-C to stop. To connect an AI agent, run `donsetch setup`."
+                );
+            }
             if args.iter().any(|a| a == "--supervised") {
                 // v3 crash-only design: `--supervised` spawns a child
                 // daemon and proxies stdio; a panic-abort (release runs
@@ -273,16 +383,12 @@ async fn run() {
                 std::process::exit(1);
             }
         }
+        "settings" | "setting" => cli::settings::run(&args).await,
         "keys" => cli::keys::run(&args).await,
         "rules" => cli::rules::run(&args),
 
-        "login" => {
-            if let Err(e) = cli::login::run(&args).await {
-                donsetch::diag!("donsetch login: {e}");
-                std::process::exit(1);
-            }
-        }
         "proxy" => cli::proxy::run(&args).await,
+        "browser" => cli::browser::run(&args).await,
         "status" => cli::status::run(&args).await,
         "adapters" => match args.get(2).map(String::as_str) {
             Some("--help" | "-h") => cli::adapters::help(),
@@ -297,7 +403,7 @@ async fn run() {
         // ── Dev/internal (hidden from --help) ──
         "dev" => dev::dispatch(&args[2..]).await,
         // Backward-compat: bare dev commands still work.
-        "probe" | "fingerprint" | "resume-test" | "ghost" | "extract" => {
+        "probe" | "fingerprint" | "resume-test" | "extract" => {
             dev::dispatch(&args[1..]).await;
         }
 
@@ -325,104 +431,81 @@ async fn route_help(cmd: &str) {
             let _ = cli::tool::run(cmd, &help_args).await;
         }
         "keys" => cli::keys::help(),
+        "settings" | "setting" => cli::settings::help(),
         "adapters" => cli::adapters::help(),
         "rules" => cli::rules::help(),
         "status" => cli::status::help(),
-        // `proxy`, `keys` and `login` carry their own text; routing here
+        "search-bench" => println!("{}", donsetch::search::bench::USAGE),
+        // `proxy`, `keys` and `adapters` carry their own text; routing here
         // means `donsetch help proxy` and `donsetch proxy --help` cannot
         // drift apart again (the copy that used to live here had gone
         // stale: it knew nothing of `proxy fetch|crawl on|off`).
         "proxy" => cli::proxy::help(),
-        "login" => cli::login::help(),
         "--help" | "-h" => cli::tool::print_top_help(),
         "config" => {
-            println!("Usage: donsetch config show [--markdown] [--legacy]");
+            cli::print_header(
+                &format!("{} Config", donsetch::DISPLAY_NAME),
+                "layered configuration inspector",
+            );
             println!();
-            println!("  show            Print every knob, its current value and where");
-            println!("                  it came from (default / env / file / legacy env).");
-            println!("  --markdown      Print the full knob reference table as markdown");
-            println!("                  (the source of truth for the README).");
-            println!("  --legacy        Print the legacy env var -> key mapping.");
+            println!(
+                "  {} {}",
+                cli::dim("Usage:"),
+                cli::bold("donsetch config show [--markdown] [--legacy]")
+            );
             println!();
-            println!("  File layer: <config-dir>/donsetch/donsetch.toml, or the path in");
-            println!("  DONSETCH_CONFIG. Skip the file layer with DONSETCH_NO_CONFIG_FILE=1.");
+            println!("  Options");
+            cli::print_opt(
+                "show",
+                "Print every setting, its value, and the layer it came from",
+            );
+            cli::print_opt(
+                "--markdown",
+                "Print the full supported setting reference table as Markdown",
+            );
+            cli::print_opt(
+                "--legacy",
+                "Print the legacy environment variable -> config key map",
+            );
+            println!();
+            println!(
+                "  {}",
+                cli::dim(
+                    "Precedence: defaults < legacy env < donsetch.toml (<config-dir>/donsetch/donsetch.toml\n  or DONSETCH_CONFIG) < DONSETCH_<SECTION>__<KEY>. Skip file with DONSETCH_NO_CONFIG_FILE=1."
+                )
+            );
+            println!();
+            cli::print_nav(&[
+                ("donsetch settings", "interactive Control Center TUI"),
+                ("donsetch status", "active summary"),
+                ("donsetch doctor", "validate posture"),
+            ]);
         }
-        "doctor" => {
-            println!("Usage: donsetch doctor [--deep] [--fix] [--json] [--improve] [--mcp]");
-            println!();
-            println!("  Health checks: binary, network, TLS, browser, Xvfb, ghost profile,");
-            println!("  cache, permissions, PDFium, OCR models, rerank model, egress lanes,");
-            println!("  local rules.");
-            println!("  Auto-fixes what it can. Reports issues with instructions.");
-            println!("  --deep     live browser launch + proxy lane probes");
-            println!("  --improve  explain the local self-improvement loop + receipts");
-            println!("  --fix      apply safe mechanical repairs");
-            println!("  --json     structured output for agents/CI");
-        }
-        "update" => {
-            println!("Usage: donsetch update");
-            println!();
-            println!("  Checks for a new release and downloads the platform-correct binary");
-            println!("  from GitHub Releases. Verifies SHA256, replaces in place, saves backup.");
-        }
-        "rollback" => {
-            println!("Usage: donsetch rollback");
-            println!();
-            println!("  Reverts to the previous binary version (saved by `donsetch update`).");
-            println!("  Can be run again to roll forward.");
-        }
-        "version" => {
-            println!("Usage: donsetch version");
-            println!();
-            println!("  Shows build info and checks for updates.");
-        }
-        "mcp" => {
-            println!("Usage: donsetch mcp [--http] [--host HOST] [--port PORT] [--supervised]");
-            println!();
-            println!("  Starts the MCP server (stdio or HTTP mode).");
-            println!();
-            println!("Options:");
-            println!("  --http              Start HTTP server instead of stdio");
-            println!("  --host HOST         Bind to this address (default: 127.0.0.1)");
-            println!("  --port PORT         Listen on this port (default: 8765)");
-            println!("  --supervised        Run with crash-recovery supervisor (stdio only)");
-            println!();
-            println!("Config: layered config = defaults < legacy env < donsetch.toml");
-            println!("(<config-dir>/donsetch/donsetch.toml or DONSETCH_CONFIG=...) <");
-            println!("DONSETCH_<SECTION>__<KEY>. `donsetch config show` prints the");
-            println!("resolved table, `donsetch config show --markdown` the full knob");
-            println!("reference, `donsetch config show --legacy` the old-name map.");
-            println!();
-            println!("Stdio mode (default): JSON-RPC over stdin/stdout");
-            println!("HTTP mode: JSON-RPC POST at http://HOST:PORT/mcp (plus the");
-            println!("            GET SSE stream and DELETE session end required by");
-            println!("            streamable-HTTP clients)");
-            println!();
-            println!("Environment (flags win over the config):");
-            println!("  DONSETCH_TRANSPORT__KIND=http Same as --http (stdio is the default)");
-            println!("  DONSETCH_TRANSPORT__HOST=HOST Same as --host");
-            println!("  DONSETCH_TRANSPORT__PORT=PORT Same as --port");
-            println!("  DONSETCH_TRANSPORT__TOKEN=TOKEN");
-            println!("                                Require Authorization: Bearer TOKEN on /mcp");
-            println!("  DONSETCH_TRANSPORT__TIMEOUT_SECS=N  Per-request timeout (default 300)");
-            println!("  DONSETCH_TRANSPORT__CORS=1    Allow cross-origin requests (default off)");
-            println!();
-            println!("Legacy names (DONSETCH_TRANSPORT, DONSETCH_HTTP_*, ...) still");
-            println!("work and map to the keys above; `donsetch doctor` lists them.");
-        }
+        "doctor" | "--doctor" => cli::doctor::help(),
+        "browser" => cli::browser::help(),
+        "update" | "-u" | "--update" => cli::update::help(),
+        "rollback" | "--rollback" => cli::rollback::help(),
+        "version" | "-v" | "-V" | "--version" => cli::version::help(),
+        "mcp" => cli::mcp_setup::mcp_help(),
+        "setup" => cli::mcp_setup::setup_help(),
         "tools" => {
-            println!("Usage: donsetch tools [--json]");
+            cli::print_header(
+                &format!("{} Tools", donsetch::DISPLAY_NAME),
+                "MCP JSON schema dump",
+            );
             println!();
-            println!("  Prints the tool schemas as JSON (same as MCP tools/list).");
-            println!("  --json is accepted and redundant: this output is always JSON.");
-        }
-        "stop" => {
-            println!("Usage: donsetch stop");
+            println!(
+                "  {} {}",
+                cli::dim("Usage:"),
+                cli::bold("donsetch tools [--json]")
+            );
             println!();
-            println!("  Kills orphaned Chrome instances and cleans stale ghost locks and");
-            println!("  temp profiles. Run after a hard interrupt; harmless when there is");
-            println!("  nothing to clean.");
+            println!(
+                "  {}",
+                cli::dim("Prints the four MCP tool schemas as JSON (identical to `tools/list`).")
+            );
         }
+        "stop" => cli::stop::help(),
         _ => cli::args::unknown_command(cmd, KNOWN_COMMANDS),
     }
 }
@@ -452,3 +535,21 @@ fn get_arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 // ── Dev commands ─────────────────────────────────────────────
+
+#[cfg(test)]
+mod upgrade_notice_tests {
+    use super::has_v4_state;
+
+    #[test]
+    fn v4_state_is_recognised_by_its_vault_fields() {
+        assert!(has_v4_state(br#"{"vault_epoch":3,"profiles":{}}"#));
+        assert!(has_v4_state(
+            br#"{"profiles":{"x":{"session_cookies":[]}}}"#
+        ));
+        assert!(has_v4_state(br#"{"tier1_cookies":[]}"#));
+        assert!(!has_v4_state(
+            br#"{"version":5,"profiles":{},"personas":{}}"#
+        ));
+        assert!(!has_v4_state(b""));
+    }
+}

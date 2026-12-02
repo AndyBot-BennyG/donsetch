@@ -12,6 +12,10 @@ use super::*;
 pub(super) fn friendly_fetch_error(e: &FetchError) -> String {
     match e {
         FetchError::Timeout => "request timed out (the server took too long to respond)".into(),
+        FetchError::SlowTransfer(received) => format!(
+            "the transfer did not finish in time: {} KB arrived and more was coming (a large file or a slow link)",
+            received.div_ceil(1024)
+        ),
         FetchError::TooManyRedirects => "too many redirects (the URL loops)".into(),
         FetchError::InvalidUrl(u) => format!("invalid URL: {u}"),
         FetchError::Tls(msg) => {
@@ -62,7 +66,7 @@ pub(super) fn friendly_fetch_error(e: &FetchError) -> String {
             }
         }
         FetchError::ProxyConfig(msg) => format!("proxy configuration error: {msg}"),
-        FetchError::Ghost(msg) => format!("browser automation error: {msg}"),
+        FetchError::Browser(msg) => format!("browser automation error: {msg}"),
         // A name failure is not a policy block: the DNS variants carry
         // the honest message, and the code the agent reads comes from
         // the variant, not from this prose (#248).
@@ -89,7 +93,14 @@ pub(super) fn verdict_error(verdict: Verdict, status: u16, url: &str) -> String 
             format!("authentication required at {url} (HTTP {status})")
         }
         Verdict::Paywall => format!("paywall: {url} requires payment to view content"),
+        // A 2xx "not found" is the page saying so (a soft 404); naming the
+        // status alone would read as a contradiction.
+        Verdict::SoftNotFound if (200..300).contains(&status) => format!(
+            "not found: {url} is a \"page not found\" page (the server answered HTTP {status}, but the page says the content does not exist)"
+        ),
         Verdict::SoftNotFound => format!("not found: {url} returned HTTP {status}"),
+        Verdict::Empty => format!("empty response: {url} returned HTTP {status} with no content"),
+        Verdict::ServerError => format!("server error: {url} returned HTTP {status}"),
         Verdict::Blocked => {
             // 403/429 without challenge markers = upstream block, not a bot wall.
             match status {
@@ -101,17 +112,18 @@ pub(super) fn verdict_error(verdict: Verdict, status: u16, url: &str) -> String 
                 _ => format!("blocked: {url} returned HTTP {status}"),
             }
         }
-        Verdict::Challenge(v) => format!(
-            "bot wall: {url} is protected by {:?} (try fetch with tier=2 for headless browser)",
-            v
-        ),
+        // No vendor named: the page refused this client ("unsupported
+        // browser") or challenged it, and nothing identifies whose wall it is.
+        Verdict::Challenge(Vendor::Generic) => {
+            format!("bot wall: {url} refuses this client or serves a challenge that did not clear")
+        }
+        Verdict::Challenge(v) => format!("bot wall: {url} is protected by {:?}", v),
         Verdict::ContentOk => format!("unexpected error: {url} (status {status})"),
     }
 }
 
-/// The fetch tool: tier 1 → verdict → ghost solve/render
-/// → DonSift. Ports the CLI escalation into the daemon,
-/// with warm-start and render cache.
+/// The fetch tool's deadline envelope: the call exceeded
+/// `deadline_ms`; the folded trace shows what was attempted.
 #[allow(clippy::field_reassign_with_default)]
 pub(super) fn deadline_error(url: &str) -> Value {
     let mut trace = Trace::default();
@@ -122,7 +134,7 @@ pub(super) fn deadline_error(url: &str) -> Value {
         Some(json!({
             "url": url,
             "escalation": trace.value(),
-            "next_action": "retry with a higher deadline_ms, or tier=1 (skips browser escalation : the usual deadline eater on walled sites)",
+            "next_action": "retry with a higher deadline_ms",
         })),
     )
 }
@@ -160,13 +172,14 @@ pub(super) fn search_batch_deadline_error(queries: &[String]) -> Value {
     )
 }
 
-/// Ghost render capability shared by the crawl and the search
-/// SERP cascade lane. `skip_cache_read` = never serve a previous
-/// render from the cache (the search lane uses this: a cached
-/// walled SERP would replay "no results" for the whole TTL).
-/// Writes are always kept: the cache still serves normal fetches
-/// of the same URL.
-pub(super) fn search_error(query: &str, cause: &str, byok_tried: bool, kind: &str) -> Value {
+pub(super) fn search_error(
+    query: &str,
+    cause: &str,
+    byok: &super::search_tool::ByokFailureState,
+    kind: &str,
+) -> Value {
+    use super::search_tool::{ByokFailureState, byok_failure_source};
+
     if kind == "permanent" {
         // validate_query rejected the query before any engine or
         // provider was ever contacted : no escalation trace to show,
@@ -182,27 +195,52 @@ pub(super) fn search_error(query: &str, cause: &str, byok_tried: bool, kind: &st
         );
     }
     let mut trace = Trace::default();
-    trace.step("search", "engines", "error", 0);
-    if byok_tried {
-        trace.step("byok", "providers", "error", 0);
+    match byok {
+        ByokFailureState::Unconfigured => {
+            trace.step("search", "engines", "error", 0);
+        }
+        ByokFailureState::SkippedExplicitLang => {
+            trace.step("search", "engines", "error", 0);
+            trace.step("byok", "providers", "skipped", 0);
+        }
+        ByokFailureState::Failed {
+            tried_first: true, ..
+        } => {
+            trace.step("byok", "providers", "error", 0);
+            trace.step("search", "engines", "error", 0);
+        }
+        ByokFailureState::Failed {
+            tried_first: false, ..
+        } => {
+            trace.step("search", "engines", "error", 0);
+            trace.step("byok", "providers", "error", 0);
+        }
     }
     let mut hint = String::from(
         "all engines failed : transient in most cases: retry once, then simplify the query",
     );
-    if !byok_tried {
-        hint.push_str(
-            "; if repeated, add an API key provider (donsetch keys add) for a fallback path",
-        );
+    match byok {
+        ByokFailureState::Unconfigured => {
+            hint.push_str(
+                "; if repeated, add an API key provider (donsetch keys add) for a fallback path",
+            );
+        }
+        ByokFailureState::SkippedExplicitLang => {
+            hint.push_str(
+                " (configured BYOK provider was skipped due to explicit lang; omit lang or configure search.searxng_url to use a provider)",
+            );
+        }
+        ByokFailureState::Failed { .. } => {}
     }
-    tool_error_structured(
-        format!("search: {cause}"),
-        "transient",
-        Some(json!({
-            "query": query,
-            "escalation": trace.value(),
-            "next_action": hint,
-        })),
-    )
+    let mut structured = json!({
+        "query": query,
+        "escalation": trace.value(),
+        "next_action": hint,
+    });
+    if let Some(src) = byok_failure_source(byok) {
+        structured["sources"] = json!([src]);
+    }
+    tool_error_structured(format!("search: {cause}"), "transient", Some(structured))
 }
 
 pub(super) fn tool_error(message: impl Into<String>) -> Value {
@@ -265,7 +303,6 @@ fn has_standalone_digits(text: &str, needle: &str) -> bool {
 /// | network.dns / network.timeout / network.ratelimit | transport |
 /// | browser.transport / browser.timeout | browser automation |
 /// | wall.challenge / wall.challenge_unsolved / wall.empty_shell / wall.captcha / wall.paywall / wall.auth | blocked |
-/// | cloak.suspected | tier-1 content is likely decoy |
 /// | content.notfound / content.binary / content.oversize / content.extract / content.incomplete | body |
 /// | guard.ssrf | blocked by design |
 /// | `policy.denied.<reason>` | excluded by the operator's local DonSeTch rules; `<reason>` is the rule's subcode, or `unspecified`. Always three segments: prefix-match `policy.denied`, never the whole code |
@@ -337,6 +374,8 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("anti-bot challenge that did not clear") => "wall.challenge_unsolved",
         _ if m.contains("navigation and login chrome") => "wall.empty_shell",
         _ if m.contains("captcha") => "wall.captcha",
+        _ if v == "Empty" || m.starts_with("empty response:") => "content.empty",
+        _ if v == "ServerError" || m.starts_with("server error:") => "server.error",
         _ if v.starts_with("Challenge") => "wall.challenge",
         _ if v == "Blocked" => "wall.blocked",
         _ if v == "Paywall" => "wall.paywall",
@@ -348,6 +387,19 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("tls handshake aborted") || m.contains("tls handshake cut short") => {
             "tls.egress"
         }
+        _ if m.contains("tls connection failed") || m.contains("tls handshake failed") => {
+            "network.tls"
+        }
+        _ if m.contains("connection reset")
+            || m.contains("connection refused")
+            || m.contains("network error:") =>
+        {
+            "network.io"
+        }
+        _ if m.contains("server closed the connection") || m.contains("http protocol error:") => {
+            "network.http"
+        }
+        _ if m.contains("too many redirects") => "network.redirects",
         _ if m.contains("extraction failed") || m.contains("no content") => "content.extract",
         _ if m.contains("cloak") => "cloak.suspected",
         _ => "content.extract",
@@ -415,7 +467,7 @@ pub(super) fn tool_error_structured(
         }
         // The stable code lives where agents read it (inside
         // structuredContent so it survives the TextOnly [meta] fold,
-        // which clones structuredContent). v4.7 uniform envelope: a
+        // which clones structuredContent). : a
         // classified failure is a RETURNED result, never a throw :
         // `ok:false` is the machine failure flag every consumer and
         // client branches on.
@@ -523,11 +575,11 @@ fn moved_page_query(raw: &str) -> Option<String> {
     (!words.is_empty()).then(|| format!("site:{host} {}", words.join(" ")))
 }
 
-/// v4.7 uniform envelope: a classified failure is a NORMAL tool
+/// : a classified failure is a NORMAL tool
 /// result whose envelope carries `ok:false`; nothing raises. Lives on
 /// structuredContent so it survives the TextOnly `[meta]` fold. The
 /// one predicate every consumer branches on (MCP wire, batch
-/// renderers, shot receipts, CLI exit codes).
+/// renderers, CLI exit codes).
 pub(crate) fn is_failure(result: &Value) -> bool {
     result
         .pointer("/structuredContent/ok")
@@ -566,11 +618,20 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
         Some(Verdict::SoftNotFound) => {
             "verify the URL (typo? deleted page?) : or web_search the page title to find the moved copy".into()
         }
+        Some(Verdict::Empty) => {
+            "endpoint returned an empty body (no extractable content) : verify the URL or use an endpoint that returns a document".into()
+        }
+        Some(Verdict::ServerError) => {
+            "upstream server error (5xx) : transient origin failure, retry later or check another source".into()
+        }
+        // A human check is answered before this (it has its own message):
+        // here the site refused every client identity tried, or served a
+        // challenge none of them cleared.
         Some(Verdict::Challenge(_)) if kind == "walled" => {
-            "interactive verification needed; no automated captcha-solving path (by design DonSeTch does not solve captchas)".into()
+            "this site does not serve its content to this client : open it in an interactive browser, or web_search for another copy".into()
         }
         Some(Verdict::Challenge(_)) => {
-            "retry with tier=2 (or tier=auto) : the headless browser solves most JS/cookie challenges".into()
+            "retry later : this challenge may clear on its own".into()
         }
         Some(Verdict::Blocked) => match status {
             429 => "rate limited : wait 30-60s and retry".into(),
@@ -581,7 +642,7 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
             "network failure : a retry may work; if repeated, check this host from another network or choose another source".into()
         }
         _ if kind == "walled" => {
-            "no extractable content behind the wall : use an interactive agent browser for this site".into()
+            "no extractable content behind the wall : use an interactive browser session for this site".into()
         }
         _ if kind == "tls.verify" => {
             "the interception CA is not trusted: export SSL_CERT_FILE pointing at the network's CA bundle and retry (donsetch doctor reports both trust stores)".into()
@@ -598,23 +659,25 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
 /// compromised-CA blocklist, which gets advice of its own.
 pub(super) fn transport_next_action(e: &FetchError, kind: &str) -> String {
     match e {
+        FetchError::SlowTransfer(_) => {
+            "the server is sending: retry with a larger deadline_ms (up to 600000) so the transfer can finish".into()
+        }
         // Still kind tls.verify, but its advice (trust another CA
         // bundle) is the one thing that must not be done here.
-        FetchError::Tls(msg) if crate::transport::tls::is_blocked_ca_failure(msg) => {
+        FetchError::Tls(msg) if crate::error::is_blocked_ca_failure(msg) => {
             "the server's certificate chain uses a CA key known to be compromised: do not retry or change the trust store; choose another source".into()
         }
         _ => next_action_for(None, 0, kind),
     }
 }
 
-/// Escalation trace: the ordered record of what DonSeTch tried :
-/// HTTP → browser → OCR-style fallbacks : with tier, action,
+/// The fetch trace: the ordered record of what DonSeTch tried :
+/// route → local fetch → wall handling : with stage, action,
 /// outcome and per-step latency. Successes expose it through client-only
 /// `_meta`; errors retain actionable state on the model surface.
 #[derive(Default)]
 pub(super) struct Trace {
     steps: Vec<Value>,
-    pub(super) browser_document: Option<crate::ghost::document::Document>,
 }
 
 tokio::task_local! {
@@ -625,25 +688,9 @@ tokio::task_local! {
 }
 
 impl Trace {
-    pub(super) fn observe_browser(&mut self, document: &crate::ghost::document::Document) {
-        self.browser_document = Some(document.clone());
-        self.step(
-            "2",
-            "browser-document",
-            &format!(
-                "generation={} status={}",
-                document.generation,
-                document
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unavailable".into())
-            ),
-            0,
-        );
-    }
-    pub(super) fn step(&mut self, tier: &str, action: &str, outcome: &str, ms: u128) {
+    pub(super) fn step(&mut self, stage: &str, action: &str, outcome: &str, ms: u128) {
         let step = json!({
-            "tier": tier,
+            "stage": stage,
             "action": action,
             "outcome": outcome,
             "ms": ms,
@@ -660,13 +707,24 @@ impl Trace {
     pub(super) fn value(&self) -> Value {
         Value::Array(self.steps.clone())
     }
+
+    /// Did this call already record `stage`/`action`? Used to keep a second,
+    /// paid attempt from repeating an answer a browser already produced.
+    pub(super) fn ran(&self, stage: &str, action: &str) -> bool {
+        self.steps.iter().any(|step| {
+            step.get("stage").and_then(Value::as_str) == Some(stage)
+                && step.get("action").and_then(Value::as_str) == Some(action)
+        })
+    }
 }
 
 /// Classify a wall verdict into an errorKind for CLI exit codes.
 pub(super) fn verdict_kind(v: Verdict, status: u16) -> &'static str {
     match v {
         Verdict::Challenge(_) | Verdict::AuthWall | Verdict::Paywall => "walled",
-        Verdict::Blocked if status == 429 || status == 503 => "transient",
+        Verdict::ServerError => "transient",
+        Verdict::Empty => "permanent",
+        Verdict::Blocked if status == 429 || (500..=599).contains(&status) => "transient",
         _ => "permanent",
     }
 }
@@ -691,7 +749,10 @@ pub(super) fn fetch_error_kind(e: &FetchError) -> &'static str {
         // A resolver that did not answer is as retryable as a connect
         // that did not: the same name can resolve a second later. A name
         // that does not exist (Dns) stays permanent, like an Ssrf block.
-        FetchError::Timeout | FetchError::Io(_) | FetchError::DnsTimeout(_) => "transient",
+        FetchError::Timeout
+        | FetchError::SlowTransfer(_)
+        | FetchError::Io(_)
+        | FetchError::DnsTimeout(_) => "transient",
         // Match on the classifier's own leading sentences, never on
         // hint text : "SSL_CERT_FILE" appears in BOTH hints, and
         // with it in the verify arm (checked first) every egress
@@ -702,7 +763,27 @@ pub(super) fn fetch_error_kind(e: &FetchError) -> &'static str {
         {
             "tls.egress"
         }
-        FetchError::Tls(msg) if crate::transport::tls::is_cert_verify_failure(msg) => "tls.verify",
+        FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => "tls.verify",
+        FetchError::Tls(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof") || low.contains("reset") || low.contains("broken pipe")
+            } =>
+        {
+            "transient"
+        }
+        FetchError::Http(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof")
+                    || low.contains("closed")
+                    || low.contains("reset")
+                    || low.contains("broken pipe")
+                    || low.contains("stream")
+            } =>
+        {
+            "transient"
+        }
         // The operator chose the kind; the default below would silently
         // turn a `walled` rule into `permanent`.
         FetchError::Denied { kind, .. } => kind,
@@ -718,7 +799,9 @@ pub(super) fn fetch_error_kind(e: &FetchError) -> &'static str {
 /// (`TooManyRedirects`) failures never count: the wire delivered an
 /// answer, the answer was "no".
 pub(super) fn transport_failure_evidence(e: &FetchError) -> bool {
-    fetch_error_kind(e) == "transient" || matches!(e, FetchError::Http(_))
+    // A slow transfer reached the server and kept receiving: the route works.
+    !matches!(e, FetchError::SlowTransfer(_))
+        && (fetch_error_kind(e) == "transient" || matches!(e, FetchError::Http(_)))
 }
 
 /// The stable machine code for a transport failure, taken from the
@@ -738,11 +821,27 @@ pub(super) fn fetch_error_code(e: &FetchError) -> Option<Cow<'static, str>> {
         // signal (DnsTimeout is transient).
         FetchError::Dns(_) | FetchError::DnsTimeout(_) => Some(Cow::Borrowed("network.dns")),
         FetchError::Ssrf(_) => Some(Cow::Borrowed("guard.ssrf")),
+        FetchError::Timeout | FetchError::SlowTransfer(_) => Some(Cow::Borrowed("network.timeout")),
         FetchError::ProxyConfig(_) => Some(Cow::Borrowed("proxy.config")),
+        FetchError::TooManyRedirects => Some(Cow::Borrowed("network.redirects")),
+        FetchError::InvalidUrl(_) => Some(Cow::Borrowed("fetch.invalid")),
+        FetchError::Tls(msg)
+            if msg.starts_with("TLS handshake aborted")
+                || msg.starts_with("TLS handshake cut short") =>
+        {
+            Some(Cow::Borrowed("tls.egress"))
+        }
+        FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => {
+            Some(Cow::Borrowed("tls.verify"))
+        }
+        FetchError::Tls(_) => Some(Cow::Borrowed("network.tls")),
+        FetchError::Io(_) => Some(Cow::Borrowed("network.io")),
+        FetchError::Http(_) => Some(Cow::Borrowed("network.http")),
+        FetchError::Browser(_) => Some(Cow::Borrowed("browser.error")),
         FetchError::Denied { reason, .. } => {
             Some(Cow::Owned(crate::rules::policy_code(reason.as_deref())))
         }
-        _ => None,
+        FetchError::NonHttpRedirect(_) => None,
     }
 }
 
@@ -751,13 +850,13 @@ pub(super) fn fetch_error_code(e: &FetchError) -> Option<Cow<'static, str>> {
 /// failures. Mirrors friendly_fetch_error; the strings are API surface.
 pub(super) fn transport_class(e: &FetchError) -> &'static str {
     match e {
-        FetchError::Timeout => "timeout",
+        FetchError::Timeout | FetchError::SlowTransfer(_) => "timeout",
         FetchError::TooManyRedirects => "too_many_redirects",
         FetchError::Dns(_) => "dns",
         FetchError::DnsTimeout(_) => "dns_timeout",
         FetchError::Ssrf(_) => "ssrf",
         FetchError::InvalidUrl(_) => "invalid_url",
-        FetchError::Ghost(_) => "ghost",
+        FetchError::Browser(_) => "browser",
         FetchError::Http(_) | FetchError::NonHttpRedirect(_) => "protocol",
         FetchError::ProxyConfig(_) => "configuration",
         // Not a transport class: no transport failed, a local rule
@@ -812,9 +911,8 @@ mod stitch_tests {
             }
         }
         impl std::error::Error for E {}
-        let classified = |raw: &'static str| {
-            FetchError::Tls(crate::transport::tls::classify_handshake_error(&E(raw)))
-        };
+        let classified =
+            |raw: &'static str| FetchError::Tls(crate::error::classify_handshake_error(&E(raw)));
         // Middlebox kills the handshake: reset / early EOF.
         assert_eq!(
             fetch_error_kind(&classified("connection reset by peer")),
@@ -841,7 +939,7 @@ mod stitch_tests {
     // advice to trust another bundle.
     #[test]
     fn blocked_ca_failure_keeps_tls_verify_but_not_its_advice() {
-        let blocked = FetchError::Tls(crate::transport::tls::BLOCKED_CA_FAILURE.into());
+        let blocked = FetchError::Tls(crate::error::BLOCKED_CA_FAILURE.into());
         assert_eq!(fetch_error_kind(&blocked), "tls.verify");
         let message = friendly_fetch_error(&blocked);
         assert!(
@@ -853,7 +951,7 @@ mod stitch_tests {
         assert!(advice.contains("compromised"), "{advice}");
         assert!(!advice.contains("export SSL_CERT_FILE"), "{advice}");
 
-        let untrusted = FetchError::Tls(crate::transport::tls::classify_handshake_error(
+        let untrusted = FetchError::Tls(crate::error::classify_handshake_error(
             &std::io::Error::other("certificate verify failed: unknown ca"),
         ));
         assert_eq!(
@@ -908,7 +1006,7 @@ mod stitch_tests {
             std::env::set_var("NO_PROXY", "");
             std::env::remove_var("no_proxy");
         }
-        let error = crate::transport::proxy::from_env_for("http://example.com/").unwrap_err();
+        let error = crate::egress::proxy::from_env_for("http://example.com/").unwrap_err();
         assert!(
             !transport_failure_evidence(&error),
             "a configuration error must not teach a network failure"
@@ -944,10 +1042,11 @@ mod stitch_tests {
     // exit code for a non-retryable input error.
     #[test]
     pub(super) fn search_error_permanent_has_no_false_escalation_trace() {
+        use super::super::search_tool::ByokFailureState;
         let v = search_error(
             "",
             "empty query : pass a non-empty query string",
-            false,
+            &ByokFailureState::Unconfigured,
             "permanent",
         );
         assert_eq!(v["errorKind"], "permanent");
@@ -959,7 +1058,13 @@ mod stitch_tests {
 
     #[test]
     pub(super) fn search_error_transient_keeps_engine_escalation_trace() {
-        let v = search_error("q", "all engines timed out", false, "transient");
+        use super::super::search_tool::ByokFailureState;
+        let v = search_error(
+            "q",
+            "all engines timed out",
+            &ByokFailureState::Unconfigured,
+            "transient",
+        );
         assert_eq!(v["errorKind"], "transient");
         assert!(v["structuredContent"].get("escalation").is_some());
     }
@@ -1013,17 +1118,29 @@ mod stitch_tests {
     pub(super) fn no_next_is_none() {
         assert!(find_rel_next("<html></html>", "https://example.com/").is_none());
     }
-
-    #[test]
-    pub(super) fn part_frontmatter_stripped() {
-        let part =
-            "# My Story\nhttps://example.com/p2\n> Same description\n\nPart two content here.";
-        assert_eq!(strip_part_frontmatter(part), "Part two content here.");
-        assert_eq!(strip_part_frontmatter("Just content"), "Just content");
-    }
 }
 #[cfg(test)]
 mod error_code_tests {
+    #[test]
+    fn a_wall_no_vendor_names_is_not_called_a_captcha() {
+        use super::*;
+        // Teams answers every identity with an "unsupported browser" page:
+        // a refusal, not a human check, and no vendor's.
+        let v = Verdict::Challenge(Vendor::Generic);
+        let msg = verdict_error(v, 200, "https://teams.microsoft.com/v2/");
+        assert!(!msg.contains("Generic"), "{msg}");
+        assert!(msg.starts_with("bot wall: "), "{msg}");
+        let next = next_action_for(Some(v), 200, verdict_kind(v, 200));
+        assert!(!next.contains("captcha"), "{next}");
+        // A named vendor is still named.
+        let named = verdict_error(
+            Verdict::Challenge(Vendor::Cloudflare),
+            403,
+            "https://a.test/",
+        );
+        assert!(named.contains("Cloudflare"), "{named}");
+    }
+
     #[test]
     fn report_audit_all_errors_supply_machine_state_and_next_action() {
         let raw = tool_error("invalid URL: not-a-url");
@@ -1188,7 +1305,7 @@ mod error_code_tests {
         let wall = json!({"verdict": "Challenge(Cloudflare)", "status": 403});
         assert_eq!(
             error_code(
-                "bot wall: http://127.0.0.1:42945/wall is protected by Cloudflare (try fetch with tier=2 for headless browser)",
+                "bot wall: http://127.0.0.1:42945/wall is protected by Cloudflare",
                 Some(&wall)
             ),
             "wall.challenge"
@@ -1235,17 +1352,14 @@ mod error_code_tests {
     #[test]
     pub(super) fn off_list_enum_args_are_a_tool_error() {
         let args = json!({ "url": "https://example.com", "tier": "3" });
-        let v = invalid_args_error("web_fetch", &args).expect("tier=3 must be refused");
+        let v = invalid_args_error("web_fetch", &args).expect("tier must be refused");
         assert_eq!(v["isError"], false);
         assert_eq!(v["structuredContent"]["ok"], false);
         assert_eq!(v["errorKind"], "permanent");
         assert_eq!(v["code"], "fetch.invalid");
         assert_eq!(v["structuredContent"]["code"], "fetch.invalid");
         let text = v["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.starts_with(r#"fetch: tier must be one of "auto", "1", "2"; got "3""#),
-            "{text}"
-        );
+        assert!(text.starts_with("fetch: tier was removed"), "{text}");
         assert!(text.contains("Next action:"), "{text}");
 
         let args = json!({ "url": "https://example.com", "mode": "asdf" });
@@ -1282,8 +1396,8 @@ mod error_code_tests {
 
     #[test]
     pub(super) fn listed_enum_args_and_unknown_tools_pass_through() {
-        let args = json!({ "url": "https://example.com", "tier": "2" });
-        assert!(invalid_args_error("web_fetch", &args).is_none());
+        let args = json!({ "query": "x", "intent": "web" });
+        assert!(invalid_args_error("web_search", &args).is_none());
         assert!(
             invalid_args_error("web_fetch", &json!({ "url": "https://example.com" })).is_none()
         );
@@ -1298,6 +1412,7 @@ mod error_code_tests {
     // retried. The guard's own error variant now sets the code, and the
     // classifier reads that code instead of matching prose.
     #[tokio::test]
+    #[ignore = "network: needs a resolver that answers NXDOMAIN"]
     pub(super) async fn a_host_that_does_not_resolve_is_not_a_policy_block() {
         let err =
             crate::fetch::guards::ensure_url_safe("https://no-such-host-for-donsetch.invalid/")
@@ -1320,6 +1435,29 @@ mod error_code_tests {
         );
     }
 
+    // The same classification, offline: a name failure is permanent, a network
+    // failure, and never a policy block (#248). The live twin above proves the guard
+    // raises it; this pins what the agent is told, on a box whose resolver answers
+    // NXDOMAIN and on one whose resolver drops the query.
+    #[test]
+    pub(super) fn a_dns_name_failure_is_permanent_and_not_a_policy_block() {
+        let err = crate::error::FetchError::Dns("no such host: no-such-host.invalid".into());
+        let v = tool_error_structured(
+            friendly_fetch_error(&err),
+            fetch_error_kind(&err),
+            Some(json!({
+                "code": fetch_error_code(&err),
+                "fetch_error": transport_class(&err),
+            })),
+        );
+        assert_eq!(v["code"], "network.dns", "got {v}");
+        assert_eq!(v["errorKind"], "permanent", "got {v}");
+        assert_eq!(v["structuredContent"]["fetch_error"], json!("dns"));
+        assert!(
+            !v["content"][0]["text"].as_str().unwrap().contains("SSRF"),
+            "the message must not read as a policy block: {v}"
+        );
+    }
     #[test]
     pub(super) fn a_resolver_timeout_is_transient() {
         let err = FetchError::DnsTimeout("the resolver did not answer within 5s".into());
@@ -1507,7 +1645,7 @@ mod policy_tests {
             "permanent",
             None,
         );
-        let trace = json!([{"tier": "1", "action": "fetch", "outcome": "denied", "ms": 0}]);
+        let trace = json!([{"stage": "local", "action": "fetch", "outcome": "denied", "ms": 0}]);
         let v = policy_error_value(&e, url, Some(trace.clone()));
         assert_eq!(v["code"], crate::rules::policy_code(None));
         assert_eq!(v["code"], "policy.denied.unspecified");
@@ -1665,8 +1803,8 @@ mod transport_class_tests {
             "protocol"
         );
         assert_eq!(
-            transport_class(&FetchError::Ghost("no browser".into())),
-            "ghost"
+            transport_class(&FetchError::Browser("no browser".into())),
+            "browser"
         );
     }
 }

@@ -9,9 +9,6 @@ use scraper::{ElementRef, Html, Selector};
 use crate::extract::{ContentKind, ExtractOptions, Extracted, inline};
 
 pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
-    if opts.selector.is_some() {
-        return None;
-    }
     let u = url::Url::parse(url).ok()?;
     let host = u.host_str()?;
     // *.wikipedia.org only : the REST/mobile mirrors differ.
@@ -69,6 +66,8 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     let mut md = String::from("## Infobox\n\n");
     md.push_str("| field | value |\n| --- | --- |\n");
     for (k, v) in &fields {
+        let k = escape_table_cell(k);
+        let v = escape_table_cell(v);
         md.push_str(&format!("| {k} | {v} |\n"));
     }
     md.push_str("\n*(article body below)*\n\n");
@@ -95,7 +94,9 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     let total = full.len();
     let max = opts.max_chars.unwrap_or(16_000).max(200);
     let (slice, next) = crate::extract::paginate_public(&full, opts.offset, max);
+    let lang_info = crate::extract::language::detect(&doc);
     Some(Extracted {
+        page: None,
         tokens_est: slice.len() / 4,
         markdown: slice,
         title: doc
@@ -112,7 +113,9 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
         focus_omitted: false,
         thin: false,
         content_kind: ContentKind::Article,
-        lang: "en".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.9,
         pdf_pages: None,
         images: Vec::new(),
@@ -222,11 +225,35 @@ fn is_furniture(el: ElementRef) -> bool {
         "style" | "script" | "sup" => {
             el.value().name() != "sup" || el.value().classes().any(|c| c == "reference")
         }
-        "span" | "div" => el.value().classes().any(|c| c == "mw-editsection"),
+        // Navigation boxes and the series sidebar are lists of links to other
+        // articles, thousands of characters of them: they would be the first
+        // and the last thing every read of the article returns.
+        "span" | "div" => el.value().classes().any(|c| {
+            matches!(
+                c,
+                "mw-editsection"
+                    | "navbox"
+                    | "navbox-styles"
+                    | "vertical-navbox"
+                    | "sidebar"
+                    | "authority-control"
+                    | "catlinks"
+                    | "printfooter"
+                    | "sistersitebox"
+            )
+        }),
         "table" => el.value().classes().any(|c| {
             matches!(
                 c,
-                "infobox" | "navbox" | "vertical-navbox" | "metadata" | "ambox" | "sistersitebox"
+                "infobox"
+                    | "navbox"
+                    | "vertical-navbox"
+                    | "metadata"
+                    | "ambox"
+                    | "sistersitebox"
+                    | "sidebar"
+                    | "navbar"
+                    | "authority-control"
             )
         }),
         _ => false,
@@ -239,8 +266,6 @@ fn is_furniture(el: ElementRef) -> bool {
 /// document, not one paragraph).
 pub(crate) fn render_markdown_blocks(root: ElementRef, url: &str, opts: &ExtractOptions) -> String {
     let mut out = String::new();
-    let mut opts = opts.clone();
-    opts.include_links = true; // interwiki links are the point of wiki
     for child in root.children() {
         let Some(el) = ElementRef::wrap(child) else {
             continue;
@@ -257,14 +282,14 @@ pub(crate) fn render_markdown_blocks(root: ElementRef, url: &str, opts: &Extract
                 }
             }
             "p" => {
-                let (m, _) = crate::extract::inline::markdown(el, url, &opts);
+                let (m, _) = crate::extract::inline::markdown(el, url, opts);
                 if !m.trim().is_empty() {
                     out.push_str(m.trim());
                     out.push_str("\n\n");
                 }
             }
             "ul" | "ol" => {
-                let (items, _) = crate::extract::blocks::list_items(el, url, &opts, 0);
+                let (items, _) = crate::extract::blocks::list_items(el, url, opts, 0);
                 if !items.is_empty() {
                     crate::extract::render::push_list(&mut out, &items, el.value().name() == "ol");
                 }
@@ -278,11 +303,11 @@ pub(crate) fn render_markdown_blocks(root: ElementRef, url: &str, opts: &Extract
             }
             "table" => {
                 // Regular data tables: first 12 rows as pipe table.
-                render_wiki_table(el, url, &opts, &mut out);
+                render_wiki_table(el, url, opts, &mut out);
             }
             "div" | "section" => {
                 // Recurse one level (gallery, columns…).
-                let inner = render_markdown_blocks(el, url, &opts);
+                let inner = render_markdown_blocks(el, url, opts);
                 if !inner.is_empty() {
                     out.push_str(&inner);
                 }
@@ -291,6 +316,13 @@ pub(crate) fn render_markdown_blocks(root: ElementRef, url: &str, opts: &Extract
         }
     }
     out
+}
+
+fn escape_table_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
 }
 
 fn render_wiki_table(table: ElementRef, url: &str, opts: &ExtractOptions, out: &mut String) {
@@ -302,7 +334,7 @@ fn render_wiki_table(table: ElementRef, url: &str, opts: &ExtractOptions, out: &
             .select(&cell_sel)
             .map(|c| {
                 let (m, _) = crate::extract::inline::markdown(c, url, opts);
-                m.trim().to_string()
+                escape_table_cell(&m)
             })
             .collect();
         if cells.is_empty() {
@@ -311,7 +343,7 @@ fn render_wiki_table(table: ElementRef, url: &str, opts: &ExtractOptions, out: &
         out.push_str(&format!("| {} |\n", cells.join(" | ")));
         rows += 1;
         if rows == 1 {
-            out.push_str(&format!("|{} \n", "| --- ".repeat(cells.len())));
+            out.push_str(&format!("{}|\n", "| --- ".repeat(cells.len())));
         }
         if rows >= 12 {
             out.push_str("*(table truncated)*\n");
@@ -357,6 +389,60 @@ mod tests {
         <p>Rust began as a personal project in 2006.</p>
       </div>
     </div></body></html>"#;
+
+    #[test]
+    fn series_sidebars_and_navboxes_are_not_article_content() {
+        let html = r#"<html><body><div id="content"><h1 class="firstHeading">Treaty</h1>
+      <div class="mw-content-ltr mw-parser-output">
+        <table class="infobox"><tr><th scope="row">Signed</th><td>1 May 2020</td></tr><tr><th scope="row">Location</th><td>Geneva</td></tr><tr><th scope="row">Parties</th><td>Twelve states</td></tr><tr><th scope="row">Language</th><td>French</td></tr></table>
+        <table class="sidebar nomobile"><tr><td><a href="/wiki/Alpha">Alpha topic</a> <a href="/wiki/Beta">Beta topic</a></td></tr></table>
+        <p>The treaty was signed in 2020 and ratified by every party within a year.</p>
+        <h2>Terms</h2>
+        <table class="wikitable"><tr><th>Item</th><th>Limit</th></tr><tr><td>Fines</td><td>EUR 15M or 3%</td></tr></table>
+        <div class="navbox"><table class="nowraplinks"><tr><td><a href="/wiki/Gamma">Gamma topic</a></td></tr></table></div>
+        <div class="navbox authority-control"><a href="/wiki/VIAF">VIAF</a></div>
+      </div></div></body></html>"#;
+        let ex = extract(html, "https://en.wikipedia.org/wiki/Treaty", &opts()).unwrap();
+        assert!(
+            ex.markdown.contains("ratified by every party"),
+            "{}",
+            ex.markdown
+        );
+        assert!(ex.markdown.contains("EUR 15M or 3%"), "{}", ex.markdown);
+        for gone in ["Alpha topic", "Gamma topic", "VIAF"] {
+            assert!(!ex.markdown.contains(gone), "{gone}: {}", ex.markdown);
+        }
+    }
+
+    #[test]
+    fn article_links_follow_the_callers_choice() {
+        let html = WIKI.replace(
+            "multi-paradigm systems programming language",
+            r#"multi-paradigm <a href="/wiki/Systems_programming">systems programming</a> language"#,
+        );
+        let url = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        let plain = extract(&html, url, &opts()).unwrap();
+        assert!(
+            plain
+                .markdown
+                .contains("multi-paradigm systems programming language"),
+            "{}",
+            plain.markdown
+        );
+        assert!(!plain.markdown.contains("]("), "{}", plain.markdown);
+        let linked_opts = ExtractOptions {
+            include_links: true,
+            ..opts()
+        };
+        let linked = extract(&html, url, &linked_opts).unwrap();
+        assert!(
+            linked.markdown.contains(
+                "[systems programming](https://en.wikipedia.org/wiki/Systems_programming)"
+            ),
+            "{}",
+            linked.markdown
+        );
+    }
 
     #[test]
     fn infobox_becomes_fields() {

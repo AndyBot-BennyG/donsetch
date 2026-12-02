@@ -1,16 +1,12 @@
-# DonSeTch private working docs + build artifacts
-status.md
-project.md
-design.md
-
-# Private design blueprints — never public
-design/
-
-# V5 working docs — private (plan + discussion, decision log)
-v5/
+# Private working docs — never public
+docs/status.md
+docs/project.md
+docs/search.md
+docs/crawl.md
 
 # Rust
 /target
+/crates/fetch/target
 # Machine-specific cargo config (libclang/bindgen env — differs per OS)
 .cargo/
 
@@ -30,7 +26,8 @@ bench/battle-corpus/
 bench/improve/out/
 
 # Vendored PDFium static libraries (build.rs auto-downloads)
-vendor/
+# Root-anchored: the committed forks live in crates/fetch/vendor.
+/vendor/
 
 # PDF corpus binaries (download via scripts/download-corpus.sh)
 tests/pdf-corpus/*.pdf
@@ -46,4 +43,10 @@ npm/LICENSE
 *.tgz
 bench/regression-results.json
 /libonnxruntime.so
-certs/*.crt
+
+
+# Private core working material (corpus, fixtures, bench artifacts)
+/crates/fetch/runs/
+/crates/fetch/hard-corpus.json
+/crates/fetch/fixtures/
+__pycache__/

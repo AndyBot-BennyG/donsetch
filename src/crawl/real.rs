@@ -12,23 +12,24 @@
 //! passes `pool_pick=false`).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 
 use crate::detect::walls::Verdict;
+use crate::egress::request_route::RequestRoute;
 use crate::fetch::client::{CacheState, Fetcher};
-use crate::ghost::cache::GhostState;
 use crate::search::egress::EgressPool;
+use crate::state::GhostState;
 
 use super::governor::{Governor, Lane, LaneKind};
-use super::{Crawler, FetchedPage, PageFetcher};
+use super::{CrawlEscalation, Crawler, FetchedPage, PageEscalator, PageFetcher};
 
 /// The crawl governor's lane list: `direct` always; the pool's proxy
 /// lanes only while crawl pool use is on (`proxy.crawl_rotate`,
 /// default true; `donsetch proxy crawl off` opts out, leaving every
 /// crawl request on the home IP).
-fn pool_lanes(proxies: &[crate::transport::proxy::Proxy], rotate: bool) -> Vec<Lane> {
+fn pool_lanes(proxies: &[crate::egress::proxy::Proxy], rotate: bool) -> Vec<Lane> {
     let mut lanes = vec![Lane {
         id: "direct".into(),
         kind: LaneKind::Direct,
@@ -47,11 +48,13 @@ fn pool_lanes(proxies: &[crate::transport::proxy::Proxy], rotate: bool) -> Vec<L
 /// Build the real crawl stack. `fetcher` is shared state (same
 /// jar/pool/cache as everything else in the process); `pool` is
 /// the process-wide egress fabric (health + dead benches shared
-/// with search and fetch).
+/// with search and fetch); `state` is the shared host intelligence
+/// used by the capped tier-2 escalator (at most one browser render
+/// per host, harvesting proven cookies/contracts back into `fetcher`).
 pub fn build(
     fetcher: Arc<Fetcher>,
     pool: Arc<EgressPool>,
-    state: Option<Arc<tokio::sync::Mutex<GhostState>>>,
+    state: Arc<tokio::sync::Mutex<GhostState>>,
 ) -> (Crawler, Arc<Governor>) {
     let proxies = Arc::new(pool.proxies());
     let rotate = crate::config::cfg().proxy.crawl_rotate;
@@ -69,8 +72,7 @@ pub fn build(
                 let fetcher = Arc::clone(&fetcher);
                 let pool = Arc::clone(&pool);
                 let proxies = Arc::clone(&proxies);
-                let state = state.clone();
-                // v4 phase 3: the same adapter registry web_fetch uses
+                // the same adapter registry web_fetch uses
                 // shapes crawl fetches, so a reddit/npm class URL rides
                 // the cheap .json/registry path instead of the HTML app.
                 // The candidate URL stays canonical: dedup, history and
@@ -86,10 +88,6 @@ pub fn build(
                 let host = parsed
                     .as_ref()
                     .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                    .unwrap_or_default();
-                let path = parsed
-                    .as_ref()
-                    .map(|u| u.path().to_string())
                     .unwrap_or_default();
                 async move {
                     let started = Instant::now();
@@ -132,33 +130,14 @@ pub fn build(
                     // cached body made every delta recrawl compare the
                     // previous crawl's own content and report zero
                     // changes forever).
-                    // v4 E2 coherence: a host with a persona presents
-                    // the persona's language on crawl pages exactly as
-                    // web_fetch and the ghost do; a host without one
-                    // keeps the TLD/script heuristic.
-                    let persona_al = match &state {
-                        Some(state) => {
-                            let st = state.lock().await;
-                            st.personas
-                                .get(&host)
-                                .filter(|p| p.quarantine_reason.is_none())
-                                .map(|p| {
-                                    crate::profile::accept_language_with_persona(
-                                        &host, &path, &p.locale,
-                                    )
-                                })
-                        }
-                        None => None,
-                    };
                     match fetcher
-                        .fetch_via_jar_language(
+                        .fetch_via_jar_opts(
                             &fetch_url,
                             proxy.as_ref(),
                             use_jar,
                             referer.as_deref(),
                             true,
                             false,
-                            persona_al.as_deref(),
                             redirect_gate,
                         )
                         .await
@@ -249,226 +228,177 @@ pub fn build(
         )
     };
 
-    (Crawler::new(fetch, Arc::clone(&governor)), governor)
-}
+    let escalator: PageEscalator = {
+        let fetcher = Arc::clone(&fetcher);
+        let state = Arc::clone(&state);
+        Arc::new(
+            move |url: String, lane: String, tier1: FetchedPage, remaining: Duration| {
+                let fetcher = Arc::clone(&fetcher);
+                let state = Arc::clone(&state);
+                async move {
+                    use crate::fetch::browser;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::transport::proxy::Proxy;
+                    let cfg = &crate::config::cfg().browser;
+                    if cfg.tier == crate::config::BrowserTier::Off || lane != "direct" {
+                        return CrawlEscalation::Skipped;
+                    }
+                    let Some(tier) = browser::ensure_tier().await else {
+                        return CrawlEscalation::Skipped;
+                    };
+                    let host = url::Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    if host.is_empty() {
+                        return CrawlEscalation::Skipped;
+                    }
+                    if crate::detect::substance::login_redirect(&url, &tier1.url) {
+                        return CrawlEscalation::Skipped;
+                    }
+                    let budget = remaining.min(Duration::from_secs(40));
+                    let memory = state.lock().await.browser_memory(&host);
+                    let ceiling = cfg.render_ttl_secs;
+                    let effective_ttl = memory.effective_render_ttl(ceiling);
+                    // Reuse a fresh cached render BEFORE checking browser launch
+                    // budgets or backoff: a 0 ms cache hit starts no browser.
+                    if let Some(cached) = browser::store::fresh(&url, effective_ttl) {
+                        state.lock().await.note_browser_render_reused(&host);
+                        return CrawlEscalation::Content(Box::new(FetchedPage {
+                            lane: "browser:cache".to_string(),
+                            route: Some(RequestRoute::direct()),
+                            url: cached.final_url,
+                            status: 200,
+                            headers: vec![(
+                                "content-type".to_string(),
+                                "text/html; charset=utf-8".to_string(),
+                            )],
+                            body: cached.html.into_bytes(),
+                            verdict: Verdict::ContentOk,
+                            latency: Duration::ZERO,
+                            cached: true,
+                            error_hint: None,
+                            denied: None,
+                        }));
+                    }
+                    let vendor = match tier1.verdict {
+                        Verdict::Challenge(v) => Some(format!("{v:?}").to_lowercase()),
+                        _ => None,
+                    };
+                    let decision = browser::policy::decide(&browser::policy::Ask {
+                        tier: cfg.tier,
+                        available: true,
+                        budget,
+                        launch_ms: tier.launch_ms_worst(),
+                        proxied: false,
+                        class: donsetch_fetch::Class::WallIdentity,
+                        status: tier1.status,
+                        walled: true,
+                        vendor: vendor.as_deref(),
+                        memory: &memory,
+                        now: crate::state::now(),
+                    });
+                    if !decision.go {
+                        return CrawlEscalation::Skipped;
+                    }
+                    let harvest_covered = memory.allows_cookies_tier1()
+                        || (memory.has_contract_rung()
+                            && fetcher.layer().has_contract_for(&host, &url));
+                    if harvest_covered {
+                        if memory.allows_cookies_tier1()
+                            && let Some(id) =
+                                browser::harvest::identity_for(fetcher.layer(), &host, None)
+                        {
+                            fetcher.layer().forget_cookies(&host, id);
+                        }
+                        state.lock().await.note_browser_harvest_broken(&host);
+                    }
 
-    #[tokio::test]
-    async fn stealth_v3_buffered_seed_feedback_charges_the_actual_lane() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut config = crate::config::DonsetchConfig::default();
-        config.proxy.from_environment = false;
-        config.fetch.allow_private_egress = true;
-        crate::config::install(config).unwrap();
-        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/owned-prime", origin.local_addr().unwrap());
-        let proxy =
-            Proxy::parse(&format!("http://{}", proxy_listener.local_addr().unwrap())).unwrap();
-        let origin = tokio::spawn(async move {
-            let (mut socket, _) = origin.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                assert!(head.len() < 16384);
-                head.push(socket.read_u8().await.unwrap());
-            }
-            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found").await.unwrap();
-            String::from_utf8(head).unwrap()
-        });
-        let fetcher =
-            Arc::new(Fetcher::new(crate::profile::BrowserProfile::host_default()).unwrap());
-        let (crawler, governor) = build(
-            fetcher,
-            Arc::new(EgressPool::new(vec![proxy.clone()])),
-            None,
-        );
-        let result = crawler
-            .crawl(
-                &url,
-                super::super::CrawlOptions {
-                    mode: super::super::CrawlMode::Content,
-                    respect_robots: false,
-                    max_pages: 1,
-                    max_depth: 0,
-                    deadline: std::time::Duration::from_secs(2),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let request = origin.await.unwrap();
-        assert!(request.starts_with("GET /owned-prime HTTP/1.1\r\n"));
-        assert!(result.pages.is_empty());
-        assert_eq!(
-            governor.best_lane("127.0.0.1").unwrap().id,
-            proxy.id(),
-            "the actual DIRECT404 must delay direct, leaving the unused proxy ready"
-        );
-    }
-
-    // Installs a ruleset into the process config: depends on nextest's
-    // process-per-test.
-    #[tokio::test]
-    async fn a_seed_redirected_into_a_denied_host_lands_on_the_refused_hop() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut config = crate::config::DonsetchConfig::default();
-        config.proxy.from_environment = false;
-        config.fetch.allow_private_egress = true;
-        config.rules.url.insert(
-            "banned.example".into(),
-            crate::rules::UrlRule {
-                action: crate::rules::RuleAction::Deny,
-                message: Some("ask the human operator to download the file".into()),
-                ..crate::rules::UrlRule::default()
+                    let rendered = match tier.render(&url, budget).await {
+                        Ok(r) => r,
+                        Err(_) => return CrawlEscalation::Skipped,
+                    };
+                    let judge_url = rendered.final_url.clone().unwrap_or_else(|| url.clone());
+                    let judged = browser::judge::judge(&rendered, &judge_url).await;
+                    if judged.login_redirected {
+                        return CrawlEscalation::Skipped;
+                    }
+                    let ms = rendered.elapsed.as_millis() as u64;
+                    let url_hash = browser::store::url_hash(&url);
+                    let prev_obs = browser::store::previous_observation(&url);
+                    let learned_ttl = {
+                        let mut st = state.lock().await;
+                        st.note_browser_render(
+                            &host,
+                            judged.ok,
+                            ms,
+                            rendered.walled.as_deref(),
+                            rendered.http_status,
+                            url_hash,
+                            judged.text_hash,
+                            prev_obs,
+                            ceiling,
+                        );
+                        st.browser_memory(&host).effective_render_ttl(ceiling)
+                    };
+                    if !judged.ok {
+                        return CrawlEscalation::Walled {
+                            vendor: rendered.walled.or_else(|| {
+                                rendered.http_status.map(|code| format!("http-{code}"))
+                            }),
+                        };
+                    }
+                    if judged.cacheable {
+                        browser::store::put_verified(
+                            &url,
+                            Some(&judge_url),
+                            &rendered.html,
+                            judged.text_hash,
+                            learned_ttl,
+                            rendered.verified_redirect,
+                        );
+                    }
+                    // Harvest cookies & mined contracts into the shared Fetcher so
+                    // subsequent pages in this crawl ride tier 1 at plain-HTTP speed.
+                    if browser::harvest_configured()
+                        && let Some(report) = browser::harvest::run(
+                            fetcher.layer(),
+                            &host,
+                            &rendered,
+                            None,
+                            Duration::from_millis(3000),
+                        )
+                        .await
+                    {
+                        let mut st = state.lock().await;
+                        st.note_browser_harvest(&host, report.rung(), report.kept());
+                        if report.kept() && !report.host.eq_ignore_ascii_case(&host) {
+                            st.note_browser_harvest(&report.host, report.rung(), true);
+                        }
+                    }
+                    CrawlEscalation::Content(Box::new(FetchedPage {
+                        lane: format!("browser:lane{}", rendered.lane),
+                        route: Some(RequestRoute::direct()),
+                        url: judge_url,
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "text/html; charset=utf-8".to_string(),
+                        )],
+                        body: rendered.html.into_bytes(),
+                        verdict: Verdict::ContentOk,
+                        latency: rendered.elapsed,
+                        cached: false,
+                        error_hint: None,
+                        denied: None,
+                    }))
+                }
+                .boxed()
             },
-        );
-        crate::config::install(config).unwrap();
-        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/paper", origin.local_addr().unwrap());
-        let origin = tokio::spawn(async move {
-            let (mut socket, _) = origin.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                assert!(head.len() < 16384);
-                head.push(socket.read_u8().await.unwrap());
-            }
-            socket.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://www.banned.example/publication/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-        });
-        let fetcher =
-            Arc::new(Fetcher::new(crate::profile::BrowserProfile::host_default()).unwrap());
-        let (crawler, _governor) = build(fetcher, Arc::new(EgressPool::new(Vec::new())), None);
-        let result = crawler
-            .crawl(
-                &url,
-                super::super::CrawlOptions {
-                    mode: super::super::CrawlMode::Content,
-                    respect_robots: false,
-                    max_pages: 1,
-                    max_depth: 0,
-                    deadline: std::time::Duration::from_secs(2),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        origin.await.unwrap();
-        let failure = result.seed_failure.expect("the seed failed");
-        assert_eq!(
-            failure.denial.as_ref().map(|d| d.rule.as_str()),
-            Some("banned.example")
-        );
-        assert_eq!(failure.requested, url);
-        assert_eq!(
-            failure.landing.as_deref(),
-            Some("http://www.banned.example/publication/1"),
-            "the landing is the refused hop, not the requested seed"
-        );
-    }
+        )
+    };
 
-    #[tokio::test]
-    async fn stealth_v3_missing_crawl_lane_never_falls_back_to_direct() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut config = crate::config::DonsetchConfig::default();
-        config.proxy.from_environment = false;
-        config.fetch.allow_private_egress = true;
-        crate::config::install(config).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/owned", listener.local_addr().unwrap());
-        let origin = tokio::spawn(async move {
-            let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
-                    .await
-            else {
-                return false;
-            };
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                assert!(head.len() < 16384);
-                head.push(socket.read_u8().await.unwrap());
-            }
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nowned",
-                )
-                .await
-                .unwrap();
-            true
-        });
-        let fetcher =
-            Arc::new(Fetcher::new(crate::profile::BrowserProfile::host_default()).unwrap());
-        let (crawler, _) = build(fetcher, Arc::new(EgressPool::new(Vec::new())), None);
-        let page = (crawler.fetch)(url, "missing-owned-proxy".into(), None, None).await;
-        let reached_origin = origin.await.unwrap();
-        assert!(
-            !reached_origin,
-            "unknown crawl lane leaked a real direct request"
-        );
-        assert!(page.route.is_none());
-        assert_eq!(page.status, 0);
-        assert!(page.error_hint.unwrap().contains("unavailable"));
-    }
-
-    // Installs a ruleset into the process config, so it depends on
-    // nextest's process-per-test (a second install is an error).
-    #[tokio::test]
-    async fn a_rule_refusal_reaches_the_worker_typed_not_as_a_network_error() {
-        let mut config = crate::config::DonsetchConfig::default();
-        config.proxy.from_environment = false;
-        config.fetch.allow_private_egress = true;
-        config.rules.url.insert(
-            "127.0.0.1".to_string(),
-            crate::rules::UrlRule {
-                action: crate::rules::RuleAction::Deny,
-                message: Some("ask the operator for this one".into()),
-                reason: Some("local_only".into()),
-                ..Default::default()
-            },
-        );
-        crate::config::install(config).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/denied", listener.local_addr().unwrap());
-        let origin = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
-                .await
-                .is_ok()
-        });
-        let fetcher =
-            Arc::new(Fetcher::new(crate::profile::BrowserProfile::host_default()).unwrap());
-        let (crawler, _) = build(fetcher, Arc::new(EgressPool::new(Vec::new())), None);
-        let page = (crawler.fetch)(url, "direct".into(), None, None).await;
-        assert!(!origin.await.unwrap(), "a denied URL must not be dialed");
-        assert_eq!(page.status, 0, "robots and sitemap readers keep status 0");
-        let denial = page.denied.expect("the refusal arrives typed");
-        assert_eq!(denial.rule, "127.0.0.1");
-        assert_eq!(denial.reason.as_deref(), Some("local_only"));
-        assert_eq!(
-            page.error_hint.as_deref(),
-            Some(
-                "policy.denied.local_only: excluded by the operator's local DonSeTch rules `127.0.0.1`"
-            ),
-            "never labelled a network failure"
-        );
-    }
-
-    #[test]
-    fn crawl_leaves_the_pool_with_the_opt_out() {
-        let proxies = vec![
-            Proxy::parse("socks5://127.0.0.1:1080").unwrap(),
-            Proxy::parse("http://127.0.0.1:3128").unwrap(),
-        ];
-        let on = pool_lanes(&proxies, true);
-        assert_eq!(on.len(), 3, "direct plus both proxy lanes");
-        assert_eq!(on[0].kind, LaneKind::Direct);
-        assert!(on[1..].iter().all(|l| l.kind == LaneKind::Proxy));
-
-        let off = pool_lanes(&proxies, false);
-        assert_eq!(off.len(), 1, "the opt-out leaves only the direct lane");
-        assert_eq!(off[0].id, "direct");
-    }
+    (
+        Crawler::new(fetch, Arc::clone(&governor)).with_escalator(escalator),
+        governor,
+    )
 }

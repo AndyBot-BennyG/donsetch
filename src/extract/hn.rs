@@ -18,10 +18,6 @@ use super::{ContentKind, ExtractOptions, Extracted, inline};
 const MAX_COMMENTS: usize = 150;
 
 pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
-    if opts.selector.is_some() || opts.toc || opts.section.is_some() || opts.must_contain.is_some()
-    {
-        return None;
-    }
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?;
     if host != "news.ycombinator.com" {
@@ -118,7 +114,9 @@ fn extract_permalink(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Ext
     let max_chars = opts.max_chars.unwrap_or(16_000).max(200);
     let (slice, next) = crate::extract::paginate_public(&md, opts.offset, max_chars);
     let tokens_est = slice.len() / 4;
+    let lang_info = crate::extract::language::detect(doc);
     Some(Extracted {
+        page: None,
         markdown: slice,
         title: Some(title),
         byline: (!author.is_empty()).then(|| author.clone()),
@@ -132,7 +130,9 @@ fn extract_permalink(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Ext
         tokens_est,
         thin: total < 800,
         content_kind: ContentKind::Forum,
-        lang: "en".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.9,
         pdf_pages: None,
         images: Vec::new(),
@@ -356,7 +356,9 @@ fn extract_thread(
     let total = md.len();
     let (slice, next) = paginate(&md, opts);
     let tokens_est = slice.len() / 4;
+    let lang_info = crate::extract::language::detect(doc);
     Some(Extracted {
+        page: None,
         markdown: slice,
         title: Some(title),
         byline: (!author.is_empty()).then(|| author.clone()),
@@ -370,7 +372,9 @@ fn extract_thread(
         tokens_est,
         thin: parsed_comments.is_empty() && total < 800,
         content_kind: ContentKind::Forum,
-        lang: "en".to_string(),
+        lang: lang_info.code.clone(),
+        lang_source: lang_info.source,
+        script: Some(lang_info.script),
         quality: 0.95,
         pdf_pages: None,
         images: Vec::new(),

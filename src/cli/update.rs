@@ -9,111 +9,232 @@
 //! Flow:
 //!   1. Fetch `releases.atom`, parse the first `<entry><title>` tag.
 //!   2. Compare with the current version (semver).
-//!   3. Download the platform-correct tarball + SHA256 from
+//!   3. A major version prints what it changes and asks first; `--yes`
+//!      answers for an unattended run (`confirm_major_update`).
+//!   4. Download the platform-correct tarball + SHA256 from
 //!      `releases/download/v<tag>/donsetch-{platform}.tar.gz`.
-//!   4. Verify SHA256.
-//!   5. Extract (flate2 + tar).
-//!   6. Replace the binary in place (atomic on Unix, rename-then-
+//!   5. Verify SHA256.
+//!   6. Extract (flate2 + tar).
+//!   7. Replace the binary in place (atomic on Unix, rename-then-
 //!      write on Windows). Also replaces pdfium.dll and onnxruntime.dll on Windows.
-//!   7. Clean up temp files and old backups.
+//!   8. Clean up temp files and old backups.
 
 use std::path::Path;
 
 use crate::DISPLAY_NAME;
 use crate::cli;
+use crate::cli::download;
 use crate::fetch::client::Fetcher;
 use crate::paths;
 use crate::profile::BrowserProfile;
 
 const REPO: &str = "dondai44423/donsetch";
 
-pub async fn run(args: &[String]) {
-    crate::cli::args::Spec::new("update", "donsetch update", &[]).reject(&args[2..]);
+pub fn help() {
     cli::init();
-    cli::print_title(&format!("{DISPLAY_NAME} Update"));
+    cli::print_header(
+        &format!("{DISPLAY_NAME} Update"),
+        "self-update from GitHub Releases",
+    );
+    println!();
+    println!(
+        "  {} {}",
+        cli::dim("Usage:"),
+        cli::bold("donsetch update [--yes] [--check] [--force]")
+    );
+    println!(
+        "         {}",
+        cli::dim("aliases: donsetch -u  ·  donsetch --update")
+    );
+    println!();
+    println!("  Options");
+    cli::print_opt(
+        "--check, -c",
+        "Check whether a newer release is available without downloading",
+    );
+    cli::print_opt(
+        "--force, -f",
+        "Re-download and refresh the binary, Bladebro, and sibling runtimes in place",
+    );
+    cli::print_opt(
+        "--yes, -y",
+        "Confirm major-version upgrades in unattended scripts",
+    );
+    println!();
+    println!(
+        "  {}",
+        cli::dim(
+            "Downloads over 8 parallel range streams with automatic mirror failover, verifies\n  SHA-256 before unpacking, swaps atomically, and saves a backup for `donsetch rollback`."
+        )
+    );
+    println!();
+    cli::print_nav(&[
+        ("donsetch rollback", "revert to backup"),
+        ("donsetch version", "build identity"),
+    ]);
+}
 
+pub async fn run(args: &[String]) {
+    crate::cli::args::Spec::new(
+        "update",
+        "donsetch update [--yes] [--check] [--force]",
+        &["--yes", "-y", "--check", "-c", "--force", "-f"],
+    )
+    .reject(&args[2..]);
+    let check_only = args[2..].iter().any(|a| a == "--check" || a == "-c");
+    let force = args[2..].iter().any(|a| a == "--force" || a == "-f");
+
+    cli::init();
     let current = env!("CARGO_PKG_VERSION");
-    cli::print_kv("current", current);
+    let arch_badge = platform_asset_name().unwrap_or(std::env::consts::ARCH);
+    cli::print_header(&format!("{DISPLAY_NAME} Update"), arch_badge);
+    println!();
 
-    // ── Binary path ──────────────────────────────────────────
+    // ── Binary path (canonicalized so symlinks stay intact) ──
 
     let exe = match std::env::current_exe() {
-        Ok(p) => p,
+        Ok(p) => std::fs::canonicalize(&p).unwrap_or(p),
         Err(e) => {
-            println!("\n  {} Cannot determine binary path: {e}", cli::icon_fail());
+            cli::check_fail("binary path", &e.to_string(), "");
             std::process::exit(1);
         }
     };
 
-    // Clean up leftovers from a previous interrupted update.
-    cleanup_previous(&exe);
-
-    // One update at a time: two runs would race the shared extract
-    // workspace, the staging names and the .bak backups.
-    let _update_lock = match acquire_update_lock() {
-        Ok(f) => f,
-        Err(e) => {
-            println!("  {} {e}", cli::icon_fail());
-            std::process::exit(1);
-        }
-    };
+    cli::print_kv("installed", &cli::bold(current));
+    cli::print_kv("location", &cli::dim(&exe.display().to_string()));
 
     // ── Fetcher ──────────────────────────────────────────────
 
     let fetcher = match Fetcher::new(BrowserProfile::host_default()) {
         Ok(f) => f,
         Err(e) => {
-            println!("\n  {} Fetcher init failed: {e}", cli::icon_fail());
+            println!();
+            cli::check_fail("fetcher init", &e.to_string(), "");
             std::process::exit(1);
         }
     };
 
     // ── Latest version (atom feed : no API, no rate limits) ──
 
-    let spinner = cli::Spinner::new("checking for updates...");
-    let latest = match fetch_latest_version(&fetcher, is_prerelease(current)).await {
+    let spinner = cli::Spinner::new("Checking GitHub release feed\u{2026}");
+    let checked = match fetch_feed(&fetcher).await {
+        Ok(body) => check_feed(&body, current),
+        Err(e) => Err(e),
+    };
+    let (latest, offer) = match checked {
         Ok(v) => v,
         Err(e) => {
             spinner.stop();
-            println!("  {} Could not check for updates: {e}", cli::icon_fail());
-            println!("    Check your network connection and try again.");
+            println!();
+            cli::check_fail(
+                "release feed",
+                &e,
+                "Check your network connection or proxy configuration (`donsetch doctor`).",
+            );
             std::process::exit(1);
         }
     };
     spinner.stop();
-    cli::print_kv("latest", &latest);
-    println!();
 
-    // ── Version comparison ───────────────────────────────────
-
-    let cur_ver = semver::Version::parse(current).ok();
-    let lat_ver = semver::Version::parse(&latest).ok();
-
-    match (cur_ver, lat_ver) {
-        (Some(c), Some(l)) if c == l => {
-            println!("  Already up to date.");
-            return;
-        }
-        (Some(c), Some(l)) if c > l => {
-            println!(
-                "  {} You are ahead of the latest release ({c} > {l}).",
-                cli::icon_warn(),
+    match offer {
+        Offer::UpToDate if !force => {
+            cli::print_kv(
+                "latest",
+                &format!("{} {}", cli::green(&latest), cli::dim("(up to date)")),
             );
-            println!("  No update needed.");
+            println!();
+            cli::check_pass("up to date", &format!("running latest release v{current}"));
+            if !check_only {
+                ensure_bladebro_companion().await;
+            }
+            println!();
+            cli::print_footer();
+            cli::print_nav(&[
+                ("donsetch update --force", "reinstall current"),
+                ("donsetch status", "system overview"),
+            ]);
             return;
         }
-        _ => {} // Proceed : version is newer or unparseable.
+        Offer::Ahead if !force => {
+            cli::print_kv("latest", &latest);
+            println!();
+            cli::check_warn(
+                "ahead of release",
+                &format!("installed {current} is newer than published {latest}"),
+            );
+            println!();
+            cli::print_footer();
+            return;
+        }
+        Offer::Prerelease if !force => {
+            cli::print_kv("latest", &format!("{latest} (prerelease)"));
+            println!();
+            cli::check_warn(
+                "prerelease skipped",
+                &format!("staying on stable {current}; pass --force only to reinstall"),
+            );
+            println!();
+            cli::print_footer();
+            return;
+        }
+        _ => {}
     }
 
-    // The atom feed lists prereleases too. A stable install never
-    // moves onto one; a prerelease install (a tester) follows them.
-    if is_prerelease(&latest) && !is_prerelease(current) {
-        println!(
-            "  {} Latest published is a prerelease ({latest}); staying on {current}.",
-            cli::icon_warn()
+    let target_version = match offer {
+        Offer::Prerelease if force => current.to_string(),
+        _ => latest.clone(),
+    };
+
+    if target_version == current {
+        cli::print_kv(
+            "target",
+            &format!(
+                "{} {}",
+                cli::cyan(&target_version),
+                cli::dim("(force refresh)")
+            ),
         );
-        println!("    Install a prerelease explicitly if you want one.");
+    } else {
+        cli::print_kv(
+            "available",
+            &format!(
+                "{} {} {}",
+                cli::dim(current),
+                cli::crimson("\u{2192}"),
+                cli::green(&target_version)
+            ),
+        );
+    }
+
+    if check_only {
+        println!();
+        cli::check_warn(
+            "update available",
+            &format!("v{current} -> v{target_version} (run `donsetch update` to install)"),
+        );
+        println!();
+        cli::print_footer();
         return;
+    }
+
+    // Clean up leftovers from a previous interrupted update and take the lock
+    // now that we know we are modifying disk.
+    cleanup_previous(&exe);
+    let _update_lock = match acquire_update_lock() {
+        Ok(f) => f,
+        Err(e) => {
+            println!();
+            cli::check_fail("update lock", &e, "");
+            std::process::exit(1);
+        }
+    };
+
+    // ── Major-version guard ──────────────────────────────────
+    if is_major_jump(current, &target_version)
+        && !confirm_major_update(current, &target_version, args)
+    {
+        println!("  Update cancelled.");
+        std::process::exit(1);
     }
 
     // ── Platform asset ───────────────────────────────────────
@@ -121,141 +242,280 @@ pub async fn run(args: &[String]) {
     let asset = match platform_asset_name() {
         Some(a) => a,
         None => {
-            println!(
-                "  {} Unsupported platform: {} {}",
-                cli::icon_fail(),
-                std::env::consts::OS,
-                std::env::consts::ARCH,
+            println!();
+            cli::check_fail(
+                "platform",
+                &format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+                "Build from source: cargo install --path .",
             );
             std::process::exit(1);
         }
     };
 
-    let tag = format!("v{latest}");
+    let tag = format!("v{target_version}");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let tarball_url = format!("{base}/donsetch-{asset}.tar.gz");
     let sha256_url = format!("{base}/donsetch-{asset}.tar.gz.sha256");
-
     let asset_label = format!("donsetch-{asset}.tar.gz");
-    cli::print_kv("asset", &asset_label);
-    println!();
 
-    // ── Download tarball ─────────────────────────────────────
+    cli::print_kv("package", &asset_label);
+    cli::print_section("Pipeline");
 
-    let spinner = cli::Spinner::new(&format!("downloading {asset_label}"));
-    let tarball = match fetcher.fetch(&tarball_url).await {
-        Ok(out) if out.status == 200 => out.body,
-        Ok(out) => {
-            spinner.stop();
-            println!(
-                "  {} Download failed: HTTP {}",
-                cli::icon_fail(),
-                out.status
-            );
-            if out.status == 404 {
-                println!(
-                    "    No prebuilt binary for {} {}.",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH,
-                );
-                println!("    Build from source: cargo install --path .");
-            }
-            std::process::exit(1);
-        }
-        Err(e) => {
-            spinner.stop();
-            println!("  {} Download failed: {e}", cli::icon_fail());
-            std::process::exit(1);
-        }
-    };
-    spinner.stop();
-    let mb = tarball.len() / 1_000_000;
-    let kb = tarball.len() / 1_000;
-    if mb > 0 {
-        println!("  {} downloaded ({mb}MB)", cli::icon_pass());
-    } else {
-        println!("  {} downloaded ({kb}KB)", cli::icon_pass());
-    }
+    // ── 1. Checksum manifest first ───────────────────────────
 
-    // ── Download + verify SHA256 ─────────────────────────────
-
+    let sha_spin = cli::Spinner::new("Fetching SHA-256 manifest\u{2026}");
     let sha256_text = match fetcher.fetch(&sha256_url).await {
         Ok(out) if out.status == 200 => String::from_utf8_lossy(&out.body).to_string(),
         Ok(out) => {
-            println!(
-                "  {} Could not download SHA256: HTTP {}",
-                cli::icon_fail(),
-                out.status,
-            );
+            sha_spin.stop();
+            cli::check_fail("checksum manifest", &format!("HTTP {}", out.status), "");
             std::process::exit(1);
         }
         Err(e) => {
-            println!("  {} Could not download SHA256: {e}", cli::icon_fail());
+            sha_spin.stop();
+            cli::check_fail("checksum manifest", &e.to_string(), "");
             std::process::exit(1);
         }
     };
+    sha_spin.stop();
+    let expected = sha256_text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let short_expected = if expected.len() >= 16 {
+        format!("{}…{}", &expected[..8], &expected[expected.len() - 8..])
+    } else {
+        expected.clone()
+    };
+    cli::check_pass("checksum manifest", &format!("sha256 · {short_expected}"));
 
-    let expected = sha256_text.split_whitespace().next().unwrap_or("");
-    let actual = sha256_hex(&tarball);
+    // ── 2. Download tarball (8-lane parallel ConduitBar) ─────
 
-    if expected.is_empty() || expected != actual {
-        println!("  {} SHA256 mismatch", cli::icon_fail());
-        if !expected.is_empty() {
-            println!("    expected: {expected}");
-            println!("    actual:   {actual}");
+    let sources = vec![
+        download::Source::Url {
+            label: "GitHub release".into(),
+            url: tarball_url.clone(),
+        },
+        download::Source::GithubAsset {
+            repo: REPO.into(),
+            tag: tag.clone(),
+            name: asset_label.clone(),
+        },
+    ];
+    let routes = download::configured_routes();
+    let switched = std::cell::Cell::new(false);
+    let bar = std::cell::RefCell::new(cli::ConduitBar::new(&format!(
+        "downloading {asset_label}\u{2026}"
+    )));
+    let mut tarball = match download::download(
+        &sources,
+        &routes,
+        &download::Policy::standard(),
+        |p| bar.borrow_mut().update(&p),
+        |n| {
+            switched.set(true);
+            bar.borrow_mut().warn(n);
+        },
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            bar.borrow_mut().finish();
+            let hint = if e.contains("HTTP 404") {
+                format!(
+                    "No prebuilt binary for {} {}. Build from source: cargo install --path .",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )
+            } else {
+                String::new()
+            };
+            cli::check_fail("download", &e, &hint);
+            std::process::exit(1);
         }
+    };
+    let mut dl_elapsed = bar.borrow_mut().finish();
+
+    // Bytes spliced from two routes that disagree with the checksum are retried
+    // in one uninterrupted pass from the primary source.
+    if switched.get() && !expected.is_empty() && sha256_hex(&tarball) != expected {
+        cli::check_warn(
+            "route splice mismatch",
+            "re-downloading in a single pass from primary source",
+        );
+        let patient = download::Policy {
+            min_per_window: 0,
+            ..download::Policy::standard()
+        };
+        let retry_bar = std::cell::RefCell::new(cli::ConduitBar::new(&format!(
+            "re-downloading {asset_label}\u{2026}"
+        )));
+        tarball = match download::download(
+            &sources[..1],
+            &routes[..1],
+            &patient,
+            |p| retry_bar.borrow_mut().update(&p),
+            |n| retry_bar.borrow_mut().warn(n),
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                retry_bar.borrow_mut().finish();
+                cli::check_fail("download", &e, "");
+                std::process::exit(1);
+            }
+        };
+        dl_elapsed = retry_bar.borrow_mut().finish();
+    }
+
+    let dl_secs = dl_elapsed.as_secs_f64().max(0.001);
+    let rate_str = cli::format_bytes((tarball.len() as f64 / dl_secs) as u64);
+    cli::check_pass(
+        "downloaded",
+        &format!(
+            "{} in {:.1}s ({rate_str}/s)",
+            cli::format_bytes(tarball.len() as u64),
+            dl_secs
+        ),
+    );
+
+    // ── 3. Verify SHA-256 ────────────────────────────────────
+
+    let actual = sha256_hex(&tarball);
+    if expected.is_empty() || expected != actual {
+        let detail = if expected.is_empty() {
+            "empty published digest".to_string()
+        } else {
+            format!("expected {expected}, got {actual}")
+        };
+        cli::check_fail("integrity check", "SHA-256 mismatch", &detail);
         std::process::exit(1);
     }
-    println!("  {} SHA256 verified", cli::icon_pass());
+    cli::check_pass("integrity verified", "SHA-256 digest matches release");
 
-    // ── Extract ──────────────────────────────────────────────
+    // ── 4. Extract archive ───────────────────────────────────
 
     let temp_dir = paths::cache_dir().join("update-tmp");
     if let Err(e) = prepare_temp_dir(&temp_dir) {
-        println!("  {} {}", cli::icon_fail(), e);
-        println!("    Check that the cache directory is writable.");
+        cli::check_fail(
+            "workspace",
+            &e,
+            "Check that the DonSeTch cache directory is writable.",
+        );
         std::process::exit(1);
     }
 
+    let ex_spin = cli::Spinner::new("Extracting runtime payload\u{2026}");
     let files = match extract_tarball(&tarball, &temp_dir) {
         Ok(f) => f,
         Err(e) => {
-            println!("  {} Extraction failed: {e}", cli::icon_fail());
+            ex_spin.stop();
+            cli::check_fail("extract", &e, "");
             let _ = std::fs::remove_dir_all(&temp_dir);
             std::process::exit(1);
         }
     };
-    for f in &files {
-        println!("  {} extracted {f}", cli::icon_pass());
-    }
+    ex_spin.stop();
+    cli::check_pass(
+        "extracted",
+        &format!(
+            "{} ({} file{})",
+            files.join(", "),
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ),
+    );
 
-    // ── Replace binary ───────────────────────────────────────
+    // ── 5. Atomic binary + runtime replacement ───────────────
 
     match replace_binary(&exe, &temp_dir) {
-        Ok(()) => println!("  {} updated in place", cli::icon_pass()),
+        Ok(()) => {
+            sync_npm_version_stamp(&exe, &target_version);
+            clear_macos_quarantine(&exe);
+            cli::check_pass(
+                "installed in place",
+                "backup saved (`donsetch rollback` ready)",
+            );
+            let bundled_bladebro = files.iter().any(|f| {
+                let name = Path::new(f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(f);
+                name == "bladebro" || name == "bladebro.exe"
+            });
+            if bundled_bladebro {
+                cli::check_pass(
+                    "bladebro tier 2",
+                    "bundled native binary installed beside donsetch",
+                );
+            } else {
+                ensure_bladebro_companion().await;
+            }
+        }
         Err(e) => {
-            println!("  {} Binary replacement failed: {e}", cli::icon_fail());
-            if e.contains("Permission")
+            let hint = if e.contains("Permission")
                 || e.contains("denied")
                 || e.contains("access")
                 || e.contains("read-only")
             {
-                println!("    {}", permission_advice(&exe));
-            }
+                permission_advice(&exe)
+            } else {
+                String::new()
+            };
+            cli::check_fail("replace binary", &e, &hint);
             let _ = std::fs::remove_dir_all(&temp_dir);
             std::process::exit(1);
         }
     }
 
-    // ── Clean up ─────────────────────────────────────────────
+    // ── Clean up & summary ───────────────────────────────────
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     println!();
     cli::print_footer();
-    println!("  Updated {current} -> {latest}");
+    println!(
+        "  {} Updated {current} -> {target_version}",
+        cli::icon_pass()
+    );
+    println!(
+        "  {}",
+        cli::dim(
+            "Restart any running `donsetch mcp` server so active agent sessions pick up the new binary."
+        )
+    );
 }
 
 // ── Helpers ───────────────────────────────────────────────────
+
+/// Ensure the native Bladebro companion is installed after an update (or on an
+/// up-to-date `donsetch update` following a v5.6.x → v5.7.0 jump whose older
+/// updater skipped the bundled sibling). Non-fatal when offline.
+async fn ensure_bladebro_companion() {
+    if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
+        return;
+    }
+    if crate::fetch::browser::find_installed_binary().is_some() {
+        return;
+    }
+    match crate::fetch::browser::install::install_native(false, true).await {
+        Ok(crate::fetch::browser::install::InstallOutcome::Installed { path, tag, .. }) => {
+            cli::check_pass(
+                "bladebro tier 2",
+                &format!("installed native {tag} -> {}", path.display()),
+            );
+        }
+        Ok(crate::fetch::browser::install::InstallOutcome::AlreadyInstalled { .. }) => {}
+        Err(e) => {
+            cli::check_warn(
+                "bladebro tier 2",
+                &format!("could not auto-install ({e}); run `donsetch browser install` to retry"),
+            );
+        }
+    }
+}
 
 /// Map (OS, ARCH) to the release asset name suffix.
 fn platform_asset_name() -> Option<&'static str> {
@@ -288,20 +548,11 @@ fn permission_advice(exe: &Path) -> String {
     return "Check write permissions on the binary's directory".to_string();
 }
 
-/// Fetch the releases.atom feed and parse the release an install
-/// moves to: the newest entry, or for a stable install
-/// (`follow_prereleases` false) the newest that is not a prerelease.
+/// Fetch the releases.atom feed body, for [`check_feed`].
 ///
 /// The atom feed is a regular GitHub web page (not an API call),
 /// so it is NOT subject to the 60-req/hour API rate limit.
-///
-/// Uses the `<id>` tag (not `<title>`) because release titles can
-/// contain extra text (e.g. "v1.0.0 : Stable Release") that breaks
-/// semver parsing. The `<id>` tag always ends with `/v<version>`.
-async fn fetch_latest_version(
-    fetcher: &Fetcher,
-    follow_prereleases: bool,
-) -> Result<String, String> {
+pub(crate) async fn fetch_feed(fetcher: &Fetcher) -> Result<String, String> {
     let url = format!("https://github.com/{REPO}/releases.atom");
     let out = fetcher.fetch(&url).await.map_err(|e| e.to_string())?;
 
@@ -309,7 +560,103 @@ async fn fetch_latest_version(
         return Err(format!("HTTP {} from releases feed", out.status));
     }
 
-    latest_in_feed(&String::from_utf8_lossy(&out.body), follow_prereleases)
+    Ok(String::from_utf8_lossy(&out.body).into_owned())
+}
+
+/// Does `latest` cross a major-version boundary above `current`?
+fn is_major_jump(current: &str, latest: &str) -> bool {
+    let (Ok(current), Ok(latest)) = (
+        semver::Version::parse(current),
+        semver::Version::parse(latest),
+    ) else {
+        return false;
+    };
+    latest.major > current.major
+}
+
+/// The warning a major update must pass before it installs.
+///
+/// Interactive installs answer a y/N prompt; a non-interactive one must
+/// pass `--yes`, so a script cannot cross a major version by accident.
+fn confirm_major_update(current: &str, latest: &str, args: &[String]) -> bool {
+    use std::io::{IsTerminal, Write};
+
+    println!();
+    println!("  {} MAJOR UPDATE: {current} -> {latest}", cli::icon_warn());
+    if current.starts_with("4.") && latest.starts_with("5.") {
+        println!("  v5 replaces the v4 fetch architecture; this is not a patch:");
+        println!("    - the fetch path becomes one binary with V8 in-process: no browser,");
+        println!("      no rendering, no tiers. Identity and state are carried and measured;");
+        println!("    - `donsetch login` and the session vault are gone. A login wall is");
+        println!("      reported, never crossed. Authenticated browsing belongs to a browser");
+        println!("      driver (bladebro), not to this fetcher;");
+        println!("    - hard sites will answer differently: some v4 fetches become content,");
+        println!("      some v4 workarounds become declared walls with evidence;");
+        println!("    - v4 state is left in place and ignored by the new engine.");
+    } else {
+        println!("  A major version changes what the fetch path guarantees and can retire");
+        println!("  commands you use. Read the release notes before installing.");
+    }
+    println!();
+    if args.iter().skip(2).any(|a| a == "--yes" || a == "-y") {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        println!("  Not a terminal: re-run with --yes to install this major update.");
+        return false;
+    }
+    print!("  Continue? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// What `donsetch update` does for an install offered a release by
+/// [`check_feed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offer {
+    /// The offered release is the installed version: nothing to do.
+    UpToDate,
+    /// The installed version is newer than the offered release:
+    /// nothing to do.
+    Ahead,
+    /// The offered release is a prerelease, newer than the install
+    /// when both are semver, and the install is stable: `update` stays
+    /// put. From [`check_feed`] this happens only when every entry in
+    /// the feed is a prerelease.
+    Prerelease,
+    /// `update` installs the offered release. Also the verdict when
+    /// either version is not semver, outside the `Prerelease` case.
+    Newer,
+}
+
+/// The release a releases.atom `body` offers an install at `current`,
+/// and what `update` does about it. A prerelease install is offered
+/// the newest entry, a stable one the newest stable entry, or the
+/// newest entry when the feed holds only prereleases (see
+/// [`latest_in_feed`]). `update`, `version` and `status` all decide
+/// here.
+pub(crate) fn check_feed(body: &str, current: &str) -> Result<(String, Offer), String> {
+    let latest = latest_in_feed(body, is_prerelease(current))?;
+    let offer = offer(current, &latest);
+    Ok((latest, offer))
+}
+
+/// What `update` does for an install at `current` offered `latest`.
+fn offer(current: &str, latest: &str) -> Offer {
+    let cur = semver::Version::parse(current).ok();
+    let lat = semver::Version::parse(latest).ok();
+    match (cur, lat) {
+        (Some(c), Some(l)) if c == l => Offer::UpToDate,
+        (Some(c), Some(l)) if c > l => Offer::Ahead,
+        // The atom feed lists prereleases too. A stable install never
+        // moves onto one; a prerelease install (a tester) follows them.
+        _ if is_prerelease(latest) && !is_prerelease(current) => Offer::Prerelease,
+        _ => Offer::Newer,
+    }
 }
 
 /// The version a releases.atom body offers an install: its first
@@ -317,7 +664,11 @@ async fn fetch_latest_version(
 /// `follow_prereleases`. A feed holding nothing but prereleases
 /// yields the newest of them, so the caller can name what it is not
 /// moving to.
-fn latest_in_feed(body: &str, follow_prereleases: bool) -> Result<String, String> {
+///
+/// Uses the `<id>` tag (not `<title>`) because release titles can
+/// contain extra text (e.g. "v1.0.0 : Stable Release") that breaks
+/// semver parsing. The `<id>` tag always ends with `/v<version>`.
+pub(crate) fn latest_in_feed(body: &str, follow_prereleases: bool) -> Result<String, String> {
     let mut newest: Option<String> = None;
     // Everything before the first <entry> is the feed's own header,
     // which has an <id> of its own.
@@ -357,7 +708,7 @@ fn is_prerelease(version: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(data);
     hash.iter().map(|b| format!("{b:02x}")).collect()
@@ -452,13 +803,56 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<Vec<String>, String> {
     for entry in archive.entries().map_err(|e| format!("entries: {e}"))? {
         let mut entry = entry.map_err(|e| format!("entry: {e}"))?;
         let path = entry.path().unwrap_or_default().display().to_string();
-        entry
+        let unpacked = entry
             .unpack_in(dest)
             .map_err(|e| format!("unpack {path}: {e}"))?;
+        if !unpacked {
+            return Err(format!("refusing unsafe archive path: {path}"));
+        }
         files.push(path);
     }
 
     Ok(files)
+}
+
+/// Keep npm's `<binary>.version` stamp in step when `donsetch update` or
+/// `donsetch rollback` swaps a binary inside an npm-managed directory.
+pub(crate) fn sync_npm_version_stamp(exe: &Path, version: &str) {
+    if version.trim().is_empty() {
+        return;
+    }
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let stamp = exe.with_file_name(format!("{name}.version"));
+    if !stamp.exists() {
+        return;
+    }
+    let tmp = exe.with_file_name(format!(".{name}.version.tmp"));
+    if std::fs::write(&tmp, format!("{version}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &stamp);
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Best-effort removal of `com.apple.quarantine` on macOS so Gatekeeper never
+/// terminates a freshly unpacked binary or `.dylib` with SIGKILL.
+pub(crate) fn clear_macos_quarantine(exe: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dir) = exe.parent() {
+            let _ = std::process::Command::new("xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = exe;
+    }
 }
 
 /// Replace the running binary with the extracted one.
@@ -532,6 +926,17 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 }
                 let _ = std::fs::remove_file(&lib_tmp);
                 return Err(format!("{name}: copy: {e}"));
+            }
+            if *name == "bladebro"
+                && let Err(e) =
+                    std::fs::set_permissions(&lib_tmp, std::fs::Permissions::from_mode(0o755))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                for staged in &staged_libs {
+                    let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
+                }
+                let _ = std::fs::remove_file(&lib_tmp);
+                return Err(format!("{name}: chmod: {e}"));
             }
             staged_libs.push(name);
         }
@@ -672,21 +1077,29 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Runtime libraries a release tarball may ship beside the binary
-/// and the updater must carry across upgrades: Linux
-/// `libonnxruntime.so`, macOS `libonnxruntime.dylib` since #316
-/// (both dlopen'd from the exe dir by onnx.rs), Windows
-/// `pdfium.dll` and `onnxruntime.dll`. A tarball without one simply
-/// stages nothing. Rollback restores the same list so a rolled-back
-/// binary never keeps a newer sibling runtime.
+/// Runtime libraries and companion binaries a release tarball may ship beside
+/// the binary and the updater must carry across upgrades: native `bladebro`
+/// (tier-2 browser companion on every platform), Linux `libonnxruntime.so`,
+/// macOS `libonnxruntime.dylib` since #316 (both dlopen'd from the exe dir by
+/// onnx.rs), and Windows PDFium, ONNX, and the app-local Visual C++ runtimes.
+/// A tarball without one simply stages nothing. Rollback restores the same
+/// list so a rolled-back binary never keeps a mismatched sibling.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.so"];
+pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.so", "bladebro"];
 
 #[cfg(all(unix, target_os = "macos"))]
-pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.dylib"];
+pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.dylib", "bladebro"];
 
 #[cfg(windows)]
-pub(crate) const SIBLING_LIBS: &[&str] = &["pdfium.dll", "onnxruntime.dll"];
+pub(crate) const SIBLING_LIBS: &[&str] = &[
+    "pdfium.dll",
+    "onnxruntime.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "bladebro.exe",
+];
 
 fn sibling_tmp(exe_dir: &Path, name: &str) -> std::path::PathBuf {
     exe_dir.join(format!(".{name}.update.tmp"))
@@ -780,6 +1193,11 @@ pub(crate) fn swap_sibling_lib(exe_dir: &Path, name: &str) -> Result<(), String>
         let _ = std::fs::remove_file(&stash);
         return Err(format!("{name}: restore backup: {e}"));
     }
+    #[cfg(unix)]
+    if name == "bladebro" {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755));
+    }
     if have_cur && let Err(e) = std::fs::rename(&stash, &bak) {
         let _ = std::fs::remove_file(&stash);
         return Err(format!("{name}: keep roll-forward: {e}"));
@@ -807,7 +1225,7 @@ fn cleanup_previous(exe: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -893,6 +1311,14 @@ mod tests {
                 assert!(
                     mode & 0o111 != 0,
                     "binary lost its executable bit: {mode:o}"
+                );
+                let bb_mode = std::fs::metadata(exe_dir.join("bladebro"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert!(
+                    bb_mode & 0o111 != 0,
+                    "bladebro lost its executable bit: {bb_mode:o}"
                 );
             }
         }
@@ -1243,7 +1669,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn feed(tags: &[&str]) -> String {
+    /// A releases.atom body listing `tags` in feed order.
+    pub(crate) fn feed(tags: &[&str]) -> String {
         let entries: String = tags
             .iter()
             .map(|t| {
@@ -1283,6 +1710,56 @@ mod tests {
     fn a_feed_of_only_prereleases_names_the_newest_one() {
         let body = feed(&["v5.0.0-beta.2", "v5.0.0-beta.1"]);
         assert_eq!(latest_in_feed(&body, false).as_deref(), Ok("5.0.0-beta.2"));
+    }
+
+    // `update`, `version` and `status` all take their verdict from
+    // check_feed, so these are what each of the three reports.
+    #[test]
+    fn a_stable_install_is_offered_the_newest_stable_release() {
+        let body = feed(&["v5.1.0-beta.1", "v5.0.0", "v4.10.5"]);
+        assert_eq!(
+            check_feed(&body, "5.0.0"),
+            Ok(("5.0.0".to_string(), Offer::UpToDate))
+        );
+        assert_eq!(
+            check_feed(&body, "4.10.5"),
+            Ok(("5.0.0".to_string(), Offer::Newer))
+        );
+        let body = feed(&["v5.1.0-beta.1", "v5.0.1", "v5.0.0"]);
+        assert_eq!(
+            check_feed(&body, "5.0.0"),
+            Ok(("5.0.1".to_string(), Offer::Newer))
+        );
+        // Nothing stable listed: the newest prerelease is named, and
+        // the install stays put.
+        let body = feed(&["v5.1.0-beta.2", "v5.1.0-beta.1"]);
+        assert_eq!(
+            check_feed(&body, "5.0.0"),
+            Ok(("5.1.0-beta.2".to_string(), Offer::Prerelease))
+        );
+    }
+
+    #[test]
+    fn a_prerelease_install_is_offered_the_newest_entry() {
+        let body = feed(&["v5.1.0-beta.1", "v5.0.0", "v4.10.5"]);
+        assert_eq!(
+            check_feed(&body, "5.0.0-beta.1"),
+            Ok(("5.1.0-beta.1".to_string(), Offer::Newer))
+        );
+        assert_eq!(
+            check_feed(&body, "5.1.0-beta.1"),
+            Ok(("5.1.0-beta.1".to_string(), Offer::UpToDate))
+        );
+        assert_eq!(
+            check_feed(&body, "5.2.0-beta.1"),
+            Ok(("5.1.0-beta.1".to_string(), Offer::Ahead))
+        );
+    }
+
+    #[test]
+    fn a_version_that_is_not_semver_is_offered_the_release() {
+        assert_eq!(offer("dev", "5.0.0"), Offer::Newer);
+        assert_eq!(offer("5.0.0", "nightly"), Offer::Newer);
     }
 
     #[test]
@@ -1412,5 +1889,46 @@ mod tests {
         assert!(note.contains("cannot be locked"), "{note}");
         assert!(note.contains(&cause.to_string()), "{note}");
         assert!(note.ends_with(';'), "{note}");
+    }
+
+    #[test]
+    fn sync_npm_version_stamp_updates_only_existing_stamps() {
+        let dir = scratch("npm-stamp-sync");
+        let exe = dir.join(bin_name());
+        std::fs::write(&exe, "bin").unwrap();
+        let stamp = dir.join(format!("{}.version", bin_name()));
+
+        // Standalone installs without a `.version` file do not sprout one.
+        sync_npm_version_stamp(&exe, "5.5.5");
+        assert!(!stamp.exists());
+
+        // npm-managed installs update their stamp atomically.
+        std::fs::write(&stamp, "5.5.4\n").unwrap();
+        sync_npm_version_stamp(&exe, "5.5.5");
+        assert_eq!(read(&stamp).trim(), "5.5.5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod major_guard_tests {
+    use super::{confirm_major_update, is_major_jump};
+
+    #[test]
+    fn a_major_jump_is_only_a_major_jump() {
+        assert!(is_major_jump("4.9.0", "5.0.0"));
+        assert!(is_major_jump("5.0.0", "6.0.0"));
+        assert!(!is_major_jump("5.0.0", "5.1.0"));
+        assert!(!is_major_jump("5.1.0", "5.0.0"));
+        assert!(!is_major_jump("not-semver", "5.0.0"));
+    }
+
+    #[test]
+    fn a_major_update_needs_yes_when_nobody_is_watching() {
+        let args: Vec<String> = ["donsetch", "update", "--yes"].map(String::from).to_vec();
+        assert!(confirm_major_update("4.9.0", "5.0.0", &args));
+        let no_args: Vec<String> = ["donsetch", "update"].map(String::from).to_vec();
+        // Unit tests run without a terminal: the prompt is refused.
+        assert!(!confirm_major_update("4.9.0", "5.0.0", &no_args));
     }
 }

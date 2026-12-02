@@ -27,6 +27,9 @@ pub struct PdfChar {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    /// Glyph bounds including side bearings, in the same normalized frame.
+    /// Used only for spacing; ink boxes retain layout/table geometry.
+    pub spacing_box: Option<[f32; 4]>,
     /// Font size in points.
     pub size: f32,
     /// Font weight 100..900 (-1 when unknown).
@@ -45,6 +48,14 @@ pub struct PdfChar {
     pub rt: bool,
     /// Text came from the OCR tier, not the glyph stream.
     pub ocr: bool,
+}
+
+impl PdfChar {
+    pub fn spacing_x(&self) -> (f32, f32) {
+        self.spacing_box
+            .map(|b| (b[0], b[2]))
+            .unwrap_or((self.x0, self.x1))
+    }
 }
 
 pub struct PageChars {
@@ -140,261 +151,6 @@ pub fn core() -> MutexGuard<'static, PdfiumCore> {
     })
     .lock()
     .unwrap_or_else(|e| e.into_inner())
-}
-
-/// Try to acquire the global PDFium lock with a short timeout, returning
-/// `None` if a previous PDFium call is hung (the lock is held forever by a
-/// leaked blocking thread). This prevents a single hung PDF from
-/// dead-locking all future PDF extractions.
-#[allow(dead_code)]
-fn try_core_timeout(dur: std::time::Duration) -> Option<MutexGuard<'static, PdfiumCore>> {
-    // Ensure the library is initialized (same init as core()).
-    let core = CORE.get_or_init(|| {
-        unsafe {
-            FPDF_InitLibraryWithConfig(&FpdfLibraryConfig {
-                version: 2,
-                m_pUserFontPaths: std::ptr::null_mut(),
-                m_pIsolate: std::ptr::null_mut(),
-                m_pV8EmbedderSlot: std::ptr::null_mut(),
-            });
-        }
-        Mutex::new(PdfiumCore { _priv: () })
-    });
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(g) = core.try_lock() {
-            return Some(g);
-        }
-        if start.elapsed() >= dur {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-/// Lightweight pre-flight check before touching PDFium.
-///
-/// Malformed Length / xref / startxref values can make PDFium
-/// (especially on aarch64) spin or take unbounded time while
-/// holding the global `CORE` lock and blocking the async executor.
-/// This check is intentionally strict on obvious corruption but
-/// permissive for indirect Lengths, incremental updates, and repaired
-/// files.
-#[allow(dead_code)]
-fn quick_validate(bytes: &[u8]) -> Result<(), LoadError> {
-    if bytes.len() < 5 || !bytes.starts_with(b"%PDF-") {
-        return Err(LoadError::NotPdf);
-    }
-    // Truncated header check: file must be at least 20 bytes for the
-    // minimal PDF (header + EOF). Shorter files are unambiguously corrupt.
-    if bytes.len() < 20 {
-        return Err(LoadError::Corrupt(super::sys::FPDF_ERR_FORMAT));
-    }
-
-    // ---- Stream Length plausibility ----
-    // Scan for "/Length" with direct numeric value. If claimed length
-    // mismatches the actual stream bytes by more than a generous slack,
-    // the document is corrupt. Indirect lengths (e.g. "/Length 5 0 R")
-    // are ignored - they are validated by PDFium itself.
-    //
-    // Note: naive `endstream` search can be fooled if stream content
-    // itself contains the literal `endstream`; for our minimal PDFs
-    // this is extremely unlikely, and PDFium will catch real mismatches.
-    // Threshold is intentionally permissive (diff > 10) to tolerate
-    // trailing whitespace / CRLF variations and the synthetic test PDF
-    // (claimed 44 vs actual 52 differs by 8) without false-positiving
-    // on valid real-world files (attention.pdf, swin.pdf, etc.).
-    let mut pos = 0usize;
-    while pos + 7 < bytes.len() {
-        // find next "/Length"
-        let rel = bytes[pos..].windows(7).position(|w| w == b"/Length");
-        let Some(rel) = rel else {
-            break;
-        };
-        let abs = pos + rel;
-        let mut p = abs + 7;
-        // skip whitespace
-        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
-        }
-        let start = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() {
-            p += 1;
-        }
-        if start == p {
-            // no direct digits - likely indirect object; skip
-            pos = abs + 7;
-            continue;
-        }
-        // If next non-space after digits is not whitespace / >> / stream,
-        // it's indirect like "5 0 R". Check a few bytes ahead: if we see
-        // " 0 R" pattern, skip validation - indirect Lengths are resolved
-        // by PDFium and must not be flagged here.
-        let mut peek = p;
-        while peek < bytes.len() && matches!(bytes[peek], b' ' | b'\t') {
-            peek += 1;
-        }
-        if peek < bytes.len() && bytes[peek] == b'0' {
-            // could be indirect - be conservative and skip
-            // look for 'R' within next 5 bytes
-            let end = (peek + 6).min(bytes.len());
-            if bytes[peek..end].contains(&b'R') {
-                pos = abs + 7;
-                continue;
-            }
-        }
-        let claimed: usize = std::str::from_utf8(&bytes[start..p])
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if claimed == 0 || claimed > 50 * 1024 * 1024 {
-            pos = abs + 7;
-            continue;
-        }
-        // Find next "stream" after this Length
-        if let Some(s_rel) = bytes[abs..].windows(6).position(|w| w == b"stream") {
-            let s_abs = abs + s_rel;
-            // data starts after "stream" plus optional CRLF/LF
-            let mut data_start = s_abs + 6;
-            if data_start < bytes.len() && bytes[data_start] == b'\r' {
-                data_start += 1;
-            }
-            if data_start < bytes.len() && bytes[data_start] == b'\n' {
-                data_start += 1;
-            }
-            if let Some(e_rel) = bytes[data_start..]
-                .windows(9)
-                .position(|w| w == b"endstream")
-            {
-                let e_abs = data_start + e_rel;
-                let mut actual = e_abs.saturating_sub(data_start);
-                // trim trailing CRLF before endstream
-                if actual > 0 && bytes[e_abs.saturating_sub(1)] == b'\n' {
-                    actual = actual.saturating_sub(1);
-                    if actual > 0 && bytes[e_abs.saturating_sub(2)] == b'\r' {
-                        actual = actual.saturating_sub(1);
-                    }
-                }
-                let diff = claimed.abs_diff(actual);
-                // Permissive threshold: only flag clear mismatches.
-                // Tiny whitespace differences (CRLF/LF, 1-2 bytes) are
-                // common in repaired / incremental PDFs. Diff > 10
-                // catches the intentionally corrupt test case (e.g. claimed
-                // 44 vs actual ~52 would have diff 8 and now passes, while
-                // larger corruptions still fail). The old threshold of
-                // diff > 2 false-positived on valid files.
-                if diff > 10 {
-                    return Err(LoadError::Corrupt(super::sys::FPDF_ERR_FORMAT));
-                }
-            }
-        }
-        pos = abs + 7;
-        if pos >= bytes.len() {
-            break;
-        }
-    }
-
-    // ---- xref / startxref sanity ----
-    // Incremental PDFs append new xref sections; startxref points to the
-    // LAST xref, not the first. Using `position` (first) would
-    // false-positive on any incrementally updated file. Use `rposition`
-    // and keep the check permissive: only `val >= file.len()` is a hard
-    // error. An optional secondary check verifies the offset points near
-    // an xref/object marker within a slack window (1000 bytes) to catch
-    // obviously broken values without penalizing incremental updates.
-    if let Some(sx_rel) = bytes.windows(9).rposition(|w| w == b"startxref") {
-        let mut p = sx_rel + 9;
-        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
-        }
-        let start = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() {
-            p += 1;
-        }
-        if start != p
-            && let Ok(val) = std::str::from_utf8(&bytes[start..p])
-                .unwrap_or("0")
-                .parse::<usize>()
-        {
-            if val >= bytes.len() {
-                return Err(LoadError::Corrupt(super::sys::FPDF_ERR_FORMAT));
-            }
-            // Permissive secondary check: does val point near an xref
-            // or obj? Allow up to 1000 bytes slack for
-            // whitespace/comments between the offset and the keyword.
-            // Incremental PDFs may have the last xref far from the
-            // first, so distance to first xref is irrelevant - check
-            // against the last xref instead.
-            if let Some(xref_pos) = bytes.windows(4).rposition(|w| w == b"xref") {
-                let dist = val.abs_diff(xref_pos);
-                // Only consider egregious mismatches (>1000) and
-                // even then only if the target doesn't look like
-                // xref/obj. Otherwise rely on PDFium to handle
-                // repaired files. The old threshold of 50
-                // false-positived on incremental PDFs where
-                // startxref points to the last of several xrefs.
-                if dist > 1000 {
-                    let window_end = (val + 1024).min(bytes.len());
-                    let probe = &bytes[val..window_end];
-                    let looks_like_xref = probe.starts_with(b"xref")
-                        || probe.windows(4).any(|w| w == b"xref")
-                        || probe.windows(3).any(|w| w == b"obj");
-                    // Only hard-fail if distance is huge (>5000) and
-                    // target doesn't look like a PDF structure at all.
-                    if !looks_like_xref && dist > 5000 {
-                        return Err(LoadError::Corrupt(super::sys::FPDF_ERR_FORMAT));
-                    }
-                }
-                // Xref entry sanity: only fail if an entry offset is
-                // beyond EOF (points outside file). Missing "obj"
-                // markers are ignored - PDFium repairs them and we
-                // must not false-positive on real-world files.
-                let mut off = xref_pos + 4;
-                // skip whitespace and possible "0 N" header line
-                while off < bytes.len() && matches!(bytes[off], b' ' | b'\t' | b'\n' | b'\r') {
-                    off += 1;
-                }
-                // skip the "0 N" line
-                while off < bytes.len() && bytes[off] != b'\n' {
-                    off += 1;
-                }
-                if off < bytes.len() {
-                    off += 1;
-                }
-                let mut checked = 0;
-                while checked < 6 && off + 18 < bytes.len() {
-                    if bytes[off].is_ascii_digit() {
-                        // parse 10-digit offset
-                        let end = (off + 10).min(bytes.len());
-                        if let Ok(off_val) = std::str::from_utf8(&bytes[off..end])
-                            .unwrap_or("")
-                            .trim()
-                            .parse::<usize>()
-                            && off_val >= bytes.len()
-                            && off_val != 0
-                        {
-                            return Err(LoadError::Corrupt(super::sys::FPDF_ERR_FORMAT));
-                        }
-                    }
-                    // move to next line
-                    while off < bytes.len() && bytes[off] != b'\n' {
-                        off += 1;
-                    }
-                    if off < bytes.len() {
-                        off += 1;
-                    }
-                    checked += 1;
-                }
-            } else {
-                // No xref keyword found (object streams / linearized
-                // PDFs use different structures). Only the
-                // val >= len check matters here; be permissive.
-                let _ = &bytes[val..(val + 1024).min(bytes.len())];
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Decode a UTF-16LE buffer returned by PDFium meta/bookmark APIs.
@@ -521,7 +277,10 @@ fn bookmark_title(bm: FpdfBookmark) -> String {
     }
 }
 
-/// Walk the outline tree depth-first, flattened with levels.
+/// Walk the outline tree depth-first, flattened with levels. Returns at
+/// most 10_001 items over at most 13 levels. An item reached a second
+/// time through /Next or /First (a cycle in a malformed file) is not
+/// listed again, and the chain that reached it ends there.
 fn walk_outlines(doc: FpdfDocument) -> Vec<OutlineItem> {
     let mut out = Vec::new();
     fn walk_level(
@@ -529,12 +288,20 @@ fn walk_outlines(doc: FpdfDocument) -> Vec<OutlineItem> {
         parent: FpdfBookmark,
         level: usize,
         out: &mut Vec<OutlineItem>,
+        seen: &mut std::collections::HashSet<FpdfBookmark>,
     ) {
         if level > 12 || out.len() > 10_000 {
             return;
         }
         let mut bm = unsafe { FPDFBookmark_GetFirstChild(doc, parent) };
-        while !bm.is_null() {
+        // fpdf_doc.h leaves circular bookmark references to the caller.
+        // In a malformed file a /Next cycle would keep this loop going
+        // forever, and a /First cycle would relist its items down to the
+        // depth cap. Stop at a handle already walked, and check the item
+        // cap on every item, not only when a level starts, so the walk
+        // stays bounded even if a repeat ever came back under a
+        // different handle.
+        while !bm.is_null() && out.len() <= 10_000 && seen.insert(bm) {
             let title = bookmark_title(bm);
             let dest = unsafe { FPDFBookmark_GetDest(doc, bm) };
             let page = if !dest.is_null() {
@@ -544,16 +311,17 @@ fn walk_outlines(doc: FpdfDocument) -> Vec<OutlineItem> {
                 None
             };
             out.push(OutlineItem { title, level, page });
-            walk_level(doc, bm, level + 1, out);
+            walk_level(doc, bm, level + 1, out, seen);
             bm = unsafe { FPDFBookmark_GetNextSibling(doc, bm) };
         }
     }
-    walk_level(doc, std::ptr::null_mut(), 0, &mut out);
+    let mut seen = std::collections::HashSet::new();
+    walk_level(doc, std::ptr::null_mut(), 0, &mut out, &mut seen);
     out
 }
 
 /// What beyond raw chars a load should gather per page.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LoadOpts {
     /// Rasterize each page (96dpi + annotation layer) for the pixel
     /// engine. Lazy callers (raw dumps) keep this off.
@@ -564,6 +332,17 @@ pub struct LoadOpts {
     pub dpi: f32,
     /// Pages read per document; `MAX_PAGES` unless a test says less.
     pub max_pages: usize,
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        Self {
+            want_pixels: false,
+            want_forms: false,
+            dpi: 0.0,
+            max_pages: MAX_PAGES,
+        }
+    }
 }
 
 /// The per-page bundle the sink receives. Pixel/form extras empty unless
@@ -632,13 +411,16 @@ fn rasterize_page(
     }
 }
 
-/// Re-open a document and rasterize selected pages (OCR orchestration
-/// needs high-dpi pixels after the main walk has closed the doc).
-pub fn rasterize_pages(
+/// Re-open a document and rasterize page `index` (OCR orchestration
+/// needs high-dpi pixels after the main walk has closed the doc). The
+/// global PDFium lock is held for this call only, so a caller can render,
+/// use and drop one page before the next. `Ok(None)` when the page is
+/// out of range, does not load, or is over the per-page pixel cap.
+pub fn rasterize_page_at(
     bytes: &[u8],
-    indices: &[usize],
+    index: usize,
     dpi: f32,
-) -> Result<Vec<Option<super::pixels::PageBitmap>>, LoadError> {
+) -> Result<Option<super::pixels::PageBitmap>, LoadError> {
     if bytes.len() < 5 || !bytes.starts_with(b"%PDF-") {
         return Err(LoadError::NotPdf);
     }
@@ -665,29 +447,28 @@ pub fn rasterize_pages(
         }
         let _guard = DocGuard2(doc);
         let count = FPDF_GetPageCount(doc).max(0) as usize;
-        let mut out = Vec::with_capacity(indices.len());
-        for &pi in indices {
-            if pi >= count {
-                out.push(None);
-                continue;
-            }
-            let page = FPDF_LoadPage(doc, pi as i32);
-            if page.is_null() {
-                out.push(None);
-                continue;
-            }
-            struct Pg2(FpdfPage);
-            impl Drop for Pg2 {
-                fn drop(&mut self) {
-                    unsafe { FPDF_ClosePage(self.0) };
-                }
-            }
-            let _pg = Pg2(page);
-            let w = FPDF_GetPageWidthF(page) as f32;
-            let h = FPDF_GetPageHeightF(page) as f32;
-            out.push(rasterize_page(page, w, h, dpi));
+        if index >= count {
+            return Ok(None);
         }
-        Ok(out)
+        let page = FPDF_LoadPage(doc, index as i32);
+        if page.is_null() {
+            return Ok(None);
+        }
+        struct Pg2(FpdfPage);
+        impl Drop for Pg2 {
+            fn drop(&mut self) {
+                unsafe { FPDF_ClosePage(self.0) };
+            }
+        }
+        let _pg = Pg2(page);
+        let w = FPDF_GetPageWidthF(page) as f32;
+        let h = FPDF_GetPageHeightF(page) as f32;
+        let bitmap = rasterize_page(page, w, h, dpi);
+        #[cfg(test)]
+        if let Some(b) = &bitmap {
+            super::pixels::ocr_probe::rendered(b);
+        }
+        Ok(bitmap)
     }
 }
 
@@ -823,6 +604,23 @@ where
                     // for unmapped glyphs.
                     let (mut x0, mut x1, mut y_b, mut y_t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                     FPDFText_GetCharBox(tp, i32_i, &mut x0, &mut x1, &mut y_b, &mut y_t);
+                    let mut loose = FsRect::default();
+                    let spacing_box = if FPDFText_GetLooseCharBox(tp, i32_i, &mut loose) != 0
+                        && [loose.left, loose.right, loose.bottom, loose.top]
+                            .iter()
+                            .all(|v| v.is_finite())
+                        && loose.right > loose.left
+                        && loose.top >= loose.bottom
+                    {
+                        Some([
+                            loose.left,
+                            height - loose.top,
+                            loose.right,
+                            height - loose.bottom,
+                        ])
+                    } else {
+                        None
+                    };
                     let size = FPDFText_GetFontSize(tp, i32_i);
                     let weight = FPDFText_GetFontWeight(tp, i32_i);
 
@@ -901,6 +699,7 @@ where
                         y0: height - y_t.max(y_b) as f32,
                         x1: x1 as f32,
                         y1: height - y_t.min(y_b) as f32,
+                        spacing_box,
                         size,
                         weight,
                         flags: flags as u32
