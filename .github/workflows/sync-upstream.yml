@@ -8,7 +8,16 @@ name: Sync Upstream
 #   - Daily at 06:30 UTC (schedule cron)
 #   - Manual dispatch (with optional tag pin and dry-run flag)
 #
-# Required permissions: contents=write, pull-requests=write (set below).
+# Authentication: pushing the sync branch and opening the PR use the SYNC_PAT
+# repository secret, NOT the built-in GITHUB_TOKEN. GITHUB_TOKEN can never push
+# changes under .github/workflows/ (GitHub rejects it without the `workflows`
+# permission, which cannot be granted to it), so any upstream release that
+# touches a workflow file would fail the push. The first step fails the run with
+# an ::error:: if SYNC_PAT is missing; there is deliberately no fallback to
+# GITHUB_TOKEN. Setup steps: docs/upstream-sync.md, section 7.
+#
+# GITHUB_TOKEN is kept read-only and is used only for read-only API calls to the
+# public upstream repo.
 
 on:
   schedule:
@@ -32,8 +41,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   sync:
@@ -45,11 +53,27 @@ jobs:
       SYNC_REF_FILE: .upstream-sync-ref
 
     steps:
+      # Must run before checkout: actions/checkout silently falls back to the
+      # default GITHUB_TOKEN when given an empty `token:`, which would only fail
+      # later at push time with a confusing "workflows permission" error.
+      - name: Require SYNC_PAT secret
+        env:
+          SYNC_PAT: ${{ secrets.SYNC_PAT }}
+        run: |
+          if [ -z "${SYNC_PAT}" ]; then
+            echo "::error::Repository secret SYNC_PAT is not set (or is empty)."
+            echo "::error::The built-in GITHUB_TOKEN cannot push upstream changes to .github/workflows/*, so this workflow requires a PAT with contents, pull-requests and workflows write access."
+            echo "::error::Create the secret as described in docs/upstream-sync.md (section 7): Settings -> Secrets and variables -> Actions -> New repository secret -> SYNC_PAT."
+            exit 1
+          fi
+          echo "SYNC_PAT is present."
+
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # PAT, so the later `git push` can create/update workflow files.
+          token: ${{ secrets.SYNC_PAT }}
 
       - name: Configure git
         run: |
@@ -274,7 +298,7 @@ jobs:
           steps.decision.outputs.branch_exists != 'true'
         id: open_pr
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
           SYNC_BRANCH: ${{ steps.decision.outputs.branch }}
           UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
           CURRENT_REF: ${{ steps.current.outputs.ref }}

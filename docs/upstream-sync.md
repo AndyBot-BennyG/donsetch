@@ -215,6 +215,97 @@ is out of scope for this runbook.
 
 ---
 
+## 7. The `SYNC_PAT` secret (setup and rotation)
+
+The workflow pushes the `sync/upstream-<version>` branch and opens the PR with a
+personal access token (PAT) stored in the repository secret **`SYNC_PAT`**. It
+does not use the built-in `GITHUB_TOKEN` for this, because `GITHUB_TOKEN` can
+never push changes under `.github/workflows/`. GitHub rejects the push with
+`refusing to allow a GitHub App to create or update workflow ... without
+`workflows` permission`, so any upstream release that touches a workflow file
+would fail. A PAT with the `workflows` permission avoids that.
+
+If `SYNC_PAT` is missing or empty, the first step of the run fails immediately
+with an `::error::` message naming the secret. There is no fallback to
+`GITHUB_TOKEN`. This applies to dry runs too, because checkout needs the PAT.
+
+### Which token is deployed today
+
+**`SYNC_PAT` currently holds the same value as the engineer's
+`AndyBot-BennyG` classic PAT** (`repo` + `workflow` scopes, the `GITHUB_TOKEN`
+used by the Hermes `engineer` profile on the VPS). The founder approved this
+reuse on 2026-12-02 as a **temporary** arrangement, to validate the sync flow
+before a dedicated token is minted. It is *not* the fine-grained, single-repo
+token described in Option A below. The reviewer profile uses a different
+token (`REVIEWER_GITHUB_TOKEN`), which must never be stored as `SYNC_PAT`.
+
+**Rotation obligation:** because this is one shared credential, rotating it
+means updating every copy. When the engineer PAT rotates, you must also update
+the DonSeTch `SYNC_PAT` secret (Settings -> Secrets and variables -> Actions ->
+`SYNC_PAT` -> Update secret), in addition to the VPS source credential
+(`~/.hermes/.env`) and the per-profile copies made by
+`hermes/deploy/copy-profile-env.sh`. If `SYNC_PAT` is skipped, the next sync run
+fails at "Require SYNC_PAT secret" or at checkout/push with an authentication
+error. The full step-by-step procedure, including how to verify with a dry run,
+is in the agent-stack rotation doc,
+[`docs/credential-rotation.md`](https://github.com/BennyG93/agent-stack/blob/main/docs/credential-rotation.md#rotation-procedure-engineer-token-github_token)
+(section "Rotation procedure (engineer token, `GITHUB_TOKEN`)").
+
+When a dedicated fine-grained token replaces the shared one, update this
+section and the agent-stack rotation doc together.
+
+**Create the token** (sign in as `AndyBot-BennyG`, the account that owns the
+fork). Pick one option.
+
+Option A - fine-grained PAT (preferred, scoped to this one repo):
+
+1. Open https://github.com/settings/personal-access-tokens/new
+2. Token name: `donsetch-sync-upstream`. Expiration: your choice (for example
+   90 days; see the note on expiry below).
+3. Resource owner: `AndyBot-BennyG`.
+4. Repository access: **Only select repositories**, then pick
+   `AndyBot-BennyG/donsetch`.
+5. Under **Repository permissions**, set:
+   - **Contents**: Read and write
+   - **Pull requests**: Read and write
+   - **Workflows**: Read and write
+   (Metadata: Read-only is added automatically.)
+6. Click **Generate token** and copy it. It is shown only once.
+
+Option B - classic PAT:
+
+1. Open https://github.com/settings/tokens/new
+2. Note: `donsetch-sync-upstream`. Choose an expiration.
+3. Tick the scopes **`repo`** and **`workflow`**.
+4. Click **Generate token** and copy it.
+
+**Store it as a repository secret:**
+
+1. Open https://github.com/AndyBot-BennyG/donsetch/settings/secrets/actions
+   (Settings -> Secrets and variables -> Actions).
+2. Click **New repository secret**.
+3. Name: `SYNC_PAT` (exactly, uppercase). Secret: paste the token.
+4. Click **Add secret**.
+
+**Verify:** run **Actions -> Sync Upstream -> Run workflow** with `dry_run`
+checked. The "Require SYNC_PAT secret" step should print `SYNC_PAT is present.`
+and the run should go green. Then check the next scheduled or real run reaches
+"Push sync branch".
+
+**Notes:**
+
+- A PAT expires. When it does, the push step (or checkout) fails with an
+  authentication error. Regenerate the token and update the `SYNC_PAT` secret
+  (while the shared engineer PAT is in use, follow the rotation procedure linked
+  in "Which token is deployed today" so every copy is updated).
+  Set a calendar reminder for the expiry date.
+- Pushes made with a PAT trigger the normal CI workflow on the sync branch, which
+  pushes made with `GITHUB_TOKEN` did not.
+- The workflow's own `GITHUB_TOKEN` is now read-only (`contents: read`) and is
+  used only for read-only API calls against the public upstream repository.
+
+---
+
 ## Quick reference
 
 | Situation | What to do |
@@ -224,4 +315,5 @@ is out of scope for this runbook.
 | Draft sync PR (conflicts) | Checkout branch, resolve markers, push, mark ready, then review |
 | No PR after a scheduled run | Check Actions tab; if `needed=false` in the summary, nothing was needed. A Compare API error (network/auth) also exits `needed=false` and leaves the run green — check the decision step logs for a `compare status … error` line. |
 | Workflow run failed | Check the Actions log and identify the failing step. Two common causes are: (1) the merge produced conflicts (`exit 1` after opening a draft PR — look for the draft PR in pull requests) or (2) a pinned `upstream_tag` that does not exist on the upstream repo. Other steps can also fail — e.g. network errors during latest-release detection, fetch/push failures, or `gh pr create` errors — so always inspect the failing step's log output for the actual error. A transient Compare API error is **not** a failed run — it exits successfully with `needed=false` (see row above). |
+| Run fails at "Require SYNC_PAT secret", or at checkout / push with an auth error | The `SYNC_PAT` secret is missing, expired or lacks permissions. See section 7. |
 | Want to check a specific tag | Manual dispatch with `upstream_tag` filled in and `dry_run` checked |
