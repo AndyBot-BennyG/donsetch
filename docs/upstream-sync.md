@@ -215,7 +215,7 @@ is out of scope for this runbook.
 
 ---
 
-## 7. The `SYNC_PAT` secret (one-time setup)
+## 7. The `SYNC_PAT` secret (setup and rotation)
 
 The workflow pushes the `sync/upstream-<version>` branch and opens the PR with a
 personal access token (PAT) stored in the repository secret **`SYNC_PAT`**. It
@@ -228,6 +228,32 @@ would fail. A PAT with the `workflows` permission avoids that.
 If `SYNC_PAT` is missing or empty, the first step of the run fails immediately
 with an `::error::` message naming the secret. There is no fallback to
 `GITHUB_TOKEN`. This applies to dry runs too, because checkout needs the PAT.
+
+### Which token is deployed today
+
+**`SYNC_PAT` currently holds the same value as the engineer's
+`AndyBot-BennyG` classic PAT** (`repo` + `workflow` scopes, the `GITHUB_TOKEN`
+used by the Hermes `engineer` profile on the VPS). The founder approved this
+reuse on 2026-12-02 as a **temporary** arrangement, to validate the sync flow
+before a dedicated token is minted. It is *not* the fine-grained, single-repo
+token described in Option A below. The reviewer profile uses a different
+token (`REVIEWER_GITHUB_TOKEN`), which must never be stored as `SYNC_PAT`.
+
+**Rotation obligation:** because this is one shared credential, rotating it
+means updating every copy. When the engineer PAT rotates, you must also update
+the DonSeTch `SYNC_PAT` secret (Settings -> Secrets and variables -> Actions ->
+`SYNC_PAT` -> Update secret), in addition to the VPS source credential
+(`~/.hermes/.env`) and the per-profile copies made by
+`hermes/deploy/copy-profile-env.sh`. If `SYNC_PAT` is skipped, the next sync run
+fails at "Require SYNC_PAT secret" or at checkout/push with an authentication
+error. The full step-by-step procedure, including how to verify with a dry run,
+is in [agent-stack PR #143](https://github.com/BennyG93/agent-stack/pull/143),
+file [`docs/credential-rotation.md`](https://github.com/BennyG93/agent-stack/blob/fix/t_49000f72/docs/credential-rotation.md#rotation-procedure-engineer-token-github_token)
+(the link targets the PR #143 branch until that PR is merged; after merge use
+`docs/credential-rotation.md` on `main`).
+
+When a dedicated fine-grained token replaces the shared one, update this
+section and the agent-stack rotation doc together.
 
 **Create the token** (sign in as `AndyBot-BennyG`, the account that owns the
 fork). Pick one option.
@@ -270,7 +296,9 @@ and the run should go green. Then check the next scheduled or real run reaches
 **Notes:**
 
 - A PAT expires. When it does, the push step (or checkout) fails with an
-  authentication error. Regenerate the token and update the `SYNC_PAT` secret.
+  authentication error. Regenerate the token and update the `SYNC_PAT` secret
+  (while the shared engineer PAT is in use, follow the rotation procedure linked
+  in "Which token is deployed today" so every copy is updated).
   Set a calendar reminder for the expiry date.
 - Pushes made with a PAT trigger the normal CI workflow on the sync branch, which
   pushes made with `GITHUB_TOKEN` did not.
