@@ -1,5 +1,43 @@
 # Changelog
 
+## [5.7.9] - 2026-12-06
+
+### Fixed
+
+- **Pass-2 challenge retry on Windows actually runs (#505):** the 5.7.8 retry plan opened with a `goto` step, which Bladebro does not have (v4.9.1 rejects the whole plan with `unknown action: "goto"` before launching Chrome), so pass 2 never ran on Windows; it now uses `navigate`. Under the one-command render every render also counts as cold, since each one starts its own Chrome whatever the lane's recorded warmth, so pass 2 may start when pass 1 took up to 20 s instead of 16 s; and pass 2 gets the whole remaining budget instead of 9 s, since it starts a new Chrome and takes about as long as pass 1. A pass 2 killed at 9 s also counted as a wasted reload, which stopped all later pass-2 retries on that host. Linux and macOS are unchanged.
+- **Honest Windows lane warmth & budget reservation (`src/fetch/browser/mod.rs`):** under Windows' one-command render, previously run lanes now report `Idle` (reserving Chrome restart time) instead of `Warm` (`0 ms`), keeping tier-2 deadline reservation in `fetch`/`crawl` and status reporting in `browser status` / `doctor` / `settings` accurate.
+- **Windows `clippy --all-targets` dead-code fix (`src/search/byok/mod.rs`):** gated test helper `ByokSearcher::search` with `#[cfg(all(test, unix))]` to match its `#[cfg(unix)]` test callers.
+- **Crawl `--mode map --focus` title matching & `llms.txt` link parsing (`src/crawl/model/inventory.rs`):** `ranked()` now scores and matches against stored `llms.txt` / seed-navigation titles instead of ignoring them (`""`), and `llms.txt` parsing now resolves root-relative markdown links (`/docs/...`) and handles preceding `[tag]` brackets on the same line.
+- **HTTP/2 cold-start client pool race (`crates/fetch/src/http.rs`):** concurrent cold-start workers calling `SharedPool::wire` now adopt the canonical inserted `wreq::Client` instead of holding an orphan pool.
+
+### Changed
+
+- **Faster crawl inventory discovery (`src/crawl/model/inventory.rs`):** skips speculative `/sitemap.xml` and `/sitemap_index.xml` 404 probes when `robots.txt` declares no sitemaps and `llms.txt` already supplies `>= 15` in-scope URLs (e.g. `react.dev`), and fetches declared / `<sitemapindex>` child sitemaps and focus-ranked hub pages concurrently within the existing request budget.
+
+## [5.7.8] - 2026-12-05
+
+### Added
+
+- **Tier-2 browser lifecycle trace under `debug.ghost` (#504):** with `donsetch settings set debug.ghost true` (or `DONGHOST_DEBUG=1`), every tier-2 render logs to stderr which fetch path asked for it (force, escalation, learned-host browser-first, post-extraction rescue, noscript hop), the lane lease and any lane skipped because another process holds it, the browser start and DevTools attach, pass-1/reload decisions, and every Bladebro process spawned with its arguments, exit status, duration and stderr. Lines carry the process id and a per-call fetch id, so browser launches can be counted per `web_fetch` call across overlapping calls and processes.
+- **Session-shared HTTP/2 connection pooling and adaptive sliding-window crawling:**
+  - `donsetch_fetch::Session` now shares a bounded `SharedPool` of pooled `wreq::Client` HTTP/2 connections and a 2-thread Tokio I/O runtime across concurrent workers, eliminating per-request OS thread spawns and redundant TLS handshakes across parallel crawls and batch fetches.
+  - `web_crawl` now executes proven-healthy hosts with a bounded sliding window (default `concurrency = 8`, ~20 ms jittered dispatch stagger, parallel HTML extraction, deterministic planned-order `pN` commits, and wave-batched durable job saves) while keeping 1-request wall protection on unproven hosts and dropping immediately to single-flight pacing on any `robots.txt` `Crawl-delay`, 429/503, transport error, EWMA latency stress, or classified wall.
+  - Reuses the preflighted seed response in both `run`/`full` and `diff` modes at 0 extra network requests when the seed appears in the plan.
+
+### Fixed
+
+- **One browser window per tier-2 render on Windows (#504 + pass-2 retry fix):** Bladebro on Windows does not keep a lane's daemon alive after the command that started it, so every Bladebro command launched its own Chrome, and a render that ran up to three commands (`state tabs`, `run`, `state cookies`) opened up to three browser windows. On Windows a render is now a single `bladebro run` command: no browser-start ping, no DevTools sensor, cookies read by a `cookies` step appended to the render and retry plans, no tab parking against an exited browser, and pass-2 challenge retries navigate directly to the target URL (`goto`) instead of reloading a fresh `about:blank` tab. Mined API-contract harvest is unavailable on Windows until Bladebro keeps its daemon alive; Linux and macOS are unchanged.
+- **Crawl speed and reliability fixes:**
+  - **Non-HTML / Markdown `.md` extraction quality (`src/extract/mod.rs`):** stopped hardcoding `quality: 0.0` on non-HTML text/markdown/JSON responses (which caused `web_crawl` to skip every `.md` page advertised by `llms.txt`, such as `react.dev/learn`), extracting YAML frontmatter or `# Heading` titles and stable page fingerprints while keeping empty bodies at `0.0`.
+  - **Root-seed redirect scope & section-root matching (`src/crawl/frontier.rs`):** preserved whole-site scope when a root `/` seed redirects to a landing page (such as `docs.firecrawl.dev` → `/introduction`), and matched section roots against their own `/*` include globs.
+  - **Eliminated double/triple crawl pacing taxes:** lifted the redundant 900 ms `donsetch-fetch` sleep on crawl requests so `Governor` owns crawl pacing, and tagged cross-process `host_pace` files with the writer PID so a process no longer sleeps 250 ms waiting on its own previous request.
+  - **Standalone single-page crawl fallback (`src/crawl/model/inventory.rs`):** kept a valid `200 ContentOk` seed page in its own inventory when it has zero same-host outlinks (e.g., `https://example.com`) instead of returning 0 pages.
+  - **CLI crawl stderr stats (`src/cli/tool.rs`):** read `read_chars` and `run.elapsed_ms` from v6 crawl responses so `donsetch crawl` reports real character counts and elapsed seconds on stderr instead of `0 chars · 0.0s`.
+
+### Dependencies
+
+- Bumped `psl` to `2.1.268` (#499), `zstd` to `0.14.5` (#500), `windows-sys` to `0.101.0` (#501), `zip` to `9.9.0` (#502), and `clap` to `4.6.10` (#503).
+
 ## [5.7.7] - 2026-12-02
 
 ### Fixed
