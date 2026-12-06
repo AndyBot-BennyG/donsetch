@@ -46,7 +46,12 @@ Actions run and a draft PR with the conflict details.
 ## Idempotency
 
 If a `sync/upstream-<tag>` branch already exists on origin, the workflow skips
-branch creation and PR opening. This prevents duplicate PRs on repeated runs.
+branch creation and the push, then checks (`open-sync-pr.py --check`) whether a
+PR with that head exists in any state. If one does, it stops (no duplicates). If
+none does -- e.g. a previous run pushed the branch but "Open PR" failed -- it
+opens the PR from the existing branch instead of skipping green. All `gh` calls
+pass `--repo $GITHUB_REPOSITORY`: the workflow adds an `upstream` remote, which
+`gh` could otherwise resolve as the PR base. Never auto-merges.
 
 ## Patch-file risk surfacing
 
@@ -132,3 +137,9 @@ covering all five outcomes (equal, ahead, behind, diverged, identical, error)
 plus dry-run propagation (17 assertions). Run with:
 
     bash scripts/test-sync-decision.sh
+
+`scripts/test-sync-pr.sh` covers `open-sync-pr.py` and the recovery wiring with a
+stub `gh` (explicit `--repo`, branch-exists-without-PR creates the PR, existing
+PR is not duplicated, failures are loud):
+
+    bash scripts/test-sync-pr.sh
