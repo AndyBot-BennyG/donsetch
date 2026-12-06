@@ -16,6 +16,11 @@ name: Sync Upstream
 # an ::error:: if SYNC_PAT is missing; there is deliberately no fallback to
 # GITHUB_TOKEN. Setup steps: docs/upstream-sync.md, section 7.
 #
+# Recovery: if sync/upstream-<tag> is already on origin (e.g. an earlier run
+# pushed it but "Open PR" failed), the run does NOT skip green. It looks for a
+# PR (open, merged or closed) whose head is that branch and, if there is none,
+# opens it via .github/scripts/open-sync-pr.py. It never merges anything.
+#
 # GITHUB_TOKEN is kept read-only and is used only for read-only API calls to the
 # public upstream repo.
 
@@ -168,7 +173,7 @@ jobs:
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
 
           if git ls-remote --exit-code origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
-            echo "Branch $BRANCH already exists on remote -- skipping."
+            echo "Branch $BRANCH already exists on remote -- will check whether it has a PR."
             echo "branch_exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "branch_exists=false" >> "$GITHUB_OUTPUT"
@@ -190,11 +195,31 @@ jobs:
           echo "Would merge: ${{ steps.current.outputs.ref }} -> ${{ steps.upstream.outputs.tag }}"
           echo "No changes pushed."
 
+      # Branch already on origin: is there a PR for it (any state)? A failure
+      # here fails the run on purpose -- never mask a broken recovery as green.
+      - name: Check for existing sync PR
+        id: pr_check
+        if: >
+          steps.decision.outputs.needed == 'true' &&
+          steps.decision.outputs.dry_run != 'true' &&
+          steps.decision.outputs.branch_exists == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          GH_REPO: ${{ github.repository }}
+          SYNC_BRANCH: ${{ steps.decision.outputs.branch }}
+          UPSTREAM_REPO: ${{ env.UPSTREAM_REPO }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/open-sync-pr.py --check
+
+      # The three read-only steps below also run on the recovery path (branch
+      # exists, no PR) because the PR body needs their outputs.
       - name: Fetch upstream tag
         if: >
           steps.decision.outputs.needed == 'true' &&
           steps.decision.outputs.dry_run != 'true' &&
-          steps.decision.outputs.branch_exists != 'true'
+          (steps.decision.outputs.branch_exists != 'true' ||
+           steps.pr_check.outputs.pr_exists != 'true')
         run: |
           set -euo pipefail
           TAG="${{ steps.upstream.outputs.tag }}"
@@ -239,7 +264,8 @@ jobs:
         if: >
           steps.decision.outputs.needed == 'true' &&
           steps.decision.outputs.dry_run != 'true' &&
-          steps.decision.outputs.branch_exists != 'true'
+          (steps.decision.outputs.branch_exists != 'true' ||
+           steps.pr_check.outputs.pr_exists != 'true')
         id: overlap
         run: |
           set -euo pipefail
@@ -263,7 +289,8 @@ jobs:
         if: >
           steps.decision.outputs.needed == 'true' &&
           steps.decision.outputs.dry_run != 'true' &&
-          steps.decision.outputs.branch_exists != 'true'
+          (steps.decision.outputs.branch_exists != 'true' ||
+           steps.pr_check.outputs.pr_exists != 'true')
         id: notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -295,13 +322,19 @@ jobs:
         if: >
           steps.decision.outputs.needed == 'true' &&
           steps.decision.outputs.dry_run != 'true' &&
-          steps.decision.outputs.branch_exists != 'true'
+          (steps.decision.outputs.branch_exists != 'true' ||
+           steps.pr_check.outputs.pr_exists != 'true')
         id: open_pr
         env:
           GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          # Explicit target repo: the `upstream` git remote added above must
+          # never be picked as the PR base. open-sync-pr.py also passes --repo.
+          GH_REPO: ${{ github.repository }}
           SYNC_BRANCH: ${{ steps.decision.outputs.branch }}
           UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
           CURRENT_REF: ${{ steps.current.outputs.ref }}
+          # Empty on the recovery path (merge step skipped); the script then
+          # derives it from the pushed branch.
           MERGE_CLEAN: ${{ steps.merge.outputs.clean }}
           PATCH_TOUCHED: ${{ steps.overlap.outputs.touched }}
           PATCH_STAT: ${{ steps.overlap.outputs.stat }}
@@ -314,10 +347,8 @@ jobs:
 
       - name: Fail loudly on conflicts
         if: >
-          steps.decision.outputs.needed == 'true' &&
-          steps.decision.outputs.dry_run != 'true' &&
-          steps.decision.outputs.branch_exists != 'true' &&
-          steps.merge.outputs.clean == 'false'
+          steps.open_pr.outputs.pr_created == 'true' &&
+          steps.open_pr.outputs.merge_clean == 'false'
         run: |
           echo "::error::Upstream merge produced conflicts. A draft PR has been opened."
           echo "::error::Resolve conflict markers, verify the raw-passthrough patch, then re-push."
@@ -332,5 +363,6 @@ jobs:
           echo "Sync needed   : ${{ steps.decision.outputs.needed || 'false' }}"
           echo "Dry run       : ${{ github.event.inputs.dry_run || 'false' }}"
           echo "Branch exists : ${{ steps.decision.outputs.branch_exists || 'false' }}"
+          echo "Existing PR   : ${{ steps.pr_check.outputs.pr_url || 'none' }} ${{ steps.pr_check.outputs.pr_state }}"
           echo "Merge clean   : ${{ steps.merge.outputs.clean || 'n/a' }}"
           echo "PR URL        : ${{ steps.open_pr.outputs.pr_url || 'n/a' }}"
