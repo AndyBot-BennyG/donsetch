@@ -51,9 +51,31 @@ sync.
 **The automation never auto-merges.** Its job ends the moment the PR is open and
 ready for review. Merging is always a manual human action.
 
-**Idempotency:** If a branch named `sync/upstream-<tag>` already exists on the
-remote (e.g. from a previous run), the workflow skips the push and PR creation
-steps and exits cleanly. It will not open duplicate PRs.
+**Idempotency and recovery:** If a branch named `sync/upstream-<tag>` already
+exists on the remote (e.g. from a previous run), the workflow does not merge or
+push again, but it also does **not** skip silently. The "Check for existing sync
+PR" step looks for a PR whose head is that branch in any state (open, merged or
+closed):
+
+- **A PR exists** -> nothing more is done, and no duplicate is opened. The job
+  summary shows the existing PR. (A closed-but-unmerged PR counts as existing;
+  the workflow will not reopen something a human deliberately closed.)
+- **No PR exists** (typically because an earlier run pushed the branch and then
+  failed at "Open PR") -> the run opens the PR from the existing branch, using
+  the same `.github/scripts/open-sync-pr.py`. Whether it is a draft is derived
+  from the branch's tip commit subject and is **fail-safe**: it is ready only
+  if the subject is exactly `chore(sync): merge upstream <tag> into fork` for
+  this run's tag. The `CONFLICTS` subject, an unreadable tip, and any other
+  subject (unknown provenance, a different tag) -> draft. If that PR is a conflict draft the run also
+  ends red, as for a fresh conflict.
+
+So a failed "Open PR" heals itself on the next scheduled run (or a manual
+dispatch) instead of leaving an orphan branch behind a green run. If the lookup
+or the PR creation fails, the run fails and the `gh` error text is shown in the
+step's `::error::` annotation. Every `gh` call targets this fork explicitly
+(`--repo $GITHUB_REPOSITORY`), because the workflow adds an `upstream` git remote
+that `gh` could otherwise resolve as the PR base. The workflow still never
+merges anything.
 
 ---
 
@@ -113,7 +135,8 @@ The exact decision logic and all edge cases (ahead, behind, diverged, identical,
 API failure, dry-run propagation) are covered by the 19 assertions in
 `scripts/test-sync-decision.sh`. That script is the source of truth for the
 decision logic; run it locally to verify any change to the decision block before
-pushing.
+pushing. The PR-opening script and the branch-exists-without-PR recovery path
+are covered by `scripts/test-sync-pr.sh` (stub `gh`, no network).
 
 ---
 
@@ -314,6 +337,6 @@ and the run should go green. Then check the next scheduled or real run reaches
 | Sync PR, patch-file warning | Run tests + clippy locally first, then review diff |
 | Draft sync PR (conflicts) | Checkout branch, resolve markers, push, mark ready, then review |
 | No PR after a scheduled run | Check Actions tab; if `needed=false` in the summary, nothing was needed. A Compare API error (network/auth) also exits `needed=false` and leaves the run green — check the decision step logs for a `compare status … error` line. |
-| Workflow run failed | Check the Actions log and identify the failing step. Two common causes are: (1) the merge produced conflicts (`exit 1` after opening a draft PR — look for the draft PR in pull requests) or (2) a pinned `upstream_tag` that does not exist on the upstream repo. Other steps can also fail — e.g. network errors during latest-release detection, fetch/push failures, or `gh pr create` errors — so always inspect the failing step's log output for the actual error. A transient Compare API error is **not** a failed run — it exits successfully with `needed=false` (see row above). |
+| Workflow run failed | Check the Actions log and identify the failing step. Two common causes are: (1) the merge produced conflicts (`exit 1` after opening a draft PR — look for the draft PR in pull requests) or (2) a pinned `upstream_tag` that does not exist on the upstream repo. Other steps can also fail — e.g. network errors during latest-release detection, fetch/push failures, or `gh pr create` errors — so always inspect the failing step's log output for the actual error (`open-sync-pr.py` also repeats `gh`'s stderr in an `::error::` annotation, which is visible on the run page even without log access). A transient Compare API error is **not** a failed run — it exits successfully with `needed=false` (see row above). **If the run failed at "Open PR" after "Push sync branch" succeeded**, `sync/upstream-<tag>` is already on origin with no PR: do not delete the branch. Re-run the workflow (or wait for the next scheduled run) — the "Check for existing sync PR" step sees the branch has no PR and opens it (section 1, *Idempotency and recovery*). You can also open the PR by hand from that branch. |
 | Run fails at "Require SYNC_PAT secret", or at checkout / push with an auth error | The `SYNC_PAT` secret is missing, expired or lacks permissions. See section 7. |
 | Want to check a specific tag | Manual dispatch with `upstream_tag` filled in and `dry_run` checked |
