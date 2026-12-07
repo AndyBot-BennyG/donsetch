@@ -63,8 +63,10 @@ closed):
 - **No PR exists** (typically because an earlier run pushed the branch and then
   failed at "Open PR") -> the run opens the PR from the existing branch, using
   the same `.github/scripts/open-sync-pr.py`. Whether it is a draft is derived
-  from the branch's merge commit (`CONFLICTS` in the subject -> draft; if it
-  cannot be determined -> draft). If that PR is a conflict draft the run also
+  from the branch's tip commit subject and is **fail-safe**: it is ready only
+  if the subject is exactly `chore(sync): merge upstream <tag> into fork` for
+  this run's tag. The `CONFLICTS` subject, an unreadable tip, and any other
+  subject (unknown provenance, a different tag) -> draft. If that PR is a conflict draft the run also
   ends red, as for a fresh conflict.
 
 So a failed "Open PR" heals itself on the next scheduled run (or a manual

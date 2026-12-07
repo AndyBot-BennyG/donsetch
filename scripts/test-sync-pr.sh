@@ -11,7 +11,10 @@
 #     test environment, so the script itself must do it) and `--head <branch>`
 #   - branch exists + no PR  -> --check reports pr_exists=false and the default
 #     mode creates the PR (recovery); clean/conflict state is derived from the
-#     pushed branch when MERGE_CLEAN is empty (conflict/unknown => draft)
+#     pushed branch when MERGE_CLEAN is empty. Fail-safe allowlist: ready ONLY
+#     for exactly 'chore(sync): merge upstream <UPSTREAM_TAG> into fork'; the
+#     conflict subject, unreadable tips and ANY other subject (arbitrary text,
+#     other tag, extra text, empty tag) => --draft
 #   - branch exists + PR (open | merged | closed) -> nothing is created
 #   - PRs from other forks that reuse the branch name are ignored
 #   - gh failures fail the run and surface gh's stderr as an ::error:: annotation
@@ -113,7 +116,7 @@ run_script() {
       FORK_FOR_STUB="$FORK" \
       ${SET_REPO:+GITHUB_REPOSITORY="$SET_REPO"} \
       GH_TOKEN=dummy \
-      SYNC_BRANCH="$BRANCH" UPSTREAM_TAG="v5.7.8" CURRENT_REF="v5.7.7" \
+      SYNC_BRANCH="$BRANCH" UPSTREAM_TAG="${TEST_UPSTREAM_TAG-v5.7.8}" CURRENT_REF="v5.7.7" \
       MERGE_CLEAN="${MERGE_CLEAN-}" PATCH_TOUCHED="false" \
       PATCH_STAT="" COMMIT_RANGE="v5.7.7..v5.7.8" UPSTREAM_REPO="$UPSTREAM" \
       RELEASE_NOTES=$'## What changed\n- thing one\n- thing two' \
@@ -125,7 +128,7 @@ run_script() {
 }
 
 reset_knobs() {
-  unset STUB_PR_LIST STUB_LIST_RC STUB_CREATE_RC WORK_DIR
+  unset STUB_PR_LIST STUB_LIST_RC STUB_CREATE_RC WORK_DIR TEST_UPSTREAM_TAG
   export SET_REPO="$FORK"
   export MERGE_CLEAN="true"
 }
@@ -206,6 +209,35 @@ assert_contains "conflict title used"                        "$LOG" "CONFLICTS"
 export WORK_DIR="${MOCK_BASE}/case-no-git"; mkdir -p "$WORK_DIR"
 run_script recover-unknown
 assert_contains "unreadable branch state => draft (fail safe)" "$LOG" "--draft"
+
+# Fail-safe: only the exact clean subject for THIS tag is ready. Everything
+# else that is readable must still be a draft (unknown provenance).
+assert_recovery_draft() { # case-name subject [upstream-tag-override]
+  local name="$1" subject="$2"
+  make_git_repo "${MOCK_BASE}/git-${name}" "$subject"
+  export WORK_DIR="${MOCK_BASE}/git-${name}"
+  if [ "$#" -ge 3 ]; then export TEST_UPSTREAM_TAG="$3"; else unset TEST_UPSTREAM_TAG; fi
+  run_script "recover-${name}"
+  assert_rc                 "[${name}] recovery exits 0"                  0
+  assert_contains           "[${name}] readable non-clean subject => draft" "$LOG" "--draft"
+  assert_contains           "[${name}] merge_clean=false derived"         "$OUT" "merge_clean=false"
+  assert_contains           "[${name}] still opens a PR (not skipped)"    "$LOG" "pr create --repo ${FORK}"
+}
+assert_recovery_draft arbitrary    "manual sync branch; provenance unknown"
+assert_recovery_draft other-tag    "chore(sync): merge upstream v5.7.7 into fork"
+assert_recovery_draft clean-suffix "chore(sync): merge upstream v5.7.8 into fork (hand edited)"
+assert_recovery_draft clean-prefix "Revert chore(sync): merge upstream v5.7.8 into fork"
+assert_recovery_draft tag-prefix   "chore(sync): merge upstream v5.7.8.1 into fork"
+assert_recovery_draft case-differs "Chore(sync): merge upstream v5.7.8 into fork"
+assert_recovery_draft empty-tag    "chore(sync): merge upstream  into fork" ""
+assert_recovery_draft conflict-other-tag "chore(sync): CONFLICTS merging upstream v5.7.7 -- needs manual resolution"
+# Positive control: the exact clean subject for a non-default tag is ready.
+make_git_repo "${MOCK_BASE}/git-clean-9" "chore(sync): merge upstream v5.7.9 into fork"
+export WORK_DIR="${MOCK_BASE}/git-clean-9" TEST_UPSTREAM_TAG="v5.7.9"
+run_script recover-clean-9
+assert_not_contains "exact clean subject for the actual tag => ready"   "$LOG" "--draft"
+assert_contains     "merge_clean=true for the exact tag-bound subject"  "$OUT" "merge_clean=true"
+unset TEST_UPSTREAM_TAG
 echo ""
 
 # ---------------------------------------------------------------------------
@@ -311,6 +343,9 @@ assert_contains     "Open PR step pins GH_REPO to the fork"         "$open_block
 assert_contains     "merge step still skipped if branch exists"     "$merge_block" "branch_exists != 'true'"
 assert_contains     "push step still skipped if branch exists"      "$push_block"  "branch_exists != 'true'"
 assert_contains     "conflict failure keyed on the opened PR"       "$conf_block"  "steps.open_pr.outputs.pr_created == 'true'"
+# The classifier's expected clean subject must match what the workflow commits.
+assert_contains     "workflow clean-merge subject matches the classifier" "$merge_block" 'git commit -m "chore(sync): merge upstream ${TAG} into fork"'
+assert_contains     "workflow conflict subject keeps the CONFLICTS marker" "$merge_block" 'git commit -m "chore(sync): CONFLICTS merging upstream ${TAG} -- needs manual resolution"'
 assert_not_contains "old silent skip message is gone"               "$(cat "$WORKFLOW")" "already exists on remote -- skipping"
 echo ""
 

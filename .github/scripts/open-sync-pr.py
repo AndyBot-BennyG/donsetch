@@ -27,7 +27,10 @@ Environment variables consumed:
   CURRENT_REF    - the tag we were last synced to    (e.g. v4.10.2)
   MERGE_CLEAN    - 'true' if the merge was conflict-free, else 'false'. Empty
                    when the branch was pushed by an earlier run (recovery path);
-                   then it is derived from the branch tip's commit subject.
+                   then it is derived from the branch tip's commit subject:
+                   ready ONLY if it is exactly
+                   'chore(sync): merge upstream <UPSTREAM_TAG> into fork';
+                   conflict, unreadable or any other subject -> draft.
   PATCH_TOUCHED  - 'true' if src/spec.rs or fetch_tool.rs were changed upstream
   PATCH_STAT     - `git diff --stat` output for the two patched files
   RELEASE_NOTES  - upstream release-notes body text (may be empty)
@@ -103,13 +106,27 @@ def find_existing_pr(repo: str, branch: str) -> dict | None:
     return prs[0]
 
 
-def branch_merge_is_clean(branch: str) -> bool:
+def expected_clean_subject(upstream_tag: str) -> str:
+    """The exact subject the workflow gives a CLEAN merge commit for this tag.
+
+    Must stay identical to the `git commit -m` in the "Create sync branch and
+    merge" step of sync-upstream.yml (asserted by scripts/test-sync-pr.sh).
+    """
+    return f"chore(sync): merge upstream {upstream_tag} into fork"
+
+
+def branch_merge_is_clean(branch: str, upstream_tag: str) -> bool:
     """Recovery path: infer cleanliness from the pushed merge commit's subject.
 
-    The workflow commits conflict markers with a subject containing
-    'CONFLICTS'; a clean merge never does. Unknown -> treat as NOT clean so the
-    PR is opened as a draft (fail safe).
+    Allowlist, fail safe: ONLY a tip whose subject is exactly the clean subject
+    for `upstream_tag` counts as clean. The known conflict subject, an
+    unreadable tip, an empty tag, and any other subject (unknown provenance, a
+    different tag, extra text) are all NOT clean, so the PR is opened as a
+    draft for a human to look at.
     """
+    if not upstream_tag:
+        print("WARNING: UPSTREAM_TAG is empty; cannot validate branch tip; opening as draft.", file=sys.stderr)
+        return False
     result = subprocess.run(
         ["git", "log", "-1", "--format=%s", f"refs/remotes/origin/{branch}"],
         capture_output=True, text=True,
@@ -117,7 +134,16 @@ def branch_merge_is_clean(branch: str) -> bool:
     if result.returncode != 0:
         print(f"WARNING: cannot read tip of origin/{branch}; opening as draft.", file=sys.stderr)
         return False
-    return "CONFLICTS" not in result.stdout
+    subject = result.stdout.strip()
+    expected = expected_clean_subject(upstream_tag)
+    if subject != expected:
+        print(
+            f"WARNING: tip of origin/{branch} is {subject!r}, not the expected clean "
+            f"merge subject {expected!r}; opening as draft.",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def write_output(key: str, value: str) -> None:
@@ -166,7 +192,7 @@ def main() -> None:
     if merge_clean_raw in ("true", "false"):
         merge_clean = merge_clean_raw == "true"
     else:
-        merge_clean = branch_merge_is_clean(sync_branch)
+        merge_clean = branch_merge_is_clean(sync_branch, upstream_tag)
     patch_touched = env("PATCH_TOUCHED", "false").lower() == "true"
     patch_stat = env("PATCH_STAT")
     release_notes = env("RELEASE_NOTES", "No release notes available.")
