@@ -1564,6 +1564,7 @@ async fn fetch_single_inner(
         && !is_pdf_url
         && !explicit_lang
         && direct_route
+        && crate::config::cfg().browser.tier != crate::config::BrowserTier::Off
         && tier2_mode != CallTier2::Off
         && args.get("_noscript_hop").is_none()
     {
