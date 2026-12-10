@@ -32,7 +32,7 @@ pub const BLADEBRO_REPO: &str = "dondai44423/bladebro";
 
 /// Verified native Bladebro release bundled by CI and used as the fallback tag
 /// when `releases.atom` cannot be reached.
-pub const PINNED_TAG: &str = "v4.8.4";
+pub const PINNED_TAG: &str = "v4.9.1";
 
 /// Minimum cooldown after a failed background auto-install attempt so repeated
 /// fetches on an offline machine never stall trying GitHub over and over.
@@ -221,9 +221,10 @@ pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome
         download::configured_routes()
     };
 
-    // 1. Fetch and validate the published SHA-256 digest first.
+    // 1. Fetch and validate the published SHA-256 digest first (failing over
+    // across configured routes, matching the binary download path).
     let sha_spin = verbose.then(|| cli::Spinner::new("Fetching Bladebro SHA-256 manifest\u{2026}"));
-    let sha_text = fetch_text(&sha_url, &routes[0], Duration::from_secs(15)).await;
+    let sha_text = fetch_text_any(&sha_url, &routes, Duration::from_secs(15)).await;
     if let Some(spin) = sha_spin {
         spin.stop();
     }
@@ -477,16 +478,28 @@ async fn resolve_tag(custom_base: Option<&str>) -> String {
     }
     let atom_url = format!("https://github.com/{BLADEBRO_REPO}/releases.atom");
     let routes = download::configured_routes();
-    let Some(primary) = routes.first() else {
-        return PINNED_TAG.to_string();
-    };
-    let Ok(body) = fetch_text(&atom_url, primary, Duration::from_secs(6)).await else {
+    let Ok(body) = fetch_text_any(&atom_url, &routes, Duration::from_secs(6)).await else {
         return PINNED_TAG.to_string();
     };
     match crate::cli::update::latest_in_feed(&body, false) {
         Ok(version) if semver::Version::parse(&version).is_ok() => format!("v{version}"),
         _ => PINNED_TAG.to_string(),
     }
+}
+
+async fn fetch_text_any(
+    url: &str,
+    routes: &[download::Route],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut last_err = "no download routes configured".to_string();
+    for route in routes {
+        match fetch_text(url, route, timeout).await {
+            Ok(body) => return Ok(body),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 async fn fetch_text(
@@ -500,14 +513,18 @@ async fn fetch_text(
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(8));
     builder = match &route.proxy {
-        Some(proxy_url) => {
-            builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| format!("proxy: {e}"))?)
-        }
+        Some(proxy_url) => builder.proxy(
+            reqwest::Proxy::all(proxy_url).map_err(|e| format!("proxy: {}", e.without_url()))?,
+        ),
         None if route.from_environment => builder,
         None => builder.no_proxy(),
     };
-    let client = builder.build().map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let client = builder.build().map_err(|e| e.without_url().to_string())?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -593,7 +610,7 @@ fn land_binary(target: &Path, bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let backup = parent.join(format!("{name}.old"));
+        let backup = parent.join(format!(".{name}.old.{}.{seq}", std::process::id()));
         let _ = std::fs::remove_file(&backup);
         let had_existing = target.exists();
         if had_existing && let Err(e) = std::fs::rename(target, &backup) {
