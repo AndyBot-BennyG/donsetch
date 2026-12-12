@@ -128,6 +128,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
             d.background_harvest = false;
+            d.cli = true;
             Arc::new(d)
         }
         Err(e) => {
@@ -267,39 +268,39 @@ async fn run_bulk_fetch(
     if let Some(s) = spin {
         s.stop();
     }
+    let rank_exit = |code: u8, worst: &mut u8| {
+        // transient(2) + walled(3) must not collapse to
+        // permanent(1): an agent gating on the exit code loses
+        // the retry distinction. Severity order: OK < walled <
+        // transient < permanent.
+        let sev = match code {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        let cur = match *worst {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        if sev > cur {
+            *worst = code;
+        }
+    };
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
-        let rank = |code: u8, worst: &mut u8| {
-            // transient(2) + walled(3) must not collapse to
-            // permanent(1): an agent gating on the exit code loses
-            // the retry distinction. Severity order: OK < walled <
-            // transient < permanent.
-            let sev = match code {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            let cur = match *worst {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            if sev > cur {
-                *worst = code;
-            }
-        };
         for (i, result) in results.iter().enumerate() {
             match result {
                 Ok(v) => {
                     let exit = exit_code_of(v);
-                    rank(exit, &mut worst);
+                    rank_exit(exit, &mut worst);
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(EXIT_PERMANENT, &mut worst);
+                    rank_exit(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -325,13 +326,11 @@ async fn run_bulk_fetch(
             match result {
                 Ok(v) => {
                     let code = render_result(v, false, quiet, "fetch");
-                    if code != EXIT_OK {
-                        worst_exit = code;
-                    }
+                    rank_exit(code, &mut worst_exit);
                 }
                 Err((code, msg)) => {
                     crate::diag!("[fetch] error (code {code}): {msg}");
-                    worst_exit = EXIT_PERMANENT;
+                    rank_exit(EXIT_PERMANENT, &mut worst_exit);
                 }
             }
         }
@@ -550,6 +549,13 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 && off > 0
             {
                 parts.push(format!("next_offset {off}"));
+            }
+            // The outcome for the saved contract after `--replay-contract off`.
+            // "used" marks a replay, for which the line has `fetch: replay`.
+            if let Some(fate) = sc.get("replay_contract").and_then(Value::as_str)
+                && fate != "used"
+            {
+                parts.push(format!("replay contract: {fate}"));
             }
             // A page the fetch read but found (almost) nothing on is not "ok":
             // the headline says what the meta says (`content_ok: false`).
