@@ -69,6 +69,32 @@ closed):
   subject (unknown provenance, a different tag) -> draft. If that PR is a conflict draft the run also
   ends red, as for a fresh conflict.
 
+**Stacked sync PRs (several releases while one PR is unmerged):** the
+checkpoint (`.upstream-sync-ref`) only advances when a sync PR is **merged**. So
+while a sync PR sits open, each new upstream release opens one more PR from the
+same checkpoint: `sync/upstream-5.7.10`, `-5.7.11`, `-5.7.13` ... Each one
+contains the changes of the older ones (#10 is a strict subset of #11, which is a
+subset of #12). "No duplicates" therefore holds **per tag**, not per checkpoint.
+To make the stack obvious, when the workflow opens the PR for tag X it:
+
+- lists every **open** same-repo PR whose head is `sync/upstream-<older version>`
+  in the new PR body under `### Supersedes #A, #B` (versions are compared
+  numerically; newer, same-version, cross-fork and non-sync PRs are never listed);
+- leaves a comment on each of them: "Superseded by #N (vX)".
+
+It **never closes, merges or edits** the older PRs: humans decide what to close.
+Normally merge the newest PR that is green and reviewed, then close the older
+ones it supersedes. A failure to post the comment is a `::warning::`, not a failed run, because the PR already exists.
+
+**Closing a sync PR and re-syncing:** a closed-but-unmerged PR still counts as
+"a PR exists" for its `sync/upstream-<tag>` branch, and the branch itself makes
+the workflow skip that tag. If you close a sync PR (for example a conflict draft)
+and want the workflow to try that tag again, **also delete the branch**
+`sync/upstream-<tag>` (`git push origin --delete sync/upstream-<tag>`, or the
+"Delete branch" button on the closed PR). The next scheduled run then re-syncs
+from the current checkpoint. Closing the PR without deleting the branch leaves
+that tag permanently skipped (the run is green and nothing happens).
+
 So a failed "Open PR" heals itself on the next scheduled run (or a manual
 dispatch) instead of leaving an orphan branch behind a green run. If the lookup
 or the PR creation fails, the run fails and the `gh` error text is shown in the
@@ -104,6 +130,17 @@ for one of these banners at the top:
 - `:warning: Patch-file alert: upstream touched our patched files` - upstream
   modified `src/spec.rs` or `src/mcp/server/fetch_tool.rs`. Extra scrutiny
   required (see section 4).
+- `:warning: Patch-file status: overlap check failed, assume touched` - the
+  automated check could not run (for example a tag could not be fetched). It is
+  **not** a "no overlap" result: treat both files as touched and give them the
+  same extra scrutiny as the alert banner. The text under the banner says why.
+
+"No overlap" is only printed when the check actually ran (`git diff` between
+the last-synced tag and the new tag, both fetched from upstream) and found
+nothing. Any error shows the "check failed" banner instead. (Before this was
+fixed, the last-synced tag was missing from the checkout and the error was
+swallowed, so PRs #10 and #11 said "no overlap" although `fetch_tool.rs` had
+changed.) The check lives in `.github/scripts/check-patch-overlap.sh`.
 
 Do not assume "no merge conflict" means "patch is intact." A clean merge that
 touches our patch files can still silently drop or alter our additions if the
@@ -200,6 +237,11 @@ it via the normal GitHub PR merge button. No special process. After merging, the
 `.upstream-sync-ref` file on `master` will contain the new upstream tag, which
 becomes the checkpoint for the next sync run.
 
+If the PR had a `### Supersedes ...` section, the older sync PRs it names are now
+redundant: close them (the workflow only comments on them, it never closes). Their
+`sync/upstream-<older tag>` branches can be deleted too; that does not affect
+later syncs because the checkpoint has moved past those tags.
+
 ---
 
 ## 5. Recommended cadence
@@ -210,8 +252,10 @@ releasing approximately once every 0.8 days), but our footprint is small and
 additive, so most syncs are low-risk.
 
 **Batching:** Reviewing and merging every 1-2 weeks is a reasonable default.
-Letting a few syncs accumulate is fine; the workflow is idempotent and will not
-open duplicate PRs.
+Letting a few syncs accumulate is fine; the workflow will not open a second PR
+for the same tag. Note that each new release while one is unmerged opens another
+PR from the same checkpoint (see *Stacked sync PRs* in section 1); the newest PR
+names the older ones as superseded, so review the newest one and close the rest.
 
 **Exception:** If the PR carries the `:warning:` patch-file banner, review it
 promptly rather than letting it sit. Letting a potentially broken patch linger
@@ -335,6 +379,9 @@ and the run should go green. Then check the next scheduled or real run reaches
 |---|---|
 | Sync PR, no patch-file warning | Review upstream diff, merge if clean |
 | Sync PR, patch-file warning | Run tests + clippy locally first, then review diff |
+| Several open sync PRs at once | The newest one has a `Supersedes` section and the older ones have a "Superseded by" comment. Review and merge the newest green PR, then close the older ones (the workflow never closes anything). |
+| Closed a sync PR and want it re-synced | Delete its `sync/upstream-<tag>` branch too, otherwise that tag stays skipped (section 1, *Closing a sync PR and re-syncing*). |
+| Banner says "overlap check failed, assume touched" | Not a pass. Treat `src/spec.rs` and `src/mcp/server/fetch_tool.rs` as touched and review them as for the `:warning:` alert. |
 | Draft sync PR (conflicts) | Checkout branch, resolve markers, push, mark ready, then review |
 | No PR after a scheduled run | Check Actions tab; if `needed=false` in the summary, nothing was needed. A Compare API error (network/auth) also exits `needed=false` and leaves the run green — check the decision step logs for a `compare status … error` line. |
 | Workflow run failed | Check the Actions log and identify the failing step. Two common causes are: (1) the merge produced conflicts (`exit 1` after opening a draft PR — look for the draft PR in pull requests) or (2) a pinned `upstream_tag` that does not exist on the upstream repo. Other steps can also fail — e.g. network errors during latest-release detection, fetch/push failures, or `gh pr create` errors — so always inspect the failing step's log output for the actual error (`open-sync-pr.py` also repeats `gh`'s stderr in an `::error::` annotation, which is visible on the run page even without log access). A transient Compare API error is **not** a failed run — it exits successfully with `needed=false` (see row above). **If the run failed at "Open PR" after "Push sync branch" succeeded**, `sync/upstream-<tag>` is already on origin with no PR: do not delete the branch. Re-run the workflow (or wait for the next scheduled run) — the "Check for existing sync PR" step sees the branch has no PR and opens it (section 1, *Idempotency and recovery*). You can also open the PR by hand from that branch. |

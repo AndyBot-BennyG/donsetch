@@ -12,6 +12,14 @@ Modes:
   --check    Only look for an existing PR for SYNC_BRANCH; never creates one.
              Writes pr_exists, pr_state and pr_url to GITHUB_OUTPUT.
 
+Stacked sync PRs: .upstream-sync-ref only advances when a sync PR is merged, so a
+release that lands while an earlier sync PR is still open opens another PR from
+the same checkpoint, and the new PR contains everything in the older ones. Before
+creating the PR this script lists the OPEN PRs whose head is sync/upstream-<older
+version>, names them in the new PR body ("Supersedes #A, #B") and, after the PR
+exists, posts a "superseded by #N" comment on each. It never closes, merges or
+edits those PRs: a human decides what to close. Comment failures only warn.
+
 Every `gh` call passes `--repo <fork>` explicitly (GITHUB_REPOSITORY). The
 workflow adds a git remote named `upstream` (the upstream project), and without
 an explicit repo `gh` can resolve the base repository to the wrong remote or
@@ -31,8 +39,14 @@ Environment variables consumed:
                    ready ONLY if it is exactly
                    'chore(sync): merge upstream <UPSTREAM_TAG> into fork';
                    conflict, unreadable or any other subject -> draft.
-  PATCH_TOUCHED  - 'true' if src/spec.rs or fetch_tool.rs were changed upstream
-  PATCH_STAT     - `git diff --stat` output for the two patched files
+  PATCH_TOUCHED  - 'true'    src/spec.rs or fetch_tool.rs were changed upstream
+                   'false'   the check ran and found no change ("no overlap")
+                   'unknown' the check could not run
+                   FAIL-SAFE: ONLY an explicit 'false' yields the "no overlap"
+                   banner. 'unknown', empty/unset or any other value is rendered
+                   as "overlap check failed, assume touched".
+  PATCH_STAT     - `git diff --stat` output for the two patched files, or the
+                   reason the check failed
   RELEASE_NOTES  - upstream release-notes body text (may be empty)
   COMMIT_RANGE   - e.g. v4.10.2..v4.11.0
   UPSTREAM_REPO  - e.g. dondai44423/donsetch
@@ -104,6 +118,79 @@ def find_existing_pr(repo: str, branch: str) -> dict | None:
     rank = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
     prs.sort(key=lambda p: rank.get(p.get("state", ""), 3))
     return prs[0]
+
+
+SYNC_BRANCH_PREFIX = "sync/upstream-"
+
+
+def version_key(version: str) -> tuple[int, ...] | None:
+    """'v5.7.13' / '5.7.13' -> (5, 7, 13). None if it is not plain dotted numbers."""
+    v = version.strip()
+    if v[:1] in ("v", "V"):
+        v = v[1:]
+    parts = v.split(".")
+    if not v or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def find_superseded_prs(repo: str, sync_branch: str, upstream_tag: str) -> list[dict]:
+    """OPEN same-repo PRs from sync/upstream-<strictly older version>.
+
+    Fail safe in the other direction: a PR is only named when BOTH versions parse
+    and the other one is strictly older. A newer (or unparseable, or identical)
+    sync PR is never described as superseded.
+    """
+    new_key = version_key(upstream_tag)
+    if new_key is None:
+        return []
+    out = gh(
+        "pr", "list",
+        "--repo", repo,
+        "--state", "open",
+        "--json", "number,url,headRefName,isCrossRepository",
+        "--limit", "100",
+    )
+    try:
+        prs = json.loads(out or "[]")
+    except json.JSONDecodeError:
+        annotate_error(f"Could not parse `gh pr list` output: {out[:200]}")
+        sys.exit(1)
+    found = []
+    for p in prs:
+        head = p.get("headRefName", "")
+        if p.get("isCrossRepository") or head == sync_branch or not head.startswith(SYNC_BRANCH_PREFIX):
+            continue
+        old_key = version_key(head[len(SYNC_BRANCH_PREFIX):])
+        if old_key is not None and old_key < new_key:
+            found.append({**p, "_key": old_key})
+    found.sort(key=lambda p: p["_key"])
+    return found
+
+
+def pr_number(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def comment_superseded(repo: str, old_prs: list[dict], new_url: str, upstream_tag: str, current_ref: str) -> None:
+    """Best effort: the new PR already exists, so a comment failure only warns."""
+    new_num = pr_number(new_url)
+    body = (
+        f"Superseded by #{new_num} ({upstream_tag}). That PR merges the newer upstream "
+        f"release from the same checkpoint (`{current_ref}`), so it contains everything in this "
+        "one. Nothing was closed automatically: a human decides. Once #"
+        f"{new_num} is merged this PR has nothing left to add and can be closed; delete its "
+        "`sync/upstream-*` branch too if a re-sync of that tag is ever wanted."
+    )
+    for p in old_prs:
+        result = subprocess.run(
+            ["gh", "pr", "comment", str(p["number"]), "--repo", repo, "--body", body],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            print(f"::warning::Could not comment on superseded PR #{p['number']}: {result.stderr.strip()}")
+        else:
+            print(f"Commented on superseded PR #{p['number']}.")
 
 
 def expected_clean_subject(upstream_tag: str) -> str:
@@ -193,7 +280,10 @@ def main() -> None:
         merge_clean = merge_clean_raw == "true"
     else:
         merge_clean = branch_merge_is_clean(sync_branch, upstream_tag)
-    patch_touched = env("PATCH_TOUCHED", "false").lower() == "true"
+    # Fail safe: only an explicit "false" means "no overlap".
+    patch_state = env("PATCH_TOUCHED").lower()
+    if patch_state not in ("true", "false"):
+        patch_state = "unknown"
     patch_stat = env("PATCH_STAT")
     release_notes = env("RELEASE_NOTES", "No release notes available.")
     commit_range = env("COMMIT_RANGE")
@@ -207,7 +297,7 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     # Patch-file section
     # ------------------------------------------------------------------ #
-    if patch_touched:
+    if patch_state == "true":
         patch_section = textwrap.dedent("""\
             ### :warning: Patch-file alert: upstream touched our patched files
 
@@ -222,6 +312,22 @@ def main() -> None:
             carefully to confirm our patch is intact and no semantic conflict was
             silently dropped.
         """).format(current_ref=current_ref, upstream_tag=upstream_tag, patch_stat=patch_stat)
+    elif patch_state == "unknown":
+        patch_section = textwrap.dedent("""\
+            ### :warning: Patch-file status: overlap check failed, assume touched
+
+            The automated check for changes to `src/spec.rs` and
+            `src/mcp/server/fetch_tool.rs` (the files carrying our raw HTML
+            passthrough patch) could not run for `{current_ref}`..`{upstream_tag}`.
+            **Treat both files as touched and give them extra scrutiny.** Compare
+            them yourself, e.g. `git diff {current_ref} {upstream_tag} -- src/spec.rs src/mcp/server/fetch_tool.rs`
+            against the upstream remote.
+
+            ```
+            {patch_stat}
+            ```
+        """).format(current_ref=current_ref, upstream_tag=upstream_tag,
+                    patch_stat=patch_stat or "(no detail available)")
     else:
         patch_section = textwrap.dedent("""\
             ### :white_check_mark: Patch-file status: no overlap
@@ -258,6 +364,24 @@ def main() -> None:
         draft_flag = ["--draft"]
 
     # ------------------------------------------------------------------ #
+    # Older open sync PRs from the same checkpoint (listed, never closed)
+    # ------------------------------------------------------------------ #
+    superseded = find_superseded_prs(repo, sync_branch, upstream_tag)
+    if superseded:
+        refs = ", ".join(f"#{p['number']}" for p in superseded)
+        supersede_section = textwrap.dedent("""\
+            ### Supersedes {refs}
+
+            Older sync PRs are still open from the same checkpoint (`{current_ref}`).
+            This PR merges the newer release `{upstream_tag}` and contains their
+            changes. **Nothing was closed automatically**: after merging this PR, the
+            older ones can be closed (a note was left on each).
+
+        """).format(refs=refs, current_ref=current_ref, upstream_tag=upstream_tag)
+    else:
+        supersede_section = ""
+
+    # ------------------------------------------------------------------ #
     # PR body
     # ------------------------------------------------------------------ #
     compare_url = f"https://github.com/{upstream_repo}/compare/{commit_range}"
@@ -267,7 +391,7 @@ def main() -> None:
         This PR was opened automatically by the `sync-upstream` workflow.
         **Never auto-merged.** Review, resolve any conflicts, and merge manually.
 
-        {conflict_section}
+        {supersede_section}{conflict_section}
         {patch_section}
         ---
 
@@ -298,6 +422,7 @@ def main() -> None:
     """).format(
         current_ref=current_ref,
         upstream_tag=upstream_tag,
+        supersede_section=supersede_section,
         conflict_section=conflict_section,
         patch_section=patch_section,
         release_notes=release_notes,
@@ -322,6 +447,10 @@ def main() -> None:
     write_output("pr_url", pr_url)
     write_output("pr_created", "true")
     write_output("merge_clean", "true" if merge_clean else "false")
+    write_output("superseded", ",".join(str(p["number"]) for p in superseded))
+
+    if superseded:
+        comment_superseded(repo, superseded, pr_url, upstream_tag, current_ref)
 
 
 if __name__ == "__main__":

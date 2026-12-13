@@ -47,11 +47,24 @@ Actions run and a draft PR with the conflict details.
 
 If a `sync/upstream-<tag>` branch already exists on origin, the workflow skips
 branch creation and the push, then checks (`open-sync-pr.py --check`) whether a
-PR with that head exists in any state. If one does, it stops (no duplicates). If
+PR with that head exists in any state. If one does, it stops (no duplicates per
+tag; a closed PR still counts, so re-syncing a closed PR's tag needs its branch
+deleted). If
 none does -- e.g. a previous run pushed the branch but "Open PR" failed -- it
 opens the PR from the existing branch instead of skipping green. All `gh` calls
 pass `--repo $GITHUB_REPOSITORY`: the workflow adds an `upstream` remote, which
 `gh` could otherwise resolve as the PR base. Never auto-merges.
+
+## Stacked sync PRs (supersede)
+
+The checkpoint only advances on merge, so a release that lands while a sync PR is
+open opens another PR from the same checkpoint, containing the older one. When
+`open-sync-pr.py` opens the PR for tag X it lists the open `sync/upstream-<older
+version>` PRs in the body ("Supersedes #A, #B") and comments "superseded by #N"
+on each. Auto-closing was considered and rejected: the runbook says humans decide
+what to close, and a conflict draft may hold manual resolution work. Comment
+failures only warn (the PR already exists); a failure to *list* the open PRs
+fails the run like any other `gh` error.
 
 ## Patch-file risk surfacing
 
@@ -61,6 +74,13 @@ the divergence audit). The workflow runs `git diff --stat` scoped to just
 these two files between the old and new upstream tags, and surfaces the result
 prominently in the PR body so Ben knows at a glance whether extra scrutiny is
 needed.
+
+The check is `.github/scripts/check-patch-overlap.sh`. Both the last-synced tag
+and the new tag are fetched from the upstream remote first (the fork's own tags
+stop at v4.10.2, so neither is in the checkout). It is FAIL-SAFE: "no overlap" is
+printed only when `git diff` ran and produced nothing; any error gives
+`touched=unknown`, rendered as "overlap check failed, assume touched". An
+unset/unrecognised `PATCH_TOUCHED` is treated the same way in `open-sync-pr.py`.
 
 ## CI on sync PRs
 

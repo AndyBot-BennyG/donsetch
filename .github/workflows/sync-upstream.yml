@@ -16,6 +16,13 @@ name: Sync Upstream
 # an ::error:: if SYNC_PAT is missing; there is deliberately no fallback to
 # GITHUB_TOKEN. Setup steps: docs/upstream-sync.md, section 7.
 #
+# Stacked PRs: .upstream-sync-ref only advances when a sync PR is MERGED, so a
+# new release that lands while an earlier sync PR is still open opens another PR
+# from the same checkpoint. The new PR is a superset of the older ones. When it
+# is opened, open-sync-pr.py lists the older open sync/upstream-* PRs in the new
+# PR body ("Supersedes") and comments on each. It never closes anything: humans
+# decide what to close (docs/upstream-sync.md, section 1).
+#
 # Recovery: if sync/upstream-<tag> is already on origin (e.g. an earlier run
 # pushed it but "Open PR" failed), the run does NOT skip green. It looks for a
 # PR (open, merged or closed) whose head is that branch and, if there is none,
@@ -223,9 +230,19 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.upstream.outputs.tag }}"
+          BASE="${{ steps.current.outputs.ref }}"
           git remote add upstream "$UPSTREAM_URL"
           git fetch upstream "refs/tags/${TAG}:refs/tags/${TAG}" --no-tags
           echo "Fetched upstream tag $TAG"
+          # The fork's own tags stop at v4.10.2, so the last-synced tag (BASE)
+          # is NOT in the checkout. The overlap check diffs BASE..TAG and needs
+          # both. A failure here must not abort the sync: the overlap step then
+          # cannot run and reports "check failed, assume touched" (fail-safe).
+          if git fetch upstream "refs/tags/${BASE}:refs/tags/${BASE}" --no-tags; then
+            echo "Fetched upstream base tag $BASE"
+          else
+            echo "::warning::Could not fetch base tag ${BASE} from upstream; the patch-file overlap check will report 'check failed, assume touched'."
+          fi
 
       - name: Create sync branch and merge
         if: >
@@ -267,23 +284,13 @@ jobs:
           (steps.decision.outputs.branch_exists != 'true' ||
            steps.pr_check.outputs.pr_exists != 'true')
         id: overlap
+        # Fail-safe: "no overlap" only if `git diff` ran and was empty. Any error
+        # (e.g. a tag missing from the checkout) -> touched=unknown, which the PR
+        # renders as "overlap check failed, assume touched". Logic and its tests:
+        # .github/scripts/check-patch-overlap.sh, scripts/test-sync-pr.sh.
         run: |
-          set -euo pipefail
-          TAG="${{ steps.upstream.outputs.tag }}"
-          BASE="${{ steps.current.outputs.ref }}"
-          DIFF=$(git diff "refs/tags/${BASE}..refs/tags/${TAG}" \
-            -- src/spec.rs src/mcp/server/fetch_tool.rs --stat 2>/dev/null || true)
-          if [ -n "$DIFF" ]; then
-            echo "touched=true" >> "$GITHUB_OUTPUT"
-            {
-              printf 'stat<<EODIFF\n'
-              echo "$DIFF"
-              printf 'EODIFF\n'
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "touched=false" >> "$GITHUB_OUTPUT"
-            printf 'stat=No changes to src/spec.rs or src/mcp/server/fetch_tool.rs between %s and %s.\n' "$BASE" "$TAG" >> "$GITHUB_OUTPUT"
-          fi
+          bash .github/scripts/check-patch-overlap.sh \
+            "${{ steps.current.outputs.ref }}" "${{ steps.upstream.outputs.tag }}"
 
       - name: Fetch release notes
         if: >
