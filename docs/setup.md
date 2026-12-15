@@ -33,6 +33,9 @@ The Linux ARM64 package omits ONNX because its native runtime deadlocks during l
 brew tap dondai44423/donsetch
 brew install donsetch
 
+# Hermes Agent: native plugin (auto-installs verified binary if missing).
+hermes plugins install dondai44423/donsetch/hermes-plugin
+
 # Pi: native tools, managed with pi update --extensions.
 pi install npm:donsetch
 
@@ -49,7 +52,7 @@ Homebrew and the [dsh plugin](https://github.com/dondai44423/donsetch-dsh) track
 Run `donsetch setup` in a terminal to open the interactive setup UI, or run a single command:
 
 ```bash
-donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect hermes          # Hermes Agent (native plugin; --keep-builtin-web keeps built-in web tools)
 donsetch setup connect opencode        # OpenCode (~/.config/opencode/opencode.json[c])
 donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
 donsetch setup connect pi              # Pi (native extension: pi install npm:donsetch)
@@ -71,7 +74,7 @@ Safety guarantees across every harness:
 | Command | Purpose |
 |---|---|
 | `donsetch setup [--project]` | Open interactive Crimson-Noir setup TUI (every write confirms first) |
-| `donsetch setup connect <agent\|all> [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
+| `donsetch setup connect <agent\|all> [--keep-builtin-web] [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
 | `donsetch setup remove <agent> [--project] [--dry-run] [--json]` | Remove DonSeTch cleanly from that harness (backs up original first) |
 | `donsetch setup status [--project] [--json]` | Inspect detected and connected harnesses |
 | `donsetch setup snippet [agent] [--http]` | Print manual copy-paste config with your exact binary path |
@@ -94,7 +97,15 @@ Standard MCP JSON (Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Winds
 }
 ```
 
-Hermes Agent (`~/.hermes/config.yaml` — honors `$HERMES_HOME`):
+Hermes Agent (recommended native plugin — honors `$HERMES_HOME`):
+
+```bash
+hermes plugins install dondai44423/donsetch/hermes-plugin
+# or via DonSeTch's interactive setup (press Tab/W to choose replace vs keep built-in web tools):
+donsetch setup connect hermes
+```
+
+The native Hermes plugin registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` with live schemas read directly from the `donsetch` binary, replaces Hermes's built-in `web` toolset by default (`agent.disabled_toolsets: [web]`, reversible with `/donsetch builtin-web on` or `--keep-builtin-web`), seeds an editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (permanently staying removed if deleted), keeps binary updates **bounded to the plugin** by default (`sync_with_plugin: true`, `auto_update: false` — the binary updates when you update the Hermes plugin, never on its own; switch anytime with `/donsetch auto-update [bounded|on|off]`), and exposes `/donsetch [status|test|update|auto-update|builtin-web|browser|skill]` and `hermes donsetch ...`. If you prefer raw MCP over stdio instead of the native plugin, add to `~/.hermes/config.yaml`:
 
 ```yaml
 mcp_servers:
@@ -149,7 +160,7 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
+Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades without downgrading a newer installed copy; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 
@@ -283,5 +294,6 @@ For development, use the [contributor build ladder](../CONTRIBUTING.md#developme
 | Screenshot cannot launch | Run `doctor`, install Chromium/Chrome/Edge, or set `browser.chromium_path`. |
 | Search or egress is degraded | Run `doctor --deep`; inspect source status and [proxy checks](proxies.md#troubleshooting). |
 | A client still runs the old binary | Restart its MCP process after updating. |
+| `*.old-<pid>-<number>` files beside `donsetch.exe` (Windows) | Older versions that running MCP servers were started from. The next update or rollback after those servers exit deletes them. |
 
 `donsetch doctor --fix` repairs mechanical problems it can identify. `--json` adds machine-readable checks. `donsetch update` (`--check`, `--force`) installs or refreshes a release; `donsetch rollback` (`--check`) restores the previous binary. A major-version update asks for explicit confirmation; `--yes` is the unattended opt-in.

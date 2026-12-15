@@ -10,9 +10,46 @@
 //! Returns None for non-HN pages or non-item pages (listings flow
 //! through generic DonSift + prose-table walking).
 
+use std::sync::LazyLock;
+
 use scraper::{ElementRef, Html, Selector};
 
 use super::{ContentKind, ExtractOptions, Extracted, inline};
+
+static SEL_COMTR: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("tr.athing.comtr").expect("static selector"));
+static SEL_FATITEM: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("table.fatitem").expect("static selector"));
+static SEL_DIV_COMMTEXT: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.commtext").expect("static selector"));
+static SEL_COMMTEXT: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".commtext").expect("static selector"));
+static SEL_HNUSER: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a.hnuser").expect("static selector"));
+static SEL_AGE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("span.age").expect("static selector"));
+static SEL_ONSTORY_A: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("span.onstory a").expect("static selector"));
+static SEL_TD_TITLE_A: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td.title a").expect("static selector"));
+static SEL_STORY_TITLE: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("tr.athing.submission td.title a.title-link, tr.athing td.title:last-child a")
+        .expect("static selector")
+});
+static SEL_TITLE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("title").expect("static selector"));
+static SEL_SUBMISSION_LINK: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("tr.athing.submission a.title-link").expect("static selector")
+});
+static SEL_SUBTEXT: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td.subtext").expect("static selector"));
+static SEL_SCORE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("span.score").expect("static selector"));
+static SEL_A: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a").expect("static selector"));
+static SEL_TOPTEXT: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.toptext, td.toptext").expect("static selector"));
+static SEL_IND_IMG: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td.ind img").expect("static selector"));
 
 /// Max comments rendered before truncating (threads can run deep).
 const MAX_COMMENTS: usize = 150;
@@ -28,9 +65,8 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     }
 
     let doc = Html::parse_document(html);
-    let comtr = Selector::parse("tr.athing.comtr").ok()?;
     let comments: Vec<ElementRef> = doc
-        .select(&comtr)
+        .select(&SEL_COMTR)
         .filter(|tr| {
             // "noshow" rows are collapsed/deleted branches; "coll"
             // are collapsed-but-present. Keep coll, drop noshow.
@@ -48,31 +84,31 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
 /// Comment permalink: `table.fatitem` with one comment (comhead +
 /// div.commtext), plus "on: <story>" context. 2026 HN shape.
 fn extract_permalink(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
-    let fat = doc.select(&Selector::parse("table.fatitem").ok()?).next()?;
-    let commtext = fat.select(&Selector::parse("div.commtext").ok()?).next()?;
+    let fat = doc.select(&SEL_FATITEM).next()?;
+    let commtext = fat.select(&SEL_DIV_COMMTEXT).next()?;
     let text = inline::markdown(commtext, url, opts).0;
     if text.trim().is_empty() {
         return None;
     }
     let author = fat
-        .select(&Selector::parse("a.hnuser").ok()?)
+        .select(&SEL_HNUSER)
         .next()
         .map(|a| inline::plain(a))
         .unwrap_or_default();
     let age = fat
-        .select(&Selector::parse("span.age").ok()?)
+        .select(&SEL_AGE)
         .next()
         .map(|a| inline::plain(a))
         .unwrap_or_default();
     // Story context: <span class="onstory">on: <a>Story Title</a>
     let story = fat
-        .select(&Selector::parse("span.onstory a").ok()?)
+        .select(&SEL_ONSTORY_A)
         .next()
         .map(|a| (inline::plain(a), a.value().attr("href").map(String::from)))
         .or_else(|| {
             // The fatitem may be a story submission itself: its own
             // title link IS the story.
-            fat.select(&Selector::parse("td.title a").ok()?)
+            fat.select(&SEL_TD_TITLE_A)
                 .next()
                 .map(|a| (inline::plain(a), a.value().attr("href").map(String::from)))
         });
@@ -158,51 +194,44 @@ fn extract_thread(
 ) -> Option<Extracted> {
     // ── Story header ──
     let title = doc
-        .select(
-            &Selector::parse(
-                "tr.athing.submission td.title a.title-link, tr.athing td.title:last-child a",
-            )
-            .ok()?,
-        )
+        .select(&SEL_STORY_TITLE)
         .next()
         .map(|a| inline::plain(a))
         .filter(|t| !t.is_empty())
         .or_else(|| {
-            doc.select(&Selector::parse("title").unwrap())
-                .next()
-                .map(|t| {
-                    t.text()
-                        .collect::<String>()
-                        .trim_end_matches("| Hacker News")
-                        .trim()
-                        .to_string()
-                })
+            doc.select(&SEL_TITLE).next().map(|t| {
+                t.text()
+                    .collect::<String>()
+                    .trim_end_matches("| Hacker News")
+                    .trim()
+                    .to_string()
+            })
         })?;
 
     let link = doc
-        .select(&Selector::parse("tr.athing.submission a.title-link").ok()?)
+        .select(&SEL_SUBMISSION_LINK)
         .next()
         .and_then(|a| a.value().attr("href"))
         .and_then(|h| inline::absolutize(url, h))
         .unwrap_or_else(|| url.to_string());
 
     // Subtext: points · author · age · comment count.
-    let subtext = doc.select(&Selector::parse("td.subtext").ok()?).next();
+    let subtext = doc.select(&SEL_SUBTEXT).next();
     let points = subtext
-        .and_then(|s| s.select(&Selector::parse("span.score").ok()?).next())
+        .and_then(|s| s.select(&SEL_SCORE).next())
         .map(|p| inline::plain(p))
         .unwrap_or_default();
     let author = subtext
-        .and_then(|s| s.select(&Selector::parse("a.hnuser").ok()?).next())
+        .and_then(|s| s.select(&SEL_HNUSER).next())
         .map(|a| inline::plain(a))
         .unwrap_or_default();
     let age = subtext
-        .and_then(|s| s.select(&Selector::parse("span.age").ok()?).next())
+        .and_then(|s| s.select(&SEL_AGE).next())
         .map(|a| inline::plain(a))
         .unwrap_or_default();
     let comment_count = subtext
         .map(|s| {
-            s.select(&Selector::parse("a").unwrap())
+            s.select(&SEL_A)
                 .map(|a| inline::plain(a))
                 .find(|t| t.ends_with("comments") || t.ends_with("comment"))
                 .unwrap_or_default()
@@ -235,10 +264,7 @@ fn extract_thread(
     md.push_str(&format!("{link}\n\n"));
 
     // Self-post text (Ask HN etc.): .toptext.
-    if let Some(op) = doc
-        .select(&Selector::parse("div.toptext, td.toptext").ok()?)
-        .next()
-    {
+    if let Some(op) = doc.select(&SEL_TOPTEXT).next() {
         let t = inline::markdown(op, url, opts).0;
         if !t.is_empty() {
             md.push_str(&t);
@@ -247,15 +273,21 @@ fn extract_thread(
     }
 
     // ── Comments ──
-    let ind_sel = Selector::parse("td.ind img").ok()?;
-    let head_user = Selector::parse("a.hnuser").ok()?;
-    let head_age = Selector::parse("span.age").ok()?;
-    let commtext = Selector::parse(".commtext").ok()?;
+    let ind_sel = &*SEL_IND_IMG;
+    let head_user = &*SEL_HNUSER;
+    let head_age = &*SEL_AGE;
+    let commtext = &*SEL_COMMTEXT;
 
-    let mut parsed_comments: Vec<Comment> = Vec::with_capacity(comments.len());
-    for tr in comments.iter().take(MAX_COMMENTS) {
+    let has_focus = opts.focus.as_ref().is_some_and(|q| !q.trim().is_empty());
+    let parse_limit = if has_focus {
+        comments.len()
+    } else {
+        MAX_COMMENTS
+    };
+    let mut parsed_comments: Vec<Comment> = Vec::with_capacity(comments.len().min(parse_limit));
+    for tr in comments.iter().take(parse_limit) {
         let depth = tr
-            .select(&ind_sel)
+            .select(ind_sel)
             .next()
             .and_then(|img| img.value().attr("width"))
             .and_then(|w| w.parse::<usize>().ok())
@@ -264,17 +296,17 @@ fn extract_thread(
         // The comhead (author/age) and commtext live in the row's
         // default td; selecting within the tr is enough.
         let author = tr
-            .select(&head_user)
+            .select(head_user)
             .next()
             .map(|a| inline::plain(a))
             .unwrap_or_else(|| "[deleted]".into());
         let age = tr
-            .select(&head_age)
+            .select(head_age)
             .next()
             .map(|a| inline::plain(a))
             .unwrap_or_default();
         let text = tr
-            .select(&commtext)
+            .select(commtext)
             .next()
             .map(|c| inline::markdown(c, url, opts).0)
             .unwrap_or_default();
@@ -311,6 +343,7 @@ fn extract_thread(
             .collect();
         if matched.is_empty() {
             focus_missed = true;
+            parsed_comments.truncate(MAX_COMMENTS);
         } else {
             let kept = matched.len();
             md.push_str(&format!(
@@ -319,6 +352,7 @@ fn extract_thread(
                 parsed_comments.len()
             ));
             parsed_comments = matched;
+            parsed_comments.truncate(MAX_COMMENTS);
         }
     }
 
@@ -491,6 +525,40 @@ mod tests {
                 &ExtractOptions::default()
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn focus_searches_comments_past_max_comments_cap() {
+        let mut rows = String::new();
+        for i in 0..160 {
+            let body = if i == 155 {
+                "The secret needle_token_155 lives past comment 150."
+            } else {
+                "Ordinary background discussion comment."
+            };
+            rows.push_str(&format!(
+                r#"<tr class="athing comtr" id="{i}"><td><table><tr>
+                  <td class="ind"><img src="s.gif" width="0"></td>
+                  <td class="default"><a class="hnuser">u{i}</a><span class="age">1h</span>
+                  <div class="commtext">{body}</div></td></tr></table></td></tr>"#
+            ));
+        }
+        let html = format!(
+            r#"<html><body><table>
+              <tr class="athing"><td class="title"><span class="titleline"><a href="https://example.com">Big Thread</a></span></td></tr>
+              <tr><td class="subtext"><span class="score">100 points</span></td></tr>
+            </table><table class="comment-tree">{rows}</table></body></html>"#
+        );
+        let opts = ExtractOptions {
+            focus: Some("needle_token_155".into()),
+            ..ExtractOptions::default()
+        };
+        let ex = extract(&html, "https://news.ycombinator.com/item?id=999", &opts).unwrap();
+        assert!(
+            ex.markdown.contains("needle_token_155"),
+            "focus must search comments past MAX_COMMENTS:\n{}",
+            ex.markdown
         );
     }
 }
