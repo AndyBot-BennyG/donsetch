@@ -12,11 +12,25 @@ use crate::crawl::frontier;
 use crate::crawl::sitemap::{self, Robots, SitemapEntry};
 use crate::crawl::{FetchedPage, PageFetcher, SeedFailure};
 use crate::detect::walls::Verdict;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Read;
 use std::time::Instant;
 use url::Url;
+
+/// Collect an element's visible text with whitespace collapsed in a single pass
+/// (avoids allocating an intermediate `String` + `Vec<&str>` per anchor link).
+fn collapse_el_text(el: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    for chunk in el.text() {
+        for word in chunk.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
 
 /// A map's inventory reads: robots (preflight, not counted here), llms.txt,
 /// the sitemap, one child, the page list or the seed fallback.
@@ -536,27 +550,26 @@ impl<'a> Collector<'a> {
         // Scraper's Html/Selector are not Send: extract every href inside a
         // synchronous block and drop the document before the feed await.
         let (links, feed_href) = {
+            static A_HREF_SEL: std::sync::LazyLock<Selector> =
+                std::sync::LazyLock::new(|| Selector::parse("a[href]").expect("static selector"));
+            static FEED_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                Selector::parse(
+                    "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
+                )
+                .expect("static selector")
+            });
             let doc = Html::parse_document(&html);
             let mut links = Vec::new();
-            if let Ok(selector) = Selector::parse("a[href]") {
-                for el in doc.select(&selector) {
-                    if let Some(href) = el.value().attr("href") {
-                        let text = el.text().collect::<String>();
-                        let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                        links.push((href.to_string(), label));
-                    }
+            for el in doc.select(&A_HREF_SEL) {
+                if let Some(href) = el.value().attr("href") {
+                    links.push((href.to_string(), collapse_el_text(el)));
                 }
             }
-            let feed_href = Selector::parse(
-                "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
-            )
-            .ok()
-            .and_then(|selector| {
-                doc.select(&selector)
-                    .next()
-                    .and_then(|e| e.value().attr("href"))
-                    .map(str::to_string)
-            });
+            let feed_href = doc
+                .select(&FEED_LINK_SEL)
+                .next()
+                .and_then(|e| e.value().attr("href"))
+                .map(str::to_string);
             (links, feed_href)
         };
         for (href, label) in links {
@@ -631,15 +644,14 @@ impl<'a> Collector<'a> {
             let html = text_of(&page);
             let base = Url::parse(&page.url).unwrap_or_else(|_| self.opts.seed.clone());
             let links = {
+                static A_HREF_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                    Selector::parse("a[href]").expect("static selector")
+                });
                 let doc = Html::parse_document(&html);
                 let mut links = Vec::new();
-                if let Ok(selector) = Selector::parse("a[href]") {
-                    for el in doc.select(&selector) {
-                        if let Some(href) = el.value().attr("href") {
-                            let text = el.text().collect::<String>();
-                            let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                            links.push((href.to_string(), label));
-                        }
+                for el in doc.select(&A_HREF_SEL) {
+                    if let Some(href) = el.value().attr("href") {
+                        links.push((href.to_string(), collapse_el_text(el)));
                     }
                 }
                 links
@@ -651,12 +663,12 @@ impl<'a> Collector<'a> {
     }
 
     fn feed(&mut self, page: &FetchedPage, base: &Url) {
+        static FEED_ITEM_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+            Selector::parse("item link, entry link").expect("static selector")
+        });
         let text = text_of(page);
         let doc = Html::parse_document(&text);
-        let Ok(selector) = Selector::parse("item link, entry link") else {
-            return;
-        };
-        for el in doc.select(&selector) {
+        for el in doc.select(&FEED_ITEM_LINK_SEL) {
             if let Some(href) = el.value().attr("href") {
                 self.add(href, None, None, "feed", base);
             } else {
@@ -684,6 +696,22 @@ impl<'a> Collector<'a> {
                 self.filtered.other += 1;
                 continue;
             };
+            // Scope and robots run before locale dedup so an out-of-scope or
+            // disallowed translation can never claim a locale slot and shadow
+            // an allowed twin, nor bypass scope/robots when matching seed_locale.
+            if !frontier::scope_allowed(u.path(), self.opts.include, self.opts.exclude) {
+                self.filtered.scope += 1;
+                continue;
+            }
+            if self.opts.respect_robots
+                && self
+                    .opts
+                    .robots
+                    .is_some_and(|robots| !robots.allows_url(&u))
+            {
+                self.filtered.robots += 1;
+                continue;
+            }
             // One page per translation. The locale-canonical key collapses
             // /en/x, /de/x and an unprefixed twin; when the seed names a
             // locale, its variant is the one kept even if a sibling sorts
@@ -706,19 +734,6 @@ impl<'a> Collector<'a> {
                 continue;
             }
             locale_owner.insert(lcanon, key.clone());
-            if !frontier::scope_allowed(u.path(), self.opts.include, self.opts.exclude) {
-                self.filtered.scope += 1;
-                continue;
-            }
-            if self.opts.respect_robots
-                && self
-                    .opts
-                    .robots
-                    .is_some_and(|robots| !robots.allows_url(&u))
-            {
-                self.filtered.robots += 1;
-                continue;
-            }
             kept.insert(key, entry);
         }
         self.sources.clear();
@@ -876,14 +891,7 @@ fn first_segment_is(u: &Url, locale: &str) -> bool {
 }
 
 fn text_of(page: &FetchedPage) -> String {
-    let bytes = if page.body.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        let mut decoder = flate2::read::GzDecoder::new(&page.body[..]);
-        let _ = decoder.read_to_end(&mut out);
-        out
-    } else {
-        page.body.clone()
-    };
+    let bytes = crate::crawl::sitemap::maybe_gunzip(&page.body);
     String::from_utf8_lossy(&bytes)
         .trim_start_matches('\u{feff}')
         .to_string()

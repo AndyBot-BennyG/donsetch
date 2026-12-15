@@ -72,7 +72,7 @@ The first `donsetch` command downloads a SHA256-verified release binary (includi
 | Platform / Agent | Install or connect |
 |---|---|
 | **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` *(or `donsetch settings server`)* |
-| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **Hermes Agent** *(native plugin)* | `hermes plugins install dondai44423/donsetch/hermes-plugin` *(or `donsetch setup connect hermes`)* |
 | **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
 | **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
 | **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
@@ -83,7 +83,7 @@ The first `donsetch` command downloads a SHA256-verified release binary (includi
 | **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
 | **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
 
-Pi and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
+Hermes Agent, Pi, and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
 
 ### 2. Connect your agent
 
@@ -94,7 +94,7 @@ Run **`donsetch setup`** in your terminal to open the interactive setup UI: pick
 Or connect in a single non-interactive command (works on Linux, macOS, and Windows):
 
 ```bash
-donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect hermes          # Hermes Agent (native plugin; add --keep-builtin-web to keep built-in web tools)
 donsetch setup connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
 donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
 donsetch setup connect pi              # Pi (native extension)
@@ -105,7 +105,7 @@ donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
 donsetch setup connect all             # Auto-connect every detected agent on this machine
 ```
 
-Useful flags: `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
+Useful flags: `--keep-builtin-web` (Hermes Agent only — keep Hermes's built-in `web` tools alongside DonSeTch instead of replacing them; toggleable interactively in `donsetch setup` with `Tab` / `W`), `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
 
 *(`donsetch mcp` always starts the MCP server daemon — never the config editor. When started directly in a terminal, it prints a one-line hint pointing to `donsetch setup` on stderr and keeps serving on stdio.)*
 
@@ -126,14 +126,16 @@ Prefer to edit your config by hand or using another MCP host? Run **`donsetch se
 }
 ```
 
-**Hermes Agent** (`~/.hermes/config.yaml`):
+**Hermes Agent** *(native plugin — recommended)*:
 
-```yaml
-mcp_servers:
-  donsetch:
-    command: "donsetch"
-    args: ["mcp", "--supervised"]
+```bash
+hermes plugins install dondai44423/donsetch/hermes-plugin
 ```
+
+Zero Python dependencies and zero API keys: registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` natively (auto-discovering schemas from your `donsetch` binary and auto-downloading a SHA-256 verified release binary matching the plugin if missing), replaces Hermes's built-in `web` tools cleanly by default (toggle anytime via `/donsetch builtin-web on` or `Tab`/`W` in `donsetch setup`), seeds an optional editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (stays gone permanently if deleted), and uses **bounded updates by default** — the binary does not auto-update on its own, and syncs automatically when you update the Hermes plugin (`hermes plugins update donsetch`, or toggle with `/donsetch auto-update [bounded|on|off]`). Manage in chat with `/donsetch [status|test|update|auto-update|builtin-web|browser|skill]`. *(Manual MCP YAML fallback in `~/.hermes/config.yaml` is also printed by `donsetch setup snippet hermes`.)*
+
+> [!TIP]
+> **Using Hermes Agent? Replace its built-in web tools — it takes 1–2 minutes and the quality gap is huge.** In a head-to-head test across 3 searches and 10 real-world fetch targets (Reddit, StackOverflow, GitHub Discussions, Reuters, Python/FastAPI docs, Medium, arXiv PDF, Wikipedia), DonSeTch scored **8.6 / 10** vs. **4.8 / 10** for Hermes's built-in `web_search` / `web_extract` — winning every category with primary-source search ranking, live Cloudflare/DataDome reads instead of bot walls or stale caches, structured forum/Q&A trees with intact code blocks, and focused ~1 KB reads instead of 50–135 KB dumps. **[Read the full Hermes head-to-head report →](docs/hermes-comparison.md)**
 
 **OpenCode** (`~/.config/opencode/opencode.json`):
 
@@ -232,7 +234,7 @@ When the local engine honestly cannot read a page — a challenge it cannot mint
 
 **The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
 
-**JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned.
+**JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned. A reply built from a replay is marked `fetch: replay` (`transport: "replay"` over MCP) and starts with a note that the page was not loaded. With `--replay-contract off` (`replay_contract: "off"` over MCP), the page is loaded, and the saved request is removed once the page was read.
 
 **Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
@@ -415,6 +417,7 @@ Settings live in `donsetch.toml`. Precedence: defaults → legacy environment �
 | [Proxies](docs/proxies.md) | Pool routing, environment proxies, credential formats, and diagnostics. |
 | [Architecture](docs/architecture.md) | Fetch, search, extraction, PDF, state, and the code behind them. |
 | [Measurements](docs/benchmarks.md) | Benchmark conditions and the live-web field report. |
+| [Hermes Agent comparison](docs/hermes-comparison.md) | Head-to-head benchmark vs. Hermes's built-in `web_search` / `web_extract` (8.6 vs. 4.8). |
 | [Firecrawl Cloud comparison](docs/firecrawl-comparison.md) | Fetch, crawl and search results, examples, environment, and methodology. |
 | [Local rules](docs/rules.md) | Refuse a host before fetching and give the agent your instructions. |
 | [Bright Data](docs/brightdata.md) | Optional SERP and Web Unlocker setup. |
