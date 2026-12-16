@@ -104,9 +104,8 @@ pub(crate) fn load_cache_disk() -> CacheMap {
     };
     let now_wall = now_unix();
     for (key, written, results, total, reports, quality) in entries {
-        // TTL is intent + recency keyed. Handles both modern keys
-        // (`{query}|{intent}|lang={tag}` / `byok|{query}|{intent}|lang={tag}`)
-        // and legacy two-part keys (`{query}|{intent}` / `byok|{query}|{intent}`).
+        // TTL is intent + recency keyed. The shared parser handles
+        // source-aware local keys, BYOK keys and legacy formats.
         let (qpart, intent) = super::parse_cache_key(&key);
         if !key.starts_with("byok|") && quality.confidence != super::quality::Confidence::High {
             continue;
@@ -197,6 +196,9 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
     for (e, t) in h.trust {
         trust.insert(e, t.clamp(0.2, 2.0));
     }
+    for (k, t) in h.trust_intent {
+        trust_intent.insert(k, t.clamp(0.2, 2.0));
+    }
     // Anti-amnesia: a store that has engine-global trust but no
     // per-intent samples (v1 files, or a fresh v2 write) seeds every
     // intent from the engine-global EWMA so a restart never re-learns
@@ -215,9 +217,6 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
                     .or_insert(*t);
             }
         }
-    }
-    for (k, t) in h.trust_intent {
-        trust_intent.insert(k, t.clamp(0.2, 2.0));
     }
     let now_wall = now_unix();
     for (e, (n, last)) in h.failures {
@@ -574,18 +573,17 @@ pub(crate) fn observe_outcome_miss(map: &mut OutcomeMap, class: &str, host: &str
 /// that chronically misses probes or yields thin pages is a weak
 /// source for the next click too.
 pub(crate) fn apply_outcome_demote(results: &mut [Merged], outcomes: &OutcomeMap) {
-    if !crate::config::cfg().search.outcome_feedback {
+    if !crate::config::cfg().search.outcome_feedback || outcomes.is_empty() {
         return;
     }
     for r in results.iter_mut() {
         let host = super::rank::host_of(&r.url);
         let key = quality_host_key(&host);
+        let suffix = format!("|{key}");
         let worst = outcomes
             .iter()
             .filter(|(k, q)| {
-                k.ends_with(&format!("|{key}"))
-                    && q.samples >= OUTCOME_MIN_SAMPLES
-                    && q.ewma <= 0.40
+                k.ends_with(&suffix) && q.samples >= OUTCOME_MIN_SAMPLES && q.ewma <= 0.40
             })
             .map(|(_, q)| q.ewma)
             .fold(None::<f32>, |acc, e| Some(acc.map_or(e, |a: f32| a.min(e))));

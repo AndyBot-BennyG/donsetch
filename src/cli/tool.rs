@@ -75,28 +75,24 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             _ => {}
         }
     }
-    let args_ref: &[String] = if matches!(cmd, "screenshot" | "search" | "fetch") {
-        let mut clean: Vec<String> = Vec::with_capacity(args.len());
-        let mut skip = false;
-        for (i, a) in args.iter().enumerate() {
-            if skip {
-                skip = false;
-                continue;
+    let cleaned_out_args: Option<Vec<String>> = if matches!(cmd, "screenshot" | "search" | "fetch")
+    {
+        match strip_out_flag(args) {
+            Ok((clean, seen, path)) => {
+                out_seen = seen;
+                out_path = path;
+                Some(clean)
             }
-            if a == "--out" {
-                skip = true;
-                out_seen = true;
-                out_path = args.get(i + 1).cloned();
-                continue;
+            Err(msg) => {
+                crate::diag!("[{cmd}] error: {msg}");
+                return EXIT_PERMANENT;
             }
-            if let Some(p) = a.strip_prefix("--out=") {
-                out_seen = true;
-                out_path = (!p.is_empty()).then(|| p.to_string());
-                continue;
-            }
-            clean.push(a.clone());
         }
-        Box::leak(clean.into_boxed_slice())
+    } else {
+        None
+    };
+    let args_ref: &[String] = if let Some(clean) = &cleaned_out_args {
+        clean
     } else if let Some(rewritten) = &crawl_verb {
         rewritten
     } else {
@@ -128,6 +124,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
             d.background_harvest = false;
+            d.cli = true;
             Arc::new(d)
         }
         Err(e) => {
@@ -267,39 +264,39 @@ async fn run_bulk_fetch(
     if let Some(s) = spin {
         s.stop();
     }
+    let rank_exit = |code: u8, worst: &mut u8| {
+        // transient(2) + walled(3) must not collapse to
+        // permanent(1): an agent gating on the exit code loses
+        // the retry distinction. Severity order: OK < walled <
+        // transient < permanent.
+        let sev = match code {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        let cur = match *worst {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        if sev > cur {
+            *worst = code;
+        }
+    };
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
-        let rank = |code: u8, worst: &mut u8| {
-            // transient(2) + walled(3) must not collapse to
-            // permanent(1): an agent gating on the exit code loses
-            // the retry distinction. Severity order: OK < walled <
-            // transient < permanent.
-            let sev = match code {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            let cur = match *worst {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            if sev > cur {
-                *worst = code;
-            }
-        };
         for (i, result) in results.iter().enumerate() {
             match result {
                 Ok(v) => {
                     let exit = exit_code_of(v);
-                    rank(exit, &mut worst);
+                    rank_exit(exit, &mut worst);
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(EXIT_PERMANENT, &mut worst);
+                    rank_exit(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -325,13 +322,11 @@ async fn run_bulk_fetch(
             match result {
                 Ok(v) => {
                     let code = render_result(v, false, quiet, "fetch");
-                    if code != EXIT_OK {
-                        worst_exit = code;
-                    }
+                    rank_exit(code, &mut worst_exit);
                 }
                 Err((code, msg)) => {
                     crate::diag!("[fetch] error (code {code}): {msg}");
-                    worst_exit = EXIT_PERMANENT;
+                    rank_exit(EXIT_PERMANENT, &mut worst_exit);
                 }
             }
         }
@@ -550,6 +545,13 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 && off > 0
             {
                 parts.push(format!("next_offset {off}"));
+            }
+            // The outcome for the saved contract after `--replay-contract off`.
+            // "used" marks a replay, for which the line has `fetch: replay`.
+            if let Some(fate) = sc.get("replay_contract").and_then(Value::as_str)
+                && fate != "used"
+            {
+                parts.push(format!("replay contract: {fate}"));
             }
             // A page the fetch read but found (almost) nothing on is not "ok":
             // the headline says what the meta says (`content_ok: false`).
@@ -962,6 +964,45 @@ pub fn print_tools_json() {
     println!("{list}");
 }
 
+/// Strip CLI-only `--out PATH` / `--out=PATH` before clap sees tool args,
+/// rejecting missing or flag-like values before any network work begins.
+fn strip_out_flag(args: &[String]) -> Result<(Vec<String>, bool, Option<String>), &'static str> {
+    let mut clean: Vec<String> = Vec::with_capacity(args.len());
+    let mut out_seen = false;
+    let mut out_path: Option<String> = None;
+    let mut skip = false;
+    for (i, a) in args.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "--out" {
+            let Some(next) = args.get(i + 1) else {
+                return Err("--out given without a path; nothing saved");
+            };
+            if next.is_empty() || next.starts_with('-') {
+                return Err(
+                    "--out requires a file path (use --out=<path> for names starting with '-')",
+                );
+            }
+            skip = true;
+            out_seen = true;
+            out_path = Some(next.clone());
+            continue;
+        }
+        if let Some(p) = a.strip_prefix("--out=") {
+            if p.is_empty() {
+                return Err("--out= given without a path; nothing saved");
+            }
+            out_seen = true;
+            out_path = Some(p.to_string());
+            continue;
+        }
+        clean.push(a.clone());
+    }
+    Ok((clean, out_seen, out_path))
+}
+
 // ── Tests ───────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1239,5 +1280,26 @@ mod tests {
         assert_eq!(env["ok"], json!(false));
         assert_eq!(env["error"]["kind"], json!("walled"));
         assert_eq!(env["url"], json!("https://example.com"));
+    }
+
+    #[test]
+    fn strip_out_flag_rejects_missing_or_flag_path_upfront() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(strip_out_flag(&s(&["https://example.com", "--out"])).is_err());
+        assert!(strip_out_flag(&s(&["https://example.com", "--out", "--json"])).is_err());
+        assert!(strip_out_flag(&s(&["https://example.com", "--out="])).is_err());
+
+        let (clean, seen, path) =
+            strip_out_flag(&s(&["https://example.com", "--out", "shot.png", "--json"])).unwrap();
+        assert!(seen);
+        assert_eq!(path.as_deref(), Some("shot.png"));
+        assert_eq!(clean, s(&["https://example.com", "--json"]));
+
+        // Explicit `--out=-weird.png` still allows a leading-dash filename.
+        let (clean2, seen2, path2) =
+            strip_out_flag(&s(&["https://example.com", "--out=-weird.png"])).unwrap();
+        assert!(seen2);
+        assert_eq!(path2.as_deref(), Some("-weird.png"));
+        assert_eq!(clean2, s(&["https://example.com"]));
     }
 }

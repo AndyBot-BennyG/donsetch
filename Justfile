@@ -221,6 +221,10 @@ tdist expression:
 npm-test:
     node --test --test-timeout=90000 npm/tests/*.test.js
 
+# Native Hermes Agent plugin offline unit & regression suite (stdlib unittest).
+hermes-test:
+    python3 -W error -m unittest -v tests/hermes_plugin_test.py
+
 # The heavy set on the shipped profile: soak, corpus, landmarks, live probes.
 heavy:
     {{budget}} cargo nextest run --cargo-profile dist-thin {{feat}} --ignore-default-filter -E '{{heavy_expr}}' --no-fail-fast
@@ -324,11 +328,12 @@ ship version:
     fi
     sed -i 's/^version = ".*"/version = "{{version}}"/' Cargo.toml
     sed -i 's/^  "version": ".*",/  "version": "{{version}}",/' npm/package.json
+    sed -i 's/^version: ".*"/version: "{{version}}"/' hermes-plugin/plugin.yaml
     cargo update -p donsetch --precise {{version}} >/dev/null
     grep -q 'version = "{{version}}"' Cargo.lock || {
         echo "ship: Cargo.lock did not take the bump"; exit 1
     }
-    git add Cargo.toml Cargo.lock npm/package.json CHANGELOG.md
+    git add Cargo.toml Cargo.lock npm/package.json hermes-plugin/plugin.yaml CHANGELOG.md
     # Idempotent: the manifests may already carry this version (a release
     # prepared ahead of its push); an empty commit would abort the ship.
     if ! git diff --cached --quiet; then
