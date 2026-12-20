@@ -335,7 +335,7 @@ function createReporter({ stream, log, warn, version, platKey, cacheNote }) {
           `  ${pal.emerald('\u2713')}  ${pal.bold('Installed   ')} ${pal.cyan(binaryPath)} ${pal.muted(`(${total})`)}\n` +
           `  ${rule}\n` +
           `  ${pal.crimson('\u25B8')}  ${pal.bold('Next steps:')}\n` +
-          `     ${pal.cyan('donsetch mcp     ')} ${pal.muted('Connect your AI agent (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex)')}\n` +
+          `     ${pal.cyan('donsetch setup   ')} ${pal.muted('Connect your AI agent (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex)')}\n` +
           `     ${pal.cyan('donsetch doctor  ')} ${pal.muted('Check your local environment & tools')}\n` +
           `     ${pal.cyan('donsetch settings')} ${pal.muted('Interactive settings for search, keys, proxies & browser')}\n\n`
         );
@@ -445,6 +445,9 @@ function requestThroughProxy(target, proxy, extraHeaders = {}) {
       method: 'CONNECT',
       path: authority,
       headers: connectHeaders,
+      // Dedicated one-shot socket: never ride Node's keep-alive globalAgent
+      // for raw HTTP CONNECT tunnels.
+      agent: false,
     });
     proxyReq.once('connect', (response, socket) => {
       if (response.statusCode !== 200) {
@@ -464,13 +467,26 @@ function requestThroughProxy(target, proxy, extraHeaders = {}) {
           'User-Agent': 'donsetch-npm-installer',
           ...extraHeaders,
         },
-        // No `agent` key: Node uses createConnection only when no agent
-        // is in use, and closes the tunnel socket once the response ends.
-        createConnection: () => tls.connect({
-          socket,
-          host: target.hostname,
-          servername: net.isIP(target.hostname) ? undefined : target.hostname,
-        }),
+        // An established CONNECT socket can already have handshake bytes
+        // waiting. Hand it to HTTP only after TLS verifies the peer so Node
+        // doesn't reject those bytes as a stale response from an idle socket.
+        createConnection: (_options, ready) => {
+          const secure = tls.connect({
+            socket,
+            host: target.hostname,
+            servername: net.isIP(target.hostname) ? undefined : target.hostname,
+          });
+          const timeout = () => secure.destroy(new Error('proxy TLS handshake timeout'));
+          function finish(err) {
+            secure.removeListener('timeout', timeout);
+            secure.removeListener('error', finish);
+            secure.removeListener('secureConnect', finish);
+            ready(err, secure);
+          }
+          secure.setTimeout(REQUEST_TIMEOUT_MS, timeout);
+          secure.once('error', finish);
+          secure.once('secureConnect', finish);
+        },
       }, resolve);
       req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('request timeout')));
       req.on('error', (err) => reject(tagTransportError(err)));
@@ -1051,6 +1067,36 @@ function unwritable(cause, binDir) {
   return error;
 }
 
+function parseSemverFromVersionOutput(text) {
+  const firstLine = String(text || '').split(/\r?\n/, 1)[0] || '';
+  const m = firstLine.match(/\bv?(\d+)\.(\d+)\.(\d+)\b/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function probeBladebroVersion(binPath) {
+  if (!fs.existsSync(binPath)) return null;
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, BLADE_NO_UPDATE_CHECK: '1' },
+    });
+    return parseSemverFromVersionOutput(out);
+  } catch (_) {
+    return null;
+  }
+}
+
+function isSemverGreater(a, b) {
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
 // Download, verify and land the pinned binary in `binDir`.
 //
 // Returns { status, binaryPath } where status is 'skipped', 'present',
@@ -1238,9 +1284,18 @@ async function install(opts = {}) {
       .filter((name) => name !== plat.binary)
       .concat([plat.binary]);
     for (const name of ordered) {
+      const stagedPath = path.join(extractDir, name);
+      const destPath = path.join(binDir, name);
+      if (name === 'bladebro' || name === 'bladebro.exe') {
+        const installedVer = probeBladebroVersion(destPath);
+        const bundledVer = probeBladebroVersion(stagedPath);
+        if (isSemverGreater(installedVer, bundledVer)) {
+          continue;
+        }
+      }
       landEntryAtomically(
-        path.join(extractDir, name),
-        path.join(binDir, name),
+        stagedPath,
+        destPath,
         platform
       );
     }

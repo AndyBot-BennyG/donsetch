@@ -172,7 +172,8 @@ fn bootstrap(script: &str) -> Option<Token> {
 fn response(body: &str) -> Result<Vec<Hit>, String> {
     let start = body.find('{').ok_or("empty-parse")?;
     let end = body.rfind('}').ok_or("empty-parse")? + 1;
-    let data: Value = serde_json::from_str(&body[start..end]).map_err(|_| "empty-parse")?;
+    let slice = body.get(start..end).ok_or("empty-parse")?;
+    let data: Value = serde_json::from_str(slice).map_err(|_| "empty-parse")?;
     if let Some(error) = data.get("error") {
         return Err(match error["code"].as_u64() {
             Some(429) => "rate-limited:900".into(),
@@ -275,6 +276,9 @@ pub(super) async fn task(
                 {
                     return Err(format!("rate-limited:{}", rest.as_secs()));
                 }
+                if out.status >= 500 {
+                    return Err(format!("http:{}", out.status));
+                }
                 if out.status != 200 {
                     return Err(format!("blocked:{}", out.status));
                 }
@@ -315,6 +319,9 @@ pub(super) async fn task(
         if let Some(rest) = super::verticals::throttle(SOURCE, out.status, &out.headers, &out.body)
         {
             return Err(format!("rate-limited:{}", rest.as_secs()));
+        }
+        if out.status >= 500 {
+            return Err(format!("http:{}", out.status));
         }
         if out.status != 200 {
             return Err(format!("blocked:{}", out.status));
@@ -448,6 +455,7 @@ mod tests {
             "blocked:403"
         );
         assert!(response("not JSON").is_err());
+        assert!(response("} before {").is_err());
         assert!(response(r#"_({"unexpected":"schema"});"#).is_err());
         assert_eq!(
             response(r#"_({"error":{"code":500}});"#).unwrap_err(),

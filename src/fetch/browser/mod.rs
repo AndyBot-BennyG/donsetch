@@ -376,7 +376,7 @@ impl Tier2 {
         };
         let pass1_ms = pass1_started.elapsed().as_millis() as u64;
         let text = String::from_utf8_lossy(&raw).into_owned();
-        let mut rendered = match render::read(&text).await {
+        let mut rendered = match render::read_in_lane(&text, &lease.home()).await {
             Ok(r) => r,
             Err(error) => {
                 self.pool.set_last_url(lease.id(), None);
@@ -395,17 +395,20 @@ impl Tier2 {
         }
 
         // Reject an obvious mid-render tab mismatch before deciding whether to
-        // reload, so we never reload another process's page.
-        if let Err(mismatch) = render::verify_render_ownership(
+        // reload, so we never reload another process's page. When a CDP sensor
+        // is active, defer rejection to the post-`sensor.finish()` ownership
+        // check below (which has real CDP `nav_events` to prove legitimate
+        // JS/meta-refresh cross-site redirects), but still suppress Pass-2 reload.
+        let pre_ownership_ok = render::verify_render_ownership(
             url,
             rendered.nav_url.as_deref(),
             rendered.final_url.as_deref(),
             &[],
-        ) {
+        );
+        if sensor.is_none()
+            && let Err(mismatch) = pre_ownership_ok
+        {
             self.pool.set_last_url(lease.id(), None);
-            if let Some(sensor) = sensor {
-                let _ = sensor.finish(Vec::new(), true).await;
-            }
             return Err(mismatch);
         }
 
@@ -416,7 +419,8 @@ impl Tier2 {
         let elapsed_after_p1 = started.elapsed();
         let post_pass1_left = budget.saturating_sub(elapsed_after_p1);
         let retry_elapsed_ceiling = Duration::from_secs(if cold { 20 } else { 16 });
-        let wants_reload = render::should_reload_challenge_with_hint(&rendered, url, hint);
+        let wants_reload = pre_ownership_ok.is_ok()
+            && render::should_reload_challenge_with_hint(&rendered, url, hint);
         btrace!(
             "render: pass 1 done in {pass1_ms}ms, read_chars {}, walled {:?}, wants reload {wants_reload}, left {}ms",
             rendered.read_chars,
@@ -450,7 +454,7 @@ impl Tier2 {
             {
                 let pass2_ms = pass2_started.elapsed().as_millis() as u64;
                 let retry_text = String::from_utf8_lossy(&retry_raw);
-                if let Ok(mut retried) = render::read(&retry_text).await
+                if let Ok(mut retried) = render::read_in_lane(&retry_text, &lease.home()).await
                     && (retried.read_chars > rendered.read_chars
                         || (retried.walled.is_none() && rendered.walled.is_some()))
                 {
@@ -490,10 +494,9 @@ impl Tier2 {
         let mut tab_parked = ONE_COMMAND_RENDER;
         let mut nav_events = Vec::new();
         if let Some(sensor) = sensor {
-            let mut cookie_urls = vec![url.to_string()];
-            if landed != url {
-                cookie_urls.push(landed.clone());
-            }
+            // Query only the canonical landed URL so a cross-host redirect
+            // never mixes pre-redirect site A's cookies into site B's jar.
+            let cookie_urls = vec![landed.clone()];
             // Read cookies first on the open CDP socket, then park the warm tab
             // back on `about:blank` + GC so the site's DOM/images/JS heap are
             // freed while Chrome, its profile, cookies, and stealth stay warm.
@@ -524,6 +527,44 @@ impl Tier2 {
                 }
                 self.pool.set_last_url(lease.id(), None);
                 return Err(mismatch);
+            }
+        }
+        // SSRF & local-rule gate on every main-frame URL the render actually
+        // reached (HTTP redirects, meta-refresh, or script navigations): never
+        // return, cache, or harvest a private/loopback/metadata/denied target.
+        // Scope CDP nav events to the main frame so third-party ad/Turnstile
+        // iframes blocked in /etc/hosts never cause false positives.
+        let mut reached_urls: Vec<&str> = vec![landed.as_str()];
+        if let Some(nav) = rendered.nav_url.as_deref()
+            && nav != landed
+            && (nav.starts_with("http://") || nav.starts_with("https://"))
+        {
+            reached_urls.push(nav);
+        }
+        let main_frame_id = nav_events
+            .iter()
+            .find(|ev| {
+                ev.url == url
+                    || ev.url == landed
+                    || rendered.nav_url.as_deref() == Some(ev.url.as_str())
+            })
+            .map(|ev| ev.frame_id.as_str());
+        if let Some(fid) = main_frame_id {
+            for ev in nav_events.iter().filter(|ev| ev.frame_id == fid) {
+                if (ev.url.starts_with("http://") || ev.url.starts_with("https://"))
+                    && !reached_urls.contains(&ev.url.as_str())
+                {
+                    reached_urls.push(ev.url.as_str());
+                }
+            }
+        }
+        for target in reached_urls {
+            if let Err(err) = crate::fetch::guards::ensure_url_safe(target).await {
+                if !tab_parked {
+                    let _ = cdp::park_lane_tab(&lease.home()).await;
+                }
+                self.pool.set_last_url(lease.id(), None);
+                return Err(format!("tier-2 redirect blocked: {err}"));
             }
         }
         // Never under the workaround: a separate command would start one more
