@@ -408,12 +408,18 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     saw_null
 }
 
-fn is_chrome_element(el: &scraper::node::Element) -> bool {
-    let tag = el.name();
-    if matches!(tag, "main" | "article") || el.attr("role") == Some("main") {
+/// `<main>`, `<article>` or `role=main`: always content, wherever it stands.
+fn is_content_landmark(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "main" | "article") || el.attr("role") == Some("main")
+}
+
+/// Frame chrome by the page author's own declaration: the tag or the ARIA
+/// role, never an id or class name.
+fn is_declared_chrome(el: &scraper::node::Element) -> bool {
+    if is_content_landmark(el) {
         return false;
     }
-    if matches!(tag, "nav" | "footer" | "aside" | "dialog" | "header") {
+    if matches!(el.name(), "nav" | "footer" | "aside" | "dialog" | "header") {
         return true;
     }
     if let Some(role) = el.attr("role") {
@@ -432,6 +438,17 @@ fn is_chrome_element(el: &scraper::node::Element) -> bool {
         ) {
             return true;
         }
+    }
+    false
+}
+
+/// Frame chrome by declaration, or by a common id or class name.
+fn is_chrome_element(el: &scraper::node::Element) -> bool {
+    if is_content_landmark(el) {
+        return false;
+    }
+    if is_declared_chrome(el) {
+        return true;
     }
     let id = el.attr("id").unwrap_or_default().to_ascii_lowercase();
     let class = el.attr("class").unwrap_or_default().to_ascii_lowercase();
@@ -537,6 +554,84 @@ pub fn content_text_chars(doc: &Html) -> usize {
     out.main_text_chars
 }
 
+/// The visible text of a subtree, split by where the page's markup puts it.
+/// Text nodes are separated by a space and otherwise as they stand.
+#[derive(Default)]
+pub(crate) struct TextRegions {
+    /// Outside declared frame chrome.
+    pub content: String,
+    /// The part of `content` inside `<main>`, `<article>` or `role=main`, each
+    /// text once however these nest.
+    pub main: String,
+    /// Inside declared frame chrome (nav, header, footer, aside, dialog and
+    /// the matching ARIA roles). A header or footer inside `<main>` or
+    /// `<article>` belongs to that content and is not chrome.
+    pub chrome: String,
+    /// Written by this crate from the wire transcript
+    /// (`synthesize::fuse_dom_and_transcript`), not by the page.
+    pub synthesized: String,
+}
+
+pub(crate) fn text_regions(node: ego_tree::NodeRef<'_, Node>) -> TextRegions {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Region {
+        Content,
+        Landmark,
+        Chrome,
+        Synthesized,
+    }
+    fn walk(node: ego_tree::NodeRef<'_, Node>, region: Region, out: &mut TextRegions) {
+        for child in node.children() {
+            match child.value() {
+                Node::Text(text) => {
+                    if region == Region::Landmark {
+                        out.main.push_str(text);
+                        out.main.push(' ');
+                    }
+                    let into = match region {
+                        Region::Content | Region::Landmark => &mut out.content,
+                        Region::Chrome => &mut out.chrome,
+                        Region::Synthesized => &mut out.synthesized,
+                    };
+                    into.push_str(text);
+                    into.push(' ');
+                }
+                Node::Element(el) => {
+                    if matches!(
+                        el.name(),
+                        "script" | "style" | "noscript" | "template" | "svg"
+                    ) || el.attr("hidden").is_some()
+                        || el.attr("aria-hidden") == Some("true")
+                    {
+                        continue;
+                    }
+                    let own_banner =
+                        region == Region::Landmark && matches!(el.name(), "header" | "footer");
+                    let next =
+                        if region == Region::Synthesized || el.attr("data-synthesized").is_some() {
+                            Region::Synthesized
+                        } else if is_content_landmark(el) {
+                            Region::Landmark
+                        } else if is_declared_chrome(el) && !own_banner {
+                            Region::Chrome
+                        } else {
+                            region
+                        };
+                    walk(child, next, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let region = match node.value().as_element() {
+        Some(el) if is_content_landmark(el) => Region::Landmark,
+        _ => Region::Content,
+    };
+    let mut out = TextRegions::default();
+    walk(node, region, &mut out);
+    out
+}
+
 fn walk_body(node: ego_tree::NodeRef<'_, Node>, in_chrome: bool, out: &mut ShellAssessment) {
     for child in node.children() {
         match child.value() {
@@ -623,24 +718,32 @@ pub struct InlineMaterialized {
 /// when an unhydrated shell already carries its full payload in HTML (e.g., Ashby's
 /// `window.__appData`, Inertia `data-page`, custom `window.__INITIAL_DATA__`).
 pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMaterialized> {
+    static SEL_TITLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("title").expect("title selector"));
+    static SEL_DATA_PAGE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-page]").expect("data-page selector"));
+    static SEL_DATA_PROPS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-props]").expect("data-props selector"));
+
     let doc = Html::parse_document(html);
-    let page_title = Selector::parse("title")
-        .ok()
-        .and_then(|s| doc.select(&s).next())
+    let page_title = doc
+        .select(&SEL_TITLE)
+        .next()
         .map(|n| n.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
     let mut candidates: Vec<(String, Value)> = Vec::new();
 
     // 1. Check `data-page` (Inertia.js) and `data-props` attributes on mount elements.
-    for attr_name in ["data-page", "data-props"] {
-        if let Ok(sel) = Selector::parse(&format!("[{attr_name}]")) {
-            for el in doc.select(&sel) {
-                if let Some(raw) = el.value().attr(attr_name) {
-                    if raw.len() >= 120 && raw.len() <= 8 * 1024 * 1024 {
-                        if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                            candidates.push((attr_name.to_string(), val));
-                        }
+    for (attr_name, sel) in [
+        ("data-page", &*SEL_DATA_PAGE),
+        ("data-props", &*SEL_DATA_PROPS),
+    ] {
+        for el in doc.select(sel) {
+            if let Some(raw) = el.value().attr(attr_name) {
+                if raw.len() >= 120 && raw.len() <= 8 * 1024 * 1024 {
+                    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                        candidates.push((attr_name.to_string(), val));
                     }
                 }
             }
@@ -648,38 +751,36 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
     }
 
     // 2. Scan `<script>` elements for JSON blocks and `window.<ident> = {...}` assignments.
-    if let Ok(script_sel) = Selector::parse("script") {
-        for script in doc.select(&script_sel) {
-            if script.value().attr("src").is_some() {
-                continue;
-            }
-            let ty = script
-                .value()
-                .attr("type")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if ty == "application/ld+json" || ty == "importmap" {
-                continue;
-            }
-            let raw: String = script.text().collect();
-            let trimmed = raw.trim();
-            if trimmed.len() < 120 || trimmed.len() > 8 * 1024 * 1024 {
-                continue;
-            }
-            if ty == "application/json" {
-                let label = script
-                    .value()
-                    .attr("id")
-                    .unwrap_or("script[application/json]")
-                    .to_string();
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    candidates.push((label, val));
-                }
-                continue;
-            }
-            scan_global_json_assignments(trimmed, &mut candidates);
+    for script in doc.select(&SEL_SCRIPT) {
+        if script.value().attr("src").is_some() {
+            continue;
         }
+        let ty = script
+            .value()
+            .attr("type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if ty == "application/ld+json" || ty == "importmap" {
+            continue;
+        }
+        let raw: String = script.text().collect();
+        let trimmed = raw.trim();
+        if trimmed.len() < 120 || trimmed.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        if ty == "application/json" {
+            let label = script
+                .value()
+                .attr("id")
+                .unwrap_or("script[application/json]")
+                .to_string();
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                candidates.push((label, val));
+            }
+            continue;
+        }
+        scan_global_json_assignments(trimmed, &mut candidates);
     }
 
     let mut best: Option<(usize, InlineMaterialized)> = None;
@@ -703,13 +804,14 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
 /// (a period followed by a space) or quoted text is prose; a key/value table of
 /// ids and counters is not.
 fn inline_document_has_substance(html: &str) -> bool {
+    static SEL_LI: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("li").expect("li selector"));
+    static SEL_P: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("p").expect("p selector"));
+    static SEL_TABLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("table").expect("table selector"));
+
     let document = Html::parse_document(html);
-    let count = |selector: &str| {
-        Selector::parse(selector)
-            .ok()
-            .map(|selector| document.select(&selector).count())
-            .unwrap_or(0)
-    };
     let text = document
         .root_element()
         .text()
@@ -720,10 +822,10 @@ fn inline_document_has_substance(html: &str) -> bool {
     // A list or a paragraph is a page even when it is short (a few job rows).
     // Without either, a metrics blob materializes as tables of ids and
     // counters: two or more tables and no prose is not the document.
-    if count("li") + count("p") > 0 {
+    if document.select(&SEL_LI).count() + document.select(&SEL_P).count() > 0 {
         return text.chars().count() >= 60;
     }
-    text.chars().count() >= 200 && count("table") < 2
+    text.chars().count() >= 200 && document.select(&SEL_TABLE).count() < 2
 }
 
 /// Scan inline JS for `window.X = {...}`, `globalThis.X = {...}`, `self.X = {...}`,

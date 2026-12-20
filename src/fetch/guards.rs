@@ -25,14 +25,10 @@ pub fn is_ssrf_host(host: &str) -> bool {
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return is_private_ip(&ip);
     }
-    // Well-known localhost names.
-    let h = host.to_lowercase();
-    h == "localhost"
-        || h == "localhost."
-        || h.ends_with(".localhost")
-        || h == "0.0.0.0"
-        || h == "[::1]"
-        || h == "::1"
+    // Well-known localhost names (strip trailing DNS root dot so `foo.localhost.`
+    // is caught the same as `foo.localhost`).
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "0.0.0.0" || h == "[::1]" || h == "::1"
 }
 
 /// IP-level SSRF check for post-resolution validation.
@@ -152,6 +148,20 @@ fn embedded_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         return Some(low(s[1], s[2]));
     }
     None
+}
+
+/// Display label only. Never turn a refused URL into a different request.
+/// Omit the whole address when userinfo is present or cannot be ruled out.
+pub(crate) fn display_fetch_url(raw: &str) -> &str {
+    if raw.contains('@')
+        && url::Url::parse(raw)
+            .ok()
+            .is_none_or(|url| !url.username().is_empty() || url.password().is_some())
+    {
+        "[URL omitted]"
+    } else {
+        raw
+    }
 }
 
 /// Centralized URL safety check (synchronous part).
