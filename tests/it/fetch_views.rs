@@ -72,7 +72,7 @@ fn site() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), hits)
 }
 
-fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
+pub(crate) fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("DONSETCH_") {
             cmd.env_remove(&k);
@@ -85,7 +85,7 @@ fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
 }
 
 /// One MCP session over stdio.
-struct Session {
+pub(crate) struct Session {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
@@ -93,7 +93,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(dir: &std::path::Path) -> Session {
+    pub(crate) fn open(dir: &std::path::Path) -> Session {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_donsetch"));
         cmd.arg("mcp")
             .stdin(Stdio::piped())
@@ -140,7 +140,7 @@ impl Session {
     }
 
     /// Call web_fetch: the [meta] state and the evidence text.
-    fn fetch(&mut self, arguments: Value) -> (Value, String) {
+    pub(crate) fn fetch(&mut self, arguments: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
@@ -349,4 +349,74 @@ fn the_cli_speaks_the_same_views() {
     let (ok, _, err) = run(&[&guide, "--stitch"]);
     assert!(!ok && err.contains("--stitch"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_options_point_to_the_right_tool_before_fetching() {
+    let (base, hits) = site();
+    let dir = temp_dir("stale-options");
+    let mut session = Session::open(&dir);
+    for (args, hint) in [
+        (json!({"url": base, "tier": "1"}), "tier2"),
+        (json!({"url": base, "mode": "map"}), "web_crawl"),
+    ] {
+        let (meta, text) = session.fetch(args);
+        assert_eq!(meta["code"], "fetch.invalid");
+        assert!(text.contains(hint), "{text}");
+    }
+    for (cmd, flag, hint) in [
+        ("fetch", "--tier", "--tier2 auto"),
+        ("fetch", "--mode", "crawl"),
+        ("search", "--tier", "remove --tier"),
+    ] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+        hermetic(&mut cli, &dir);
+        let out = cli.args([cmd, &base, flag, "1"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(hint), "{stderr}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let (meta, _) = session.fetch(json!({"url": base, "tier2": "auto", "max_chars": 400}));
+    let next = meta["next_offset"].as_u64().unwrap();
+    let action = meta["next_action"].as_str().unwrap();
+    assert!(action.contains(&format!("offset={next}")) && action.contains("focus"));
+    let (last, _) = session.fetch(json!({"url": base, "offset": next}));
+    assert!(last.get("next_action").is_none(), "{last}");
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fetch_refuses_url_credentials_without_echoing_them() {
+    let (base, hits) = site();
+    let dir = temp_dir("url-credentials");
+    let mut session = Session::open(&dir);
+    let private = base.replace("://", "://fixture-user:fixture-pass@");
+    let (meta, text) = session.fetch(json!({"url": private}));
+    assert_eq!(meta["code"], "guard.ssrf");
+    assert!(text.contains("Basic Auth"), "{text}");
+    assert!(!format!("{meta}{text}").contains("fixture-"));
+    let (batch, text) = session.fetch(json!({"url": [private, "invalid"]}));
+    assert_eq!(batch["results"][0]["code"], "guard.ssrf");
+    assert!(!format!("{batch}{text}").contains("fixture-"));
+    for flag in ["--json", "--quiet"] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+        hermetic(&mut cli, &dir);
+        let out = cli
+            .args(["fetch", &private, &private, flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        for bytes in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8(bytes).unwrap().contains("fixture-"));
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let public = format!("{base}/@user/guide");
+    let (meta, _) = session.fetch(json!({"url": public}));
+    assert_eq!(meta["url"], public);
+    assert!(hits.load(Ordering::SeqCst) > 0);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -95,8 +95,12 @@ fn text(el: scraper::ElementRef) -> String {
     buf.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn sel(css: &str) -> Selector {
-    Selector::parse(css).expect("static selector")
+macro_rules! static_sel {
+    ($css:literal) => {{
+        static SEL: std::sync::LazyLock<Selector> =
+            std::sync::LazyLock::new(|| Selector::parse($css).expect("static selector"));
+        &*SEL
+    }};
 }
 
 /// DDG html endpoint wraps links in /l/?uddg= redirects.
@@ -137,7 +141,7 @@ fn urlencoding_decode(s: &str) -> Result<String, ()> {
 
 /// Bing redirect links: /ck/a?...&u=a1aHR0cHM... (base64url
 /// after the "a1" prefix).
-fn decode_bing(href: &str) -> String {
+pub(super) fn decode_bing(href: &str) -> String {
     if href.contains("bing.com/ck/a")
         && let Some((_, u)) = href.split_once("&u=").or_else(|| href.split_once("?u="))
     {
@@ -183,6 +187,7 @@ pub(crate) fn is_serp_url(url: &str) -> bool {
         // General SERPs
         "search.yahoo.com/search",
         "r.search.yahoo.com/",
+        "rd.search.yahoo.com/",
         "search.yahoo.com/yhs/search",
         "www.google.com/search",
         "google.com/search",
@@ -193,7 +198,11 @@ pub(crate) fn is_serp_url(url: &str) -> bool {
         "search.brave.com/search",
         "lite.duckduckgo.com/",
         "html.duckduckgo.com/",
-        "duckduckgo.com/",
+        "duckduckgo.com/?q=",
+        "duckduckgo.com/l/",
+        "duckduckgo.com/search",
+        "duckduckgo.com/html",
+        "duckduckgo.com/lite",
         "www.mojeek.com/search",
         "mojeek.com/search",
         "yandex.com/search",
@@ -246,7 +255,7 @@ pub fn parse_with_instant(
     // Selector rot insurance: a parser that finds fewer than three results on a
     // page that visibly contains a list has met a restyle, not an empty SERP.
     if hits.len() < 3 && !page_url.is_empty() {
-        let shaped = shape_extract(html, page_url);
+        let shaped = shape_extract_doc(&doc, page_url);
         if shaped.len() > hits.len() {
             hits = shaped;
         }
@@ -270,13 +279,13 @@ pub fn parse_with_instant(
 }
 
 fn parse_brave(doc: &Html) -> Vec<Hit> {
-    let blocks = sel(r#"div[data-type="web"]"#);
-    let link = sel("a[href]");
-    let title = sel(".title");
-    let snippet = sel(".generic-snippet");
+    let blocks = static_sel!(r#"div[data-type="web"]"#);
+    let link = static_sel!("a[href]");
+    let title = static_sel!(".title");
+    let snippet = static_sel!(".generic-snippet");
     let mut hits = Vec::new();
-    for (rank, block) in doc.select(&blocks).enumerate() {
-        let Some(a) = block.select(&link).next() else {
+    for (rank, block) in doc.select(blocks).enumerate() {
+        let Some(a) = block.select(link).next() else {
             continue;
         };
         let url = a.value().attr("href").unwrap_or("").to_string();
@@ -284,13 +293,13 @@ fn parse_brave(doc: &Html) -> Vec<Hit> {
             continue;
         }
         let t = a
-            .select(&title)
+            .select(title)
             .next()
             .map(text)
-            .or_else(|| block.select(&title).next().map(text))
+            .or_else(|| block.select(title).next().map(text))
             .unwrap_or_default();
         // Snippet: card text minus the title and breadcrumb.
-        let full = block.select(&snippet).next().map(text).unwrap_or_default();
+        let full = block.select(snippet).next().map(text).unwrap_or_default();
         let snip = full
             .replace(&t, "")
             .trim_start_matches(|c: char| !c.is_alphanumeric())
@@ -309,24 +318,26 @@ fn parse_brave(doc: &Html) -> Vec<Hit> {
 }
 
 fn parse_bing(doc: &Html) -> Vec<Hit> {
-    let items = sel("li.b_algo");
+    let items = static_sel!("li.b_algo");
     // Keep the title link and the attribution link separate. A grouped
     // selector returns matches in document order, not selector-preference
     // order; Bing places `a.tilk` (site + breadcrumb) before `h2 a`, so the
     // old grouped selector silently used the breadcrumb as both URL and
     // title on every result.
-    let title_link = sel("h2 a");
-    let fallback_link = sel("a.tilk, a[data-h]");
+    let title_link = static_sel!("h2 a");
+    let fallback_link = static_sel!("a.tilk, a[data-h]");
+    let any_link = static_sel!("a[href]");
     // Primary: .b_caption p; fallback: .b_lineclamp*, [data-text]
-    let cap = sel(".b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, p[data-text]");
-    let h2 = sel("h2");
+    let cap =
+        static_sel!(".b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, p[data-text]");
+    let h2 = static_sel!("h2");
     let mut hits = Vec::new();
-    for (rank, li) in doc.select(&items).enumerate() {
+    for (rank, li) in doc.select(items).enumerate() {
         let Some(a) = li
-            .select(&title_link)
+            .select(title_link)
             .next()
-            .or_else(|| li.select(&fallback_link).next())
-            .or_else(|| li.select(&sel("a[href]")).next())
+            .or_else(|| li.select(fallback_link).next())
+            .or_else(|| li.select(any_link).next())
         else {
             continue;
         };
@@ -337,11 +348,11 @@ fn parse_bing(doc: &Html) -> Vec<Hit> {
         let title = text(a);
         // Fallback: if the link text is empty, try h2.
         let title = if title.is_empty() {
-            li.select(&h2).next().map(text).unwrap_or_default()
+            li.select(h2).next().map(text).unwrap_or_default()
         } else {
             title
         };
-        let snippet = li.select(&cap).next().map(text).unwrap_or_default();
+        let snippet = li.select(cap).next().map(text).unwrap_or_default();
         if !title.is_empty() {
             hits.push(Hit {
                 title,
@@ -356,11 +367,11 @@ fn parse_bing(doc: &Html) -> Vec<Hit> {
 }
 
 fn parse_ddg(doc: &Html) -> Vec<Hit> {
-    let links = sel("a.result__a");
-    let snippets = sel("a.result__snippet, .result__snippet");
-    let snippet_vec: Vec<String> = doc.select(&snippets).map(text).collect();
+    let links = static_sel!("a.result__a");
+    let snippets = static_sel!("a.result__snippet, .result__snippet");
+    let snippet_vec: Vec<String> = doc.select(snippets).map(text).collect();
     let mut hits = Vec::new();
-    for (rank, a) in doc.select(&links).enumerate() {
+    for (rank, a) in doc.select(links).enumerate() {
         let url = decode_ddg(a.value().attr("href").unwrap_or(""));
         if !url.starts_with("http") {
             continue;
@@ -380,11 +391,11 @@ fn parse_ddg(doc: &Html) -> Vec<Hit> {
 
 fn parse_ddg_lite(doc: &Html) -> Vec<Hit> {
     // Lite: a table : result-link anchors then snippet tds.
-    let links = sel("a.result-link");
-    let snippets = sel("td.result-snippet");
-    let snippet_vec: Vec<String> = doc.select(&snippets).map(text).collect();
+    let links = static_sel!("a.result-link");
+    let snippets = static_sel!("td.result-snippet");
+    let snippet_vec: Vec<String> = doc.select(snippets).map(text).collect();
     let mut hits = Vec::new();
-    for (rank, a) in doc.select(&links).enumerate() {
+    for (rank, a) in doc.select(links).enumerate() {
         let url = decode_ddg(a.value().attr("href").unwrap_or(""));
         if !url.starts_with("http") {
             continue;
@@ -401,13 +412,13 @@ fn parse_ddg_lite(doc: &Html) -> Vec<Hit> {
 }
 
 fn parse_yandex(doc: &Html) -> Vec<Hit> {
-    let items = sel("li.serp-item");
-    let link = sel("h3 a.b-serp-item__title-link");
-    let cap = sel(".b-serp-item__text");
+    let items = static_sel!("li.serp-item");
+    let link = static_sel!("h3 a.b-serp-item__title-link");
+    let cap = static_sel!(".b-serp-item__text");
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for item in doc.select(&items) {
-        let Some(a) = item.select(&link).next() else {
+    for item in doc.select(items) {
+        let Some(a) = item.select(link).next() else {
             continue;
         };
         let href = a.value().attr("href").unwrap_or_default();
@@ -427,7 +438,7 @@ fn parse_yandex(doc: &Html) -> Vec<Hit> {
         hits.push(Hit {
             title,
             url: href.to_string(),
-            snippet: item.select(&cap).next().map(text).unwrap_or_default(),
+            snippet: item.select(cap).next().map(text).unwrap_or_default(),
             rank: hits.len(),
             published: None,
         });
@@ -439,12 +450,12 @@ fn parse_mojeek(doc: &Html) -> Vec<Hit> {
     // Mojeek: <li><a class="ob">breadcrumb</a>
     //         <h2><a class="title" href>real title</a></h2>
     //         <p class="s">snippet</p></li>
-    let items = sel("ul.results-standard li");
-    let link = sel("h2 a.title, h2 a");
-    let cap = sel("p.s");
+    let items = static_sel!("ul.results-standard li");
+    let link = static_sel!("h2 a.title, h2 a");
+    let cap = static_sel!("p.s");
     let mut hits = Vec::new();
-    for (rank, li) in doc.select(&items).enumerate() {
-        let Some(a) = li.select(&link).next() else {
+    for (rank, li) in doc.select(items).enumerate() {
+        let Some(a) = li.select(link).next() else {
             continue;
         };
         let url = a.value().attr("href").unwrap_or("").to_string();
@@ -458,7 +469,7 @@ fn parse_mojeek(doc: &Html) -> Vec<Hit> {
         hits.push(Hit {
             title,
             url,
-            snippet: li.select(&cap).next().map(text).unwrap_or_default(),
+            snippet: li.select(cap).next().map(text).unwrap_or_default(),
             rank,
             published: None,
         });
@@ -535,29 +546,31 @@ fn decode_yahoo(href: &str) -> String {
 /// Strip Yahoo tracking suffixes (/RK=, /RS=, /RV=) that
 /// Yahoo embeds inside the URL-encoded RU= value. These are
 /// not part of the real URL and would break consensus matching.
-fn strip_yahoo_tracking(url: &str) -> String {
-    for marker in ["/RK=", "/RS=", "/RV="] {
-        if let Some(idx) = url.find(marker) {
-            return url[..idx].to_string();
-        }
+pub(super) fn strip_yahoo_tracking(url: &str) -> String {
+    if let Some(idx) = ["/RK=", "/RS=", "/RV="]
+        .iter()
+        .filter_map(|marker| url.find(marker))
+        .min()
+    {
+        return url[..idx].to_string();
     }
     url.to_string()
 }
 
 fn parse_yahoo(doc: &Html) -> Vec<Hit> {
     // Yahoo SERP selectors with fallbacks.
-    let items = sel("div.dd.algo, li div.algo, div.algo, div.compTitle");
-    let link = sel("h3.title a, h3 a, a.title, a[data-mat]");
-    let cap = sel(".compText, .compText a, p");
-    let h3 = sel("h3");
-    let a_gen = sel("a[href]");
+    let items = static_sel!("div.dd.algo, li div.algo, div.algo, div.compTitle");
+    let link = static_sel!("h3.title a, h3 a, a.title, a[data-mat]");
+    let cap = static_sel!(".compText, .compText a, p");
+    let h3 = static_sel!("h3");
+    let a_gen = static_sel!("a[href]");
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for item in doc.select(&items) {
+    for item in doc.select(items) {
         let Some(a) = item
-            .select(&link)
+            .select(link)
             .next()
-            .or_else(|| item.select(&a_gen).next())
+            .or_else(|| item.select(a_gen).next())
         else {
             continue;
         };
@@ -569,9 +582,9 @@ fn parse_yahoo(doc: &Html) -> Vec<Hit> {
         // `text(a)` therefore concatenates site name + URL + real title. Use
         // the dedicated heading first and retain the outer text only as a
         // fallback for older layouts without an h3.
-        let heading = item.select(&h3).next().map(text).unwrap_or_default();
+        let heading = item.select(h3).next().map(text).unwrap_or_default();
         let title = if heading.is_empty() { text(a) } else { heading };
-        let snippet = item.select(&cap).next().map(text).unwrap_or_default();
+        let snippet = item.select(cap).next().map(text).unwrap_or_default();
         // Layout fallbacks can select both a result and its nested title.
         // Count the organic page once, before assigning its source rank.
         if !title.is_empty() && seen.insert(super::rank::norm_key(&url)) {
@@ -785,6 +798,11 @@ const MAX_SHAPED: usize = 20;
 /// the commonest way a scraped engine dies is a restyle, and a restyle cannot
 /// change the document's shape without ceasing to be a search results page.
 pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
+    let doc = Html::parse_document(html);
+    shape_extract_doc(&doc, page_url)
+}
+
+fn shape_extract_doc(doc: &Html, page_url: &str) -> Vec<Hit> {
     use scraper::ElementRef;
     use std::collections::{HashMap, HashSet};
 
@@ -796,9 +814,12 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
         .unwrap_or("")
         .trim_start_matches("www.")
         .to_ascii_lowercase();
-    let doc = Html::parse_document(html);
-    let anchors = sel("a[href]");
-    let headings = sel("h1, h2, h3, h4, h5, h6");
+    static ANCHORS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("a[href]").unwrap());
+    static HEADINGS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("h1, h2, h3, h4, h5, h6").unwrap());
+    let anchors = &*ANCHORS;
+    let headings = &*HEADINGS;
     // Text length is read for every ancestor of every anchor; on a 250 KB SERP
     // that is thousands of subtree walks. One pass per node, remembered.
     let mut len_cache: HashMap<ego_tree::NodeId, usize> = HashMap::new();
@@ -810,7 +831,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Hit> = Vec::new();
-    for anchor in doc.select(&anchors) {
+    for anchor in doc.select(anchors) {
         // A menu of outbound links has the same repeated-link shape as a
         // result list. Semantic navigation and hidden subtrees are not results,
         // even when they link off the search host or use its redirect wrapper.
@@ -863,7 +884,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
             let Some(parent) = node.parent().and_then(ElementRef::wrap) else {
                 break;
             };
-            if parent.select(&anchors).count() > BLOCK_MAX_ANCHORS
+            if parent.select(anchors).count() > BLOCK_MAX_ANCHORS
                 || text_len(parent, &mut len_cache) > BLOCK_MAX_CHARS
             {
                 break;
@@ -876,7 +897,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
         }
         // Title: the block's own heading when it has one, else the link text.
         // Breadcrumbs and URL echoes are rejected the same way ranking does.
-        let heading = block.select(&headings).next().map(text).unwrap_or_default();
+        let heading = block.select(headings).next().map(text).unwrap_or_default();
         let title = if heading.chars().count() >= 8 && !heading.contains(" › ") {
             heading
         } else {
@@ -914,7 +935,10 @@ fn resolve_result_url(raw: &str, base: &url::Url) -> String {
     if raw.contains("bing.com/ck/a") {
         return decode_bing(raw);
     }
-    if raw.contains("r.search.yahoo.com") || raw.contains("search.yahoo.com/search") {
+    if raw.contains("r.search.yahoo.com")
+        || raw.contains("rd.search.yahoo.com")
+        || raw.contains("search.yahoo.com/search")
+    {
         return decode_yahoo(raw);
     }
     base.join(raw).map(|u| u.to_string()).unwrap_or_default()
