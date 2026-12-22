@@ -149,7 +149,7 @@ pub fn help() {
         "                      from renders (off = ~0.7-2.4s faster renders matching raw\n",
         "                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n",
         "  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n",
-        "                      (bundled automatically in releases and auto-installed when missing)\n",
+        "                      (bundled in releases, or install the pinned build explicitly)\n",
         "  warm                start one lane now, so the next escalation is milliseconds, not seconds\n",
         "  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n",
         "                      cookies/contracts (or pass a host to reset only that host;\n",
@@ -276,7 +276,7 @@ fn toggle(on: bool) {
                 if browser::find_installed_binary().is_none() {
                     cli::print_kv(
                         "bladebro",
-                        "auto-installs on first walled fetch (or run `donsetch browser install` now)",
+                        "run `donsetch browser install` to install the pinned build",
                     );
                 }
             } else {
@@ -590,14 +590,20 @@ async fn reset(mut opts: ResetOpts) {
             ),
         );
     } else {
-        let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+        let mut all_hosts: Vec<String> = affected.clone();
+        for host in crate::fetch::layer::persisted_host_inventory().into_keys() {
+            if !all_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                all_hosts.push(host);
+            }
+        }
+        let counts = crate::fetch::layer::reset_persisted_hosts_opts(&all_hosts, false);
         cli::check_pass(
             "reset",
             &format!(
                 "every lane stopped; profiles, renders, learned ledger, {} cookie(s), and {} contract(s) cleared ({} host(s))",
                 counts.cookies_removed,
                 counts.contracts_removed,
-                affected.len()
+                all_hosts.len()
             ),
         );
     }
@@ -611,10 +617,7 @@ fn unavailable() {
         cli::check_pass("tier 2", "off (`donsetch browser on` to allow it)");
     } else {
         let warn = cli::icon_warn();
-        cli::print_kv(
-            "bladebro",
-            &format!("{warn} not installed yet — installs automatically on first walled fetch"),
-        );
+        cli::print_kv("bladebro", &format!("{warn} not installed"));
         cli::print_kv("install now", "donsetch browser install");
     }
 }

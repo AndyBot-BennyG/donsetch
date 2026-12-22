@@ -9,7 +9,7 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), [verifies it against the package pin](../SECURITY.md#verify-a-release), and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -33,6 +33,9 @@ The Linux ARM64 package omits ONNX because its native runtime deadlocks during l
 brew tap dondai44423/donsetch
 brew install donsetch
 
+# Hermes Agent: native plugin (auto-installs verified binary if missing).
+hermes plugins install dondai44423/donsetch/hermes-plugin
+
 # Pi: native tools, managed with pi update --extensions.
 pi install npm:donsetch
 
@@ -49,7 +52,7 @@ Homebrew and the [dsh plugin](https://github.com/dondai44423/donsetch-dsh) track
 Run `donsetch setup` in a terminal to open the interactive setup UI, or run a single command:
 
 ```bash
-donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect hermes          # Hermes Agent (native plugin; --keep-builtin-web keeps built-in web tools)
 donsetch setup connect opencode        # OpenCode (~/.config/opencode/opencode.json[c])
 donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
 donsetch setup connect pi              # Pi (native extension: pi install npm:donsetch)
@@ -71,13 +74,25 @@ Safety guarantees across every harness:
 | Command | Purpose |
 |---|---|
 | `donsetch setup [--project]` | Open interactive Crimson-Noir setup TUI (every write confirms first) |
-| `donsetch setup connect <agent\|all> [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
+| `donsetch setup connect <agent\|all> [--keep-builtin-web] [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
 | `donsetch setup remove <agent> [--project] [--dry-run] [--json]` | Remove DonSeTch cleanly from that harness (backs up original first) |
 | `donsetch setup status [--project] [--json]` | Inspect detected and connected harnesses |
 | `donsetch setup snippet [agent] [--http]` | Print manual copy-paste config with your exact binary path |
 | `donsetch setup test [--json]` | Run a live JSON-RPC `initialize` + `tools/list` handshake self-test |
 
 The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents** (`donsetch settings server`).
+
+### Help your agent choose DonSeTch
+
+Connecting the server makes the tools available. To give them priority, put this in the instructions your client reads, such as `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`.
+
+> Prefer DonSeTch MCP for public web research. It returns source passages and links I can check.
+> - Search with `web_search`. Use `query_variants` for alternatives and `read=1` to include evidence from the first page when snippets are thin.
+> - Pass up to 12 URLs or result handles together to `web_fetch`. Use the original Reddit URL for structured threads. For long pages, use `focus`, check a phrase with `must_contain`, or start with `toc` and read a `section`.
+> - For one site, use `web_crawl` to map, plan or read multiple pages. Use `web_screenshot` when the layout matters.
+> - Keep the first `[meta]` line. Follow `next_action` on failure. Continue a cut-off read with `offset=next_offset` and the same view. Use `deadline_ms` on fetch and search instead of killing the command.
+
+Restart the session after upgrading. Check the version in the MCP initialize response if it differs from `donsetch --version`. Remove old `tier` examples from saved prompts. Fetch uses `tier2="auto"` by default. Only the Hermes plugin manages the client's built-in web tools.
 
 ### Manual setup (any MCP client)
 
@@ -94,7 +109,15 @@ Standard MCP JSON (Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Winds
 }
 ```
 
-Hermes Agent (`~/.hermes/config.yaml` — honors `$HERMES_HOME`):
+Hermes Agent (recommended native plugin — honors `$HERMES_HOME`):
+
+```bash
+hermes plugins install dondai44423/donsetch/hermes-plugin
+# or via DonSeTch's interactive setup (press Tab/W to choose replace vs keep built-in web tools):
+donsetch setup connect hermes
+```
+
+The native Hermes plugin registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` with live schemas read directly from the `donsetch` binary, replaces Hermes's built-in `web` toolset by default (`agent.disabled_toolsets: [web]`, reversible with `/donsetch builtin-web on` or `--keep-builtin-web`), seeds an editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (permanently staying removed if deleted), keeps binary updates **bounded to the plugin** by default (`sync_with_plugin: true`, `auto_update: false` — the binary updates when you update the Hermes plugin, never on its own; switch anytime with `/donsetch auto-update [bounded|on|off]`), and exposes `/donsetch [status|test|update|auto-update|builtin-web|browser|skill]` and `hermes donsetch ...`. If you prefer raw MCP over stdio instead of the native plugin, add to `~/.hermes/config.yaml`:
 
 ```yaml
 mcp_servers:
@@ -149,7 +172,7 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
+Release archives include native [Bladebro](https://github.com/dondai44423/bladebro). Updates replace the bundled copy. Set `[browser] bladebro_path` to use a separately managed build. If the companion is missing, `donsetch browser install` installs the pinned build. Set `DONSETCH_AUTO_BLADEBRO=1` to allow that download on first use. `DONSETCH_NO_AUTO_BLADEBRO=1` takes precedence. Use `donsetch browser off` to keep all reads in the local engine.
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 
@@ -162,14 +185,14 @@ chromium_path = "/path/to/chrome"
 
 The environment equivalent is `DONSETCH_BROWSER__CHROMIUM_PATH`. Legacy `DONGHOST_CHROME` is still supported. A custom Playwright cache can be named with `browser.playwright_path` or `PLAYWRIGHT_BROWSERS_PATH`.
 
-On hosts that cannot install Chrome locally (such as a NAS or slim container), point screenshots at an external Chromium DevTools Protocol endpoint instead:
+An external Chromium instance can provide screenshots if it shares DonSeTch’s loopback network, supports isolated contexts with per-context proxy settings, and can reach the local proxy. For containers, share the network namespace. Keep DevTools private and launch external Chrome with `--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp`.
 
 ```toml
 [browser]
-cdp_url = "http://192.168.1.50:9222" # or ws://.../devtools/browser/...
+cdp_url = "http://127.0.0.1:9222" # or ws://.../devtools/browser/...
 ```
 
-The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture creates an isolated incognito browser context, enforces the same SSRF and URL rules on requests, and disposes only its own target and context when finished.
+The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture requires a new isolated context. A one-time test confirms the browser uses the local proxy before loading the requested site. Closing the capture disposes its own target and context.
 
 Screenshots use a throwaway profile with no signed-in cookies. `donsetch doctor` includes a browser launch check.
 
@@ -188,11 +211,17 @@ Set `DONSETCH_CONFIG=/absolute/path/donsetch.toml` to use another file. A bare i
 ```toml
 [fetch]
 pdf_max_mb = 100
+pdf_max_pages = 500
 dns_cache_ttl_secs = 30
 
 [bypass]
 max_daily = 20
 ```
+
+`fetch.pdf_max_pages` bounds the number of pages read per PDF
+(default 500, valid range 1..=10000). If the document exceeds the limit,
+the result is marked partial; missing probe terms are unverified rather
+than confirmed absent. OCR has its own independent page limit.
 
 Later layers win:
 
@@ -231,7 +260,7 @@ docker run -d -p 127.0.0.1:8765:8765 \
   ghcr.io/dondai44423/donsetch:latest
 ```
 
-To build locally from a checkout instead:
+For a standalone Docker installation on a build machine, use the commands below. For repository work, follow the [development workflow](../CONTRIBUTING.md#development-workflow).
 
 ```bash
 docker build -t donsetch-mcp .
@@ -243,9 +272,11 @@ docker run -i --rm donsetch-mcp donsetch mcp --supervised
 docker compose --profile http up -d donsetch-http
 ```
 
-The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for an external Chromium CDP container). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
+The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for a Chromium container sharing its network namespace). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
 
 ## Build from source
+
+**Working on the repository?** Start with the [development workflow](../CONTRIBUTING.md#development-workflow). In a server-backed checkout, run `just bin` and `just on target/fast/donsetch --version`. The release commands below are for a standalone installation on a machine that permits local builds.
 
 Use Rust 1.98+ (the repo pins its toolchain), Go 1.22+, NASM, CMake, and Clang/libclang.
 
@@ -267,8 +298,6 @@ Default Cargo features are empty: fetch, search, crawl, PDF, and the screenshot 
 
 The first build compiles BoringSSL and downloads a prebuilt V8 archive. `RUSTY_V8_ARCHIVE` can point to a local archive for an offline build. Linux PDFium archives require CREL-capable linking; `build.rs` uses the Rust toolchain's `rust-lld` or a system LLD ≥ 20. Do not force an older linker.
 
-For development, use the [contributor build ladder](../CONTRIBUTING.md#development-workflow), not repeated release builds.
-
 ## Troubleshooting
 
 | Symptom | Try |
@@ -283,5 +312,6 @@ For development, use the [contributor build ladder](../CONTRIBUTING.md#developme
 | Screenshot cannot launch | Run `doctor`, install Chromium/Chrome/Edge, or set `browser.chromium_path`. |
 | Search or egress is degraded | Run `doctor --deep`; inspect source status and [proxy checks](proxies.md#troubleshooting). |
 | A client still runs the old binary | Restart its MCP process after updating. |
+| `*.old-<pid>-<number>` files beside `donsetch.exe` (Windows) | Older versions that running MCP servers were started from. The next update or rollback after those servers exit deletes them. |
 
 `donsetch doctor --fix` repairs mechanical problems it can identify. `--json` adds machine-readable checks. `donsetch update` (`--check`, `--force`) installs or refreshes a release; `donsetch rollback` (`--check`) restores the previous binary. A major-version update asks for explicit confirmation; `--yes` is the unattended opt-in.

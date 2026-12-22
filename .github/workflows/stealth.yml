@@ -30,23 +30,23 @@ jobs:
     # re-capture.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
+        with:
+          lane: test-linux-x86_64
 
       - name: Build the fetch core
-        run: cargo build --profile ci -p donsetch-fetch
+        run: cargo build --profile fast --locked -p donsetch-fetch
 
       - name: Identity scorecard
-        run: ./target/ci/donsetch-fetch scorecard
+        run: ./target/fast/donsetch-fetch scorecard
 
   chrome-bump:
     needs: scorecard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Probe the current Chromium stable (keyless) and alarm on gap
         run: |
           FEED=$(curl -fsSL "https://chromiumdash.appspot.com/fetch_milestones?num=6")

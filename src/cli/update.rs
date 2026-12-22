@@ -1,17 +1,14 @@
 //! `donsetch -u` / `donsetch --update` : self-update from GitHub Releases.
 //!
-//! **No GitHub API** : uses the public releases.atom RSS feed for
-//! version detection (served as a regular web page, no rate limits)
-//! and direct release-asset URLs for the download. This keeps the
-//! update path rate-limit-free even for anonymous, unauthenticated
-//! use.
+//! Discover versions on GitHub. Read immutable version pins from npm so
+//! a replacement artifact and sidecar on the same mirror cannot authorize it.
 //!
 //! Flow:
 //!   1. Fetch `releases.atom`, parse the first `<entry><title>` tag.
 //!   2. Compare with the current version (semver).
 //!   3. A major version prints what it changes and asks first; `--yes`
 //!      answers for an unattended run (`confirm_major_update`).
-//!   4. Download the platform-correct tarball + SHA256 from
+//!   4. Read the package pin and download the platform tarball from
 //!      `releases/download/v<tag>/donsetch-{platform}.tar.gz`.
 //!   5. Verify SHA256.
 //!   6. Extract (flate2 + tar).
@@ -64,7 +61,7 @@ pub fn help() {
     println!(
         "  {}",
         cli::dim(
-            "Downloads over 8 parallel range streams with automatic mirror failover, verifies\n  SHA-256 before unpacking, swaps atomically, and saves a backup for `donsetch rollback`."
+            "Downloads over 8 parallel range streams with automatic mirror failover, verifies\n  the npm package SHA-256 pin before unpacking, swaps atomically, and saves a backup for `donsetch rollback`.\n  Running MCP servers keep the old version until restarted; on Windows its files stay\n  beside the binary as `*.old-*` until a later update or rollback deletes them."
         )
     );
     println!();
@@ -145,7 +142,7 @@ pub async fn run(args: &[String]) {
             println!();
             cli::check_pass("up to date", &format!("running latest release v{current}"));
             if !check_only {
-                ensure_bladebro_companion().await;
+                crate::fetch::browser::install::ensure_auto_installed().await;
             }
             println!();
             cli::print_footer();
@@ -217,9 +214,8 @@ pub async fn run(args: &[String]) {
         return;
     }
 
-    // Clean up leftovers from a previous interrupted update and take the lock
-    // now that we know we are modifying disk.
-    cleanup_previous(&exe);
+    // Acquire the update lock BEFORE cleaning up previous leftovers so a
+    // concurrent `donsetch update` never deletes an active updater's workspace.
     let _update_lock = match acquire_update_lock() {
         Ok(f) => f,
         Err(e) => {
@@ -228,6 +224,7 @@ pub async fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    cleanup_previous(&exe);
 
     // ── Major-version guard ──────────────────────────────────
     if is_major_jump(current, &target_version)
@@ -255,7 +252,7 @@ pub async fn run(args: &[String]) {
     let tag = format!("v{target_version}");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let tarball_url = format!("{base}/donsetch-{asset}.tar.gz");
-    let sha256_url = format!("{base}/donsetch-{asset}.tar.gz.sha256");
+    let sha256_url = format!("https://registry.npmjs.org/donsetch/{target_version}");
     let asset_label = format!("donsetch-{asset}.tar.gz");
 
     cli::print_kv("package", &asset_label);
@@ -278,16 +275,15 @@ pub async fn run(args: &[String]) {
         }
     };
     sha_spin.stop();
-    let expected = sha256_text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let short_expected = if expected.len() >= 16 {
-        format!("{}…{}", &expected[..8], &expected[expected.len() - 8..])
-    } else {
-        expected.clone()
+    let Some(expected) = pinned_hash(&sha256_text, &target_version, &asset_label) else {
+        cli::check_fail(
+            "npm release digest",
+            "missing or invalid pin for this version and platform",
+            "Wait for npm publication or verify the release manually.",
+        );
+        std::process::exit(1);
     };
+    let short_expected = format!("{}…{}", &expected[..8], &expected[expected.len() - 8..]);
     cli::check_pass("checksum manifest", &format!("sha256 · {short_expected}"));
 
     // ── 2. Download tarball (8-lane parallel ConduitBar) ─────
@@ -398,7 +394,7 @@ pub async fn run(args: &[String]) {
 
     // ── 4. Extract archive ───────────────────────────────────
 
-    let temp_dir = paths::cache_dir().join("update-tmp");
+    let temp_dir = paths::cache_dir().join(format!("update-{}", crate::handles::random_base62(24)));
     if let Err(e) = prepare_temp_dir(&temp_dir) {
         cli::check_fail(
             "workspace",
@@ -434,7 +430,6 @@ pub async fn run(args: &[String]) {
     match replace_binary(&exe, &temp_dir) {
         Ok(()) => {
             sync_npm_version_stamp(&exe, &target_version);
-            clear_macos_quarantine(&exe);
             cli::check_pass(
                 "installed in place",
                 "backup saved (`donsetch rollback` ready)",
@@ -452,7 +447,7 @@ pub async fn run(args: &[String]) {
                     "bundled native binary installed beside donsetch",
                 );
             } else {
-                ensure_bladebro_companion().await;
+                crate::fetch::browser::install::ensure_auto_installed().await;
             }
         }
         Err(e) => {
@@ -489,33 +484,6 @@ pub async fn run(args: &[String]) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────
-
-/// Ensure the native Bladebro companion is installed after an update (or on an
-/// up-to-date `donsetch update` following a v5.6.x → v5.7.0 jump whose older
-/// updater skipped the bundled sibling). Non-fatal when offline.
-async fn ensure_bladebro_companion() {
-    if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
-        return;
-    }
-    if crate::fetch::browser::find_installed_binary().is_some() {
-        return;
-    }
-    match crate::fetch::browser::install::install_native(false, true).await {
-        Ok(crate::fetch::browser::install::InstallOutcome::Installed { path, tag, .. }) => {
-            cli::check_pass(
-                "bladebro tier 2",
-                &format!("installed native {tag} -> {}", path.display()),
-            );
-        }
-        Ok(crate::fetch::browser::install::InstallOutcome::AlreadyInstalled { .. }) => {}
-        Err(e) => {
-            cli::check_warn(
-                "bladebro tier 2",
-                &format!("could not auto-install ({e}); run `donsetch browser install` to retry"),
-            );
-        }
-    }
-}
 
 /// Map (OS, ARCH) to the release asset name suffix.
 fn platform_asset_name() -> Option<&'static str> {
@@ -794,15 +762,44 @@ fn prepare_temp_dir(temp_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot create update workspace {}: {e}", temp_dir.display()))
 }
 
+/// Version metadata is published independently of GitHub release assets.
+fn pinned_hash(body: &str, version: &str, asset: &str) -> Option<String> {
+    let metadata: serde_json::Value = serde_json::from_str(body).ok()?;
+    let pins = &metadata["donsetchRelease"];
+    if metadata["name"] != "donsetch"
+        || metadata["version"] != version
+        || pins["version"] != version
+    {
+        return None;
+    }
+    let hash = pins["assets"][asset]["sha256"].as_str()?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_owned())
+}
+
 /// Decompress gzip and extract the tar archive into `dest`.
+/// Rejects non-regular/non-directory entries (symlinks, hardlinks, devices) and
+/// bounds total decompressed bytes to guard against archive bombs.
 fn extract_tarball(data: &[u8], dest: &Path) -> Result<Vec<String>, String> {
-    let tar = flate2::read::GzDecoder::new(std::io::Cursor::new(data));
+    const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+    let tar = std::io::Read::take(
+        flate2::read::GzDecoder::new(std::io::Cursor::new(data)),
+        MAX_UNPACKED_BYTES,
+    );
     let mut archive = tar::Archive::new(tar);
     let mut files = Vec::new();
 
     for entry in archive.entries().map_err(|e| format!("entries: {e}"))? {
         let mut entry = entry.map_err(|e| format!("entry: {e}"))?;
         let path = entry.path().unwrap_or_default().display().to_string();
+        let kind = entry.header().entry_type();
+        if kind != tar::EntryType::Regular
+            || files.len() >= 12
+            || files.contains(&path)
+            || !(matches!(path.as_str(), "donsetch" | "donsetch.exe")
+                || SIBLING_LIBS.contains(&path.as_str()))
+        {
+            return Err(format!("refusing unsafe archive entry ({kind:?}): {path}"));
+        }
         let unpacked = entry
             .unpack_in(dest)
             .map_err(|e| format!("unpack {path}: {e}"))?;
@@ -835,26 +832,6 @@ pub(crate) fn sync_npm_version_stamp(exe: &Path, version: &str) {
     let _ = std::fs::remove_file(&tmp);
 }
 
-/// Best-effort removal of `com.apple.quarantine` on macOS so Gatekeeper never
-/// terminates a freshly unpacked binary or `.dylib` with SIGKILL.
-pub(crate) fn clear_macos_quarantine(exe: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(dir) = exe.parent() {
-            let _ = std::process::Command::new("xattr")
-                .args(["-dr", "com.apple.quarantine"])
-                .arg(dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = exe;
-    }
-}
-
 /// Replace the running binary with the extracted one.
 ///
 /// **Unix**: copy the new binary to a temp file in the same
@@ -864,9 +841,9 @@ pub(crate) fn clear_macos_quarantine(exe: &Path) {
 ///
 /// **Windows**: the running `.exe` is locked against deletion but
 /// CAN be renamed. Rename to `.exe.bak`, write the new `.exe`.
-/// Also replaces `pdfium.dll` and `onnxruntime.dll` if the tarball includes them. Old
-/// `.bak` files are cleaned up on the next update (see
-/// `cleanup_previous`).
+/// Also replaces every `SIBLING_LIBS` file the tarball includes. The
+/// `.bak` files always hold the version replaced last; see
+/// `displace_backup` for an older one still in use.
 #[allow(clippy::needless_borrows_for_generic_args)]
 fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
     let binary_name = if cfg!(windows) {
@@ -896,11 +873,11 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
 
         // Copy new binary to a temp file in the same dir (atomic rename target).
         let tmp = exe_dir.join(".donsetch.update.tmp");
-        std::fs::copy(&new_binary, &tmp).map_err(|e| format!("copy: {e}"))?;
+        std::fs::copy(&new_binary, &tmp).map_err(|e| file_error("copy", &new_binary, &tmp, &e))?;
 
         // Set executable permission.
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod: {e}"))?;
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
 
         // Stage the sibling runtime libs the tarball ships beside
         // the binary (Linux: libonnxruntime.so, which onnx.rs dlopens
@@ -925,7 +902,7 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                     let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
                 }
                 let _ = std::fs::remove_file(&lib_tmp);
-                return Err(format!("{name}: copy: {e}"));
+                return Err(file_error("copy", &new_lib, &lib_tmp, &e));
             }
             if *name == "bladebro"
                 && let Err(e) =
@@ -974,7 +951,7 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
             for staged in &staged_libs {
                 let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
             }
-            format!("rename: {e}")
+            file_error("rename", &tmp, exe, &e)
         })?;
 
         drop_stale_lib_backups(exe_dir, &staged_libs);
@@ -1033,24 +1010,28 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
             staged_libs.push(name);
         }
 
-        // Rename running .exe to .bak (Windows allows renaming a running exe).
-        let bak = exe.with_extension("exe.bak");
-        let _ = std::fs::remove_file(&bak); // Remove old .bak from previous update.
-
-        std::fs::rename(&exe, &bak).map_err(|e| {
+        let drop_staged = || {
             for staged in &staged_libs {
                 let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
             }
-            format!("rename old: {e}")
+        };
+
+        // Rename running .exe to .bak (Windows allows renaming a running exe).
+        let bak = exe.with_extension("exe.bak");
+        let displaced = displace_backup(&bak).inspect_err(|_| drop_staged())?;
+
+        std::fs::rename(&exe, &bak).map_err(|e| {
+            restore_backup(displaced.as_deref(), &bak);
+            drop_staged();
+            file_error("rename", exe, &bak, &e)
         })?;
 
         std::fs::copy(&new_binary, &exe).map_err(|e| {
             // Restore from backup on failure.
             let _ = std::fs::rename(&bak, &exe);
-            for staged in &staged_libs {
-                let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
-            }
-            format!("copy new: {e}")
+            restore_backup(displaced.as_deref(), &bak);
+            drop_staged();
+            file_error("copy", &new_binary, exe, &e)
         })?;
 
         // Write version metadata for rollback.
@@ -1072,9 +1053,80 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 );
             }
         }
+
+        let in_use = sweep_displaced(exe);
+        if in_use > 0 {
+            println!(
+                "  {} {in_use} older file{} still in use by running processes: kept beside the binary, deleted by a later update",
+                cli::icon_warn(),
+                if in_use == 1 { "" } else { "s" }
+            );
+        }
     }
 
     Ok(())
+}
+
+/// The message for a copy or rename that failed. Names both files: the
+/// OS error ("Access is denied") carries no path.
+pub(crate) fn file_error(action: &str, from: &Path, to: &Path, e: &std::io::Error) -> String {
+    format!("{action} {} to {}: {e}", from.display(), to.display())
+}
+
+/// Frees the backup name `bak` (`<file>.bak`) by renaming what is there
+/// to `<file>.old-<pid>-<nanos>`, and returns the new path, `None` when
+/// there was no backup. Follow a failed swap with `restore_backup`, a
+/// finished one with `sweep_displaced`.
+#[cfg(any(windows, test))]
+fn displace_backup(bak: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    // Renamed, never deleted up front: a server started before the last
+    // update still runs from the backup, and Windows refuses to delete
+    // or replace a running image but allows renaming it. The name follows
+    // the pattern npm/install.js uses for the binaries it moves aside.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let aside = bak.with_extension(format!("old-{}-{nanos}", std::process::id()));
+    match std::fs::rename(bak, &aside) {
+        Ok(()) => Ok(Some(aside)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(file_error("rename", bak, &aside, &e)),
+    }
+}
+
+/// Undoes `displace_backup` after a failed swap.
+#[cfg(any(windows, test))]
+fn restore_backup(displaced: Option<&Path>, bak: &Path) {
+    if let Some(aside) = displaced {
+        let _ = std::fs::rename(aside, bak);
+    }
+}
+
+/// Deletes the displaced backups of `exe` and its sibling runtimes, from
+/// this update and earlier ones, and returns how many could not be
+/// deleted, normally because a process still runs from them. Touches no
+/// other file, `.bak` included.
+#[cfg(any(windows, test))]
+pub(crate) fn sweep_displaced(exe: &Path) -> usize {
+    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let is_displaced = |file: &str| {
+        let Some((name, suffix)) = file.rsplit_once(".old-") else {
+            return false;
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (name == exe_name || SIBLING_LIBS.contains(&name))
+            && suffix
+                .split_once('-')
+                .is_some_and(|(pid, stamp)| digits(pid) && digits(stamp))
+    };
+    let Some(Ok(entries)) = exe.parent().map(std::fs::read_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_displaced))
+        .filter(|entry| std::fs::remove_file(entry.path()).is_err())
+        .count()
 }
 
 /// Runtime libraries and companion binaries a release tarball may ship beside
@@ -1115,7 +1167,7 @@ fn stage_sibling_dll(exe_dir: &Path, temp_dir: &Path, name: &str) -> Result<(), 
     let dll_tmp = sibling_tmp(exe_dir, name);
     if let Err(e) = std::fs::copy(&new_dll, &dll_tmp) {
         let _ = std::fs::remove_file(&dll_tmp);
-        return Err(format!("{name}: copy: {e}"));
+        return Err(file_error("copy", &new_dll, &dll_tmp, &e));
     }
     Ok(())
 }
@@ -1124,24 +1176,30 @@ fn stage_sibling_dll(exe_dir: &Path, temp_dir: &Path, name: &str) -> Result<(), 
 /// `<name>.bak` (a loaded DLL on Windows can be renamed but not
 /// written or deleted, so backup-by-rename is the only sequence that
 /// works there) and the staged file takes its place. On failure the
-/// previous file is put back, so the exe dir never ends up with zero
-/// copies of a runtime the binary needs.
+/// previous file and its backup are put back, so the exe dir never
+/// ends up with zero copies of a runtime the binary needs. On success
+/// an older backup stays displaced until `sweep_displaced`.
 #[cfg(any(windows, test))]
 fn land_sibling_dll(exe_dir: &Path, name: &str) -> Result<(), String> {
     let dll = exe_dir.join(name);
     let dll_bak = exe_dir.join(format!("{name}.bak"));
     let dll_tmp = sibling_tmp(exe_dir, name);
-    let _ = std::fs::remove_file(&dll_bak);
+    let displaced = displace_backup(&dll_bak).inspect_err(|_| {
+        let _ = std::fs::remove_file(&dll_tmp);
+    })?;
     let had_live = dll.exists();
-    if had_live {
-        std::fs::rename(&dll, &dll_bak).map_err(|e| format!("{name}: move current aside: {e}"))?;
+    if had_live && let Err(e) = std::fs::rename(&dll, &dll_bak) {
+        restore_backup(displaced.as_deref(), &dll_bak);
+        let _ = std::fs::remove_file(&dll_tmp);
+        return Err(file_error("rename", &dll, &dll_bak, &e));
     }
     if let Err(e) = std::fs::rename(&dll_tmp, &dll) {
         let _ = std::fs::remove_file(&dll_tmp);
         if had_live {
             let _ = std::fs::rename(&dll_bak, &dll);
         }
-        return Err(format!("{name}: install new: {e}"));
+        restore_backup(displaced.as_deref(), &dll_bak);
+        return Err(file_error("rename", &dll_tmp, &dll, &e));
     }
     Ok(())
 }
@@ -1154,7 +1212,11 @@ fn land_sibling_dll(exe_dir: &Path, name: &str) -> Result<(), String> {
 fn drop_stale_lib_backups(exe_dir: &Path, staged: &[&str]) {
     for name in SIBLING_LIBS {
         if !staged.contains(name) {
-            let _ = std::fs::remove_file(exe_dir.join(format!("{name}.bak")));
+            let bak = exe_dir.join(format!("{name}.bak"));
+            let _ = std::fs::remove_file(&bak);
+            // No-op unless the delete failed: a running server has it loaded.
+            #[cfg(windows)]
+            let _ = displace_backup(&bak);
         }
     }
 }
@@ -1169,6 +1231,7 @@ fn drop_stale_lib_backups(exe_dir: &Path, staged: &[&str]) {
 /// The current lib is stashed by hard link (copy if the filesystem
 /// refuses), so `name` exists at every instant and a crash midway
 /// costs at most the roll-forward copy.
+/// On Windows the hard link is also what allows replacing a loaded DLL.
 pub(crate) fn swap_sibling_lib(exe_dir: &Path, name: &str) -> Result<(), String> {
     let cur = exe_dir.join(name);
     let bak = exe_dir.join(format!("{name}.bak"));
@@ -1669,6 +1732,204 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A process running from `path`, standing in for an MCP server
+    /// that outlives an update. Windows refuses to delete or overwrite
+    /// a running image, whatever its extension; the same applies to a
+    /// loaded DLL. Killed on drop.
+    #[cfg(windows)]
+    pub(crate) struct RunningImage {
+        child: std::process::Child,
+        pub(crate) image: Vec<u8>,
+    }
+
+    #[cfg(windows)]
+    impl RunningImage {
+        pub(crate) fn start(path: &Path) -> Self {
+            let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+            let image = std::fs::read(Path::new(&root).join("System32").join("PING.EXE"))
+                .expect("read ping");
+            std::fs::write(path, &image).expect("write image");
+            let child = std::process::Command::new(path)
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("start image");
+            assert!(
+                std::fs::remove_file(path).is_err(),
+                "a running image must refuse deletion, or the test proves nothing"
+            );
+            Self { child, image }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for RunningImage {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// File names of the displaced backups in `dir`, sorted.
+    #[cfg(windows)]
+    fn displaced(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".old-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    // Fails at v3 with "Access is denied" if the old backup is deleted or
+    // renamed over instead of displaced; see `displace_backup` for why.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_update_succeeds_while_a_server_runs_from_the_first_backup() {
+        let root = scratch("two-updates");
+        let exe_dir = root.join("bin");
+        let temp_dir = root.join("update-tmp");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let exe = exe_dir.join(bin_name());
+        let bak = exe_dir.join(format!("{}.bak", bin_name()));
+        let dll = "pdfium.dll";
+        let server = RunningImage::start(&exe);
+        let library = RunningImage::start(&exe_dir.join(dll));
+
+        for version in ["v2", "v3"] {
+            std::fs::write(temp_dir.join(bin_name()), version).unwrap();
+            std::fs::write(temp_dir.join(dll), format!("dll-{version}")).unwrap();
+            replace_binary(&exe, &temp_dir).unwrap_or_else(|e| panic!("{version}: {e}"));
+        }
+
+        assert_eq!(read(&exe), "v3");
+        assert_eq!(
+            read(&bak),
+            "v2",
+            "rollback must get the version replaced last"
+        );
+        assert_eq!(read(&exe_dir.join(dll)), "dll-v3");
+        assert_eq!(read(&exe_dir.join(format!("{dll}.bak"))), "dll-v2");
+        assert_eq!(displaced(&exe_dir).len(), 2, "{:?}", displaced(&exe_dir));
+
+        // Once nothing runs from them, the next update deletes them.
+        drop((server, library));
+        std::fs::write(temp_dir.join(bin_name()), "v4").unwrap();
+        std::fs::write(temp_dir.join(dll), "dll-v4").unwrap();
+        replace_binary(&exe, &temp_dir).unwrap();
+        assert_eq!((read(&exe), read(&bak)), ("v4".into(), "v3".into()));
+        assert_eq!(displaced(&exe_dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Fails if the old backup is deleted before the new binary is in place.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_binary_swap_puts_the_previous_backup_back() {
+        let root = scratch("swap-fail");
+        let exe_dir = root.join("bin");
+        let temp_dir = root.join("update-tmp");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        // A directory where the new binary should be: the copy fails.
+        std::fs::create_dir_all(temp_dir.join(bin_name())).unwrap();
+        let exe = exe_dir.join(bin_name());
+        let bak = exe_dir.join(format!("{}.bak", bin_name()));
+        let ver = exe_dir.join("donsetch.bak.ver");
+        std::fs::write(&exe, "v2").unwrap();
+        std::fs::write(&bak, "v1").unwrap();
+        std::fs::write(&ver, "1.0.0").unwrap();
+
+        let err = replace_binary(&exe, &temp_dir).expect_err("the copy must fail");
+
+        for file in [temp_dir.join(bin_name()), exe.clone()] {
+            assert!(
+                err.contains(&file.display().to_string()),
+                "{} not named: {err}",
+                file.display()
+            );
+        }
+
+        assert_eq!((read(&exe), read(&bak)), ("v2".into(), "v1".into()));
+        assert_eq!(read(&ver), "1.0.0");
+        assert_eq!(displaced(&exe_dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_dll_landing_puts_the_previous_backup_back() {
+        let dir = scratch("dll-landfail-bak");
+        let name = "pdfium.dll";
+        let bak = dir.join(format!("{name}.bak"));
+        std::fs::write(dir.join(name), "dll-2").unwrap();
+        std::fs::write(&bak, "dll-1").unwrap();
+
+        // Nothing staged, so the install rename fails.
+        land_sibling_dll(&dir, name).expect_err("install must fail");
+
+        assert_eq!(read(&dir.join(name)), "dll-2");
+        assert_eq!(read(&bak), "dll-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_deletes_displaced_backups_and_nothing_else() {
+        let dir = scratch("sweep");
+        let lib = SIBLING_LIBS[0];
+        let exe = dir.join(bin_name());
+        let gone = [
+            format!("{}.old-12-345", bin_name()),
+            format!("{lib}.old-12-345"),
+        ];
+        let kept = [
+            bin_name().to_string(),
+            format!("{}.bak", bin_name()),
+            format!("{}.bak.held", bin_name()),
+            format!("{}.old", bin_name()),
+            format!("{}.old-copy", bin_name()),
+            format!("{}.old-12-mine", bin_name()),
+            format!("{lib}.bak"),
+            "notes.txt.old-12-345".to_string(),
+        ];
+        for name in gone.iter().chain(&kept) {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        assert_eq!(sweep_displaced(&exe), 0);
+
+        for name in &gone {
+            assert!(!dir.join(name).exists(), "{name} left behind");
+        }
+        for name in &kept {
+            assert!(dir.join(name).exists(), "{name} deleted");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The rollback process has its own runtime DLLs loaded, so the live
+    // file is in use every time. Replacing it works only because the
+    // stash is a second hard link to it.
+    #[cfg(windows)]
+    #[test]
+    fn swap_sibling_lib_restores_a_dll_whose_current_copy_is_loaded() {
+        let dir = scratch("swap-loaded");
+        let name = "vcruntime140.dll";
+        let library = RunningImage::start(&dir.join(name));
+        std::fs::write(dir.join(format!("{name}.bak")), "old-dll").unwrap();
+
+        swap_sibling_lib(&dir, name).expect("restore");
+
+        assert_eq!(read(&dir.join(name)), "old-dll");
+        assert_eq!(
+            std::fs::read(dir.join(format!("{name}.bak"))).unwrap(),
+            library.image,
+            "roll-forward copy"
+        );
+        drop(library);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A releases.atom body listing `tags` in feed order.
     pub(crate) fn feed(tags: &[&str]) -> String {
         let entries: String = tags
@@ -1930,5 +2191,39 @@ mod major_guard_tests {
         let no_args: Vec<String> = ["donsetch", "update"].map(String::from).to_vec();
         // Unit tests run without a terminal: the prompt is refused.
         assert!(!confirm_major_update("4.9.0", "5.0.0", &no_args));
+    }
+
+    #[test]
+    fn updater_requires_an_independent_pin_for_this_version_and_platform() {
+        let hash = "1".repeat(64);
+        let body=serde_json::json!({"name":"donsetch","version":"1.2.3","donsetchRelease":{"version":"1.2.3","assets":{"linux":{"sha256":hash}}}}).to_string();
+        assert_eq!(super::pinned_hash(&body, "1.2.3", "linux"), Some(hash));
+        assert!(super::pinned_hash(&body, "1.2.4", "linux").is_none());
+        assert!(super::pinned_hash(&body, "1.2.3", "windows").is_none());
+    }
+
+    #[test]
+    fn extract_tarball_rejects_symlink_entries() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "donsetch", "/etc/passwd")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive_bytes = gz.finish().unwrap();
+        let dir = std::env::temp_dir().join(format!("donsetch-tar-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = super::extract_tarball(&archive_bytes, &dir).unwrap_err();
+        assert!(err.contains("refusing unsafe archive entry"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
