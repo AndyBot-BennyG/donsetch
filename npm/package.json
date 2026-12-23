@@ -1,12 +1,12 @@
 {
   "name": "donsetch",
-  "version": "5.7.9",
+  "version": "5.8.0",
   "description": "MCP server that gives AI agents the web: fetch, search, crawl and screenshot from one local Rust binary. Zero API keys, zero accounts, Chrome-true TLS.",
   "license": "AGPL-3.0-only",
   "author": "Bishesh Bhandari",
   "repository": {
     "type": "git",
-    "url": "https://github.com/dondai44423/donsetch"
+    "url": "git+https://github.com/dondai44423/donsetch.git"
   },
   "homepage": "https://github.com/dondai44423/donsetch#readme",
   "funding": {

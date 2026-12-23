@@ -36,6 +36,13 @@ tokio::task_local! {
     /// Optional explicit BCP-47 locale override for the current fetch call
     /// (from `web_fetch(..., lang=...)`), superseding `[persona] locale`.
     pub static CALLER_LANG: Option<String>;
+    /// Set while a `web_fetch(..., replay_contract="off")` call runs: its
+    /// document reads replay no saved contract.
+    pub(crate) static REPLAY_OFF: ();
+}
+
+pub(crate) fn replay_off() -> bool {
+    REPLAY_OFF.try_with(|_| ()).is_ok()
 }
 
 /// Format a BCP-47 language/locale tag (e.g. `en-US`, `de-DE`, `fr`) into a
@@ -200,7 +207,7 @@ pub struct LayerFetcher {
 /// A document request as the product describes it.
 pub struct Document<'a> {
     pub url: &'a str,
-    /// The proxy `route` names for `url`, kept for every redirect hop; `None`
+    /// The proxy `route` names for `url`, rechecked on each redirect. `None`
     /// is a direct read, which refuses a hop `route` sends through a proxy.
     pub proxy: Option<Proxy>,
     pub route: RequestRoute,
@@ -262,7 +269,7 @@ impl LayerFetcher {
         // up: a read that cannot leave through its proxy resolves nothing.
         let proxy = engine_proxy(document.proxy.as_ref())?;
         crate::fetch::guards::ensure_url_safe_via(document.url, document.proxy.as_ref()).await?;
-        let direct = document.proxy.is_none().then(|| document.route.clone());
+        let routing = Some((document.route.clone(), document.proxy.clone()));
         let refusal: Arc<Mutex<Option<FetchError>>> = Arc::default();
         let mut request = donsetch_fetch::Request::new(document.url);
         request.proxy = proxy;
@@ -273,9 +280,11 @@ impl LayerFetcher {
             request.pace = pace;
         }
         request.deadline = document_budget();
+        request.replay_off = replay_off();
         let cancel = donsetch_fetch::Cancel::new();
         request.policy = donsetch_fetch::Policy {
-            hop: Some(hop_guard(Arc::clone(&refusal), document.gate, direct)),
+            engine_url: Some(engine_policy(routing.clone())),
+            hop: Some(hop_guard(Arc::clone(&refusal), document.gate, routing)),
             request_start: request_start(Arc::clone(&refusal)),
             response_head: REQUEST_RESPONSE.try_with(Arc::clone).ok(),
             navigation: navigation_headers(document.referer, document.url),
@@ -412,10 +421,26 @@ impl LayerFetcher {
         self.session.learn_contract(contract);
     }
 
+    /// See [`donsetch_fetch::Session::settle_replay_off`].
+    pub(crate) fn settle_replay_off(
+        &self,
+        before: &donsetch_fetch::state::State,
+        url: &str,
+        final_url: &str,
+        loaded: bool,
+    ) -> &'static str {
+        self.session
+            .settle_replay_off(before, url, final_url, loaded)
+    }
+
     /// True when the session holds a mined request contract matching `(host, url)`.
     /// Also checks apex/www sibling host so contracts mined after an apex->www
-    /// redirect are still found before `tier2_first` fires the browser.
+    /// redirect are still found before `tier2_first` fires the browser. False in a
+    /// `replay_contract="off"` call, whose reads cannot use one.
     pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        if replay_off() {
+            return false;
+        }
         if self.session.has_contract_for(host, url) {
             return true;
         }
@@ -442,6 +467,15 @@ impl LayerFetcher {
         cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::CookieProof {
+        if crate::fetch::guards::ensure_url_safe(url).await.is_err() {
+            return donsetch_fetch::CookieProof {
+                ok: false,
+                status: 0,
+                final_url: String::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
         let session = Arc::clone(&self.session);
         let url = url.to_string();
         let host = host.to_string();
@@ -471,6 +505,19 @@ impl LayerFetcher {
         extra_cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::ContractProof {
+        if crate::fetch::guards::ensure_url_safe(doc_url)
+            .await
+            .is_err()
+        {
+            return donsetch_fetch::ContractProof::default();
+        }
+        if let Some((req_url, _, _)) = contract.materialize(doc_url, doc_url)
+            && crate::fetch::guards::ensure_url_safe(&req_url)
+                .await
+                .is_err()
+        {
+            return donsetch_fetch::ContractProof::default();
+        }
         let session = Arc::clone(&self.session);
         let doc_url = doc_url.to_string();
         let contract = contract.clone();
@@ -481,6 +528,59 @@ impl LayerFetcher {
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Fetch an untrusted image URL for on-demand OCR: cookie-less (`cookies: false`),
+    /// strictly capped at `max_bytes` on the wire, SSRF- and rule-guarded on every
+    /// redirect hop, with zero page-cache or state-jar mutation.
+    pub async fn fetch_image_bounded(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, FetchError> {
+        crate::fetch::guards::validate_url_basic(url)?;
+        let route = RequestRoute::configured();
+        let lane = route.proxy_for(url)?;
+        let proxy = engine_proxy(lane.as_ref())?;
+        crate::fetch::guards::ensure_url_safe_via(url, lane.as_ref()).await?;
+        let routing = Some((route.clone(), lane.clone()));
+        let refusal: Arc<Mutex<Option<FetchError>>> = Arc::default();
+        let cancel = donsetch_fetch::Cancel::new();
+        let once = donsetch_fetch::Once {
+            identity: Some(ONCE_IDENTITY.to_string()),
+            proxy,
+            kind: donsetch_fetch::Kind::Subresource,
+            headers: vec![
+                ("sec-fetch-site".into(), "cross-site".into()),
+                ("sec-fetch-mode".into(), "no-cors".into()),
+                ("sec-fetch-dest".into(), "image".into()),
+                (
+                    "accept".into(),
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8".into(),
+                ),
+            ],
+            cookies: false,
+            timeout,
+            cap: Some(max_bytes),
+            policy: donsetch_fetch::Policy {
+                hop: Some(hop_guard(Arc::clone(&refusal), None, routing)),
+                request_start: request_start(Arc::clone(&refusal)),
+                request_max: timeout,
+                cancel: Some(cancel.clone()),
+                ..donsetch_fetch::Policy::default()
+            },
+            allow_private: crate::fetch::guards::private_egress_allowed(),
+            ..donsetch_fetch::Once::new(url)
+        };
+        let session = Arc::clone(&self.session);
+        let reply = blocking(cancel, move || session.once(&once))
+            .await
+            .map_err(|raw| refused_or(raw, &refusal))?;
+        if !(200..300).contains(&reply.status) || reply.bytes.len() > max_bytes {
+            return Err(FetchError::Http(format!("HTTP {}", reply.status)));
+        }
+        Ok(reply.bytes)
     }
 
     /// One request exactly as described: no identity search, no page cache, no
@@ -543,7 +643,7 @@ impl LayerFetcher {
         // Read before the URL guard's lookup, as in `document`.
         let proxy = engine_proxy(lane.as_ref())?;
         crate::fetch::guards::ensure_url_safe_via(shot.url, lane.as_ref()).await?;
-        let direct = lane.is_none().then(|| route.clone());
+        let routing = Some((route.clone(), lane.clone()));
         let mut headers: Vec<(String, String)> = Vec::new();
         let kind = if shot.class == RequestClass::Navigation {
             donsetch_fetch::Kind::Navigate
@@ -603,7 +703,7 @@ impl LayerFetcher {
             timeout,
             cap: REQUEST_COUNT.try_with(|_| 3 << 20).ok(),
             policy: donsetch_fetch::Policy {
-                hop: Some(hop_guard(Arc::clone(&refusal), None, direct)),
+                hop: Some(hop_guard(Arc::clone(&refusal), None, routing)),
                 request_start: request_start(Arc::clone(&refusal)),
                 response_head: REQUEST_RESPONSE.try_with(Arc::clone).ok(),
                 request_max: Duration::MAX,
@@ -854,18 +954,24 @@ where
     }
 }
 
+fn engine_policy(routing: Option<(RequestRoute, Option<Proxy>)>) -> donsetch_fetch::RequestStart {
+    Arc::new(move |url| {
+        crate::fetch::guards::validate_url_basic(url).is_ok()
+            && routing.as_ref().is_none_or(|(route, original)| {
+                route.proxy_for(url).is_ok_and(|next| next == *original)
+            })
+    })
+}
+
 /// The product's redirect rule for every hop, asked before it is dialed: the
 /// same scheme / credentials / rules / private-address gate as the first URL,
 /// then the caller's own gate (crawl scope and robots), then the route. Every
-/// hop leaves through the egress of the first URL; `direct` is the route of a
-/// read that started direct, and a hop that route sends through a proxy is
-/// refused as a proxy configuration error instead of being dialed direct. A
-/// refused hop records its typed error in `refusal`; a hop the gate declines
-/// ends the chain on the 3xx, which the caller reads as the honest skip.
+/// hop must select the original route. A change in either direction would
+/// reveal the request to the wrong peer, so stop before the next send.
 fn hop_guard(
     refusal: Arc<Mutex<Option<FetchError>>>,
     gate: Option<RedirectGate>,
-    direct: Option<RequestRoute>,
+    routing: Option<(RequestRoute, Option<Proxy>)>,
 ) -> donsetch_fetch::HopGuard {
     let handle = tokio::runtime::Handle::try_current().ok();
     Arc::new(move |previous: &str, next: &str| {
@@ -888,17 +994,13 @@ fn hop_guard(
         {
             return donsetch_fetch::Hop::Stop;
         }
-        let Some(route) = &direct else {
+        let Some((route, original)) = &routing else {
             return donsetch_fetch::Hop::Follow;
         };
-        // The chain's client has no proxy, so this hop would leave from this
-        // machine's own address; where the route names a proxy for it, the
-        // read fails instead.
         match route.proxy_for(url.as_str()) {
-            Ok(None) => donsetch_fetch::Hop::Follow,
-            Ok(Some(_)) => refuse(FetchError::ProxyConfig(format!(
-                "redirect to {} refused: the configured route sends it through a proxy, \
-                 and this read started direct",
+            Ok(next) if next == *original => donsetch_fetch::Hop::Follow,
+            Ok(_) => refuse(FetchError::ProxyConfig(format!(
+                "redirect to {} refused: the configured proxy route changed",
                 url.origin().ascii_serialization()
             ))),
             Err(error) => refuse(error),
@@ -1442,6 +1544,32 @@ mod tests {
     }
 
     #[test]
+    fn proxy_boundary_crossing_is_refused_both_ways() {
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.proxy.all = "http://127.0.0.1:8080".into();
+        config.proxy.no_proxy = "direct.test".into();
+        crate::config::install(config).unwrap();
+        let route = RequestRoute::configured();
+        let direct = "https://direct.test/";
+        let proxied = "https://proxied.test/";
+        for (start, other) in [(direct, proxied), (proxied, direct)] {
+            let refusal = Arc::default();
+            let guard = hop_guard(
+                Arc::clone(&refusal),
+                None,
+                Some((route.clone(), route.proxy_for(start).unwrap())),
+            );
+            assert_eq!(guard(start, start), donsetch_fetch::Hop::Follow);
+            assert!(matches!(guard(start, other), donsetch_fetch::Hop::Deny(_)));
+            assert!(matches!(
+                *refusal.lock().unwrap(),
+                Some(FetchError::ProxyConfig(_))
+            ));
+        }
+    }
+
+    #[test]
     fn a_link_carries_its_referer_and_fetch_site() {
         let headers = navigation_headers(Some("https://a.test/page?q=1"), "https://b.test/x");
         assert_eq!(
@@ -1714,7 +1842,7 @@ mod tests {
     /// proxy that cannot be reached is a network failure, not a configuration
     /// one.
     #[tokio::test]
-    async fn a_proxied_read_leaves_the_target_name_to_the_proxy_whatever_its_password_holds() {
+    async fn a_proxied_read_leaves_resolution_to_the_guarded_connector_for_any_password() {
         let mut config = crate::config::DonsetchConfig::default();
         config.proxy.from_environment = false;
         config.fetch.allow_private_egress = false;

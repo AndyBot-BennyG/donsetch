@@ -660,6 +660,8 @@ fn pages_past_the_cap_are_reported_not_read() {
     let bytes = empty_pages_pdf(8);
     let doc = crate::pdf::parse_with(&bytes, 5).expect("parse");
     assert_eq!(doc.page_count, 8, "the true page count is reported");
+    assert_eq!(doc.pages_meta.len(), 5);
+
     assert!(
         doc.notes
             .iter()
@@ -670,9 +672,67 @@ fn pages_past_the_cap_are_reported_not_read() {
     // Under the cap nothing changes and nothing is noted.
     let small = crate::pdf::parse_with(&empty_pages_pdf(3), 5).expect("parse");
     assert_eq!(small.page_count, 3);
+    assert_eq!(small.pages_meta.len(), 3);
+
     assert!(!small.notes.iter().any(|x| x.contains("page cap")));
     // The production cap is what `parse` uses.
     assert_eq!(crate::pdf::engine::MAX_PAGES, 500);
+}
+
+#[test]
+fn pdf_page_cap_propagates_partial_content() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    use crate::extract::{self, ExtractOptions};
+
+    // nextest isolates each test in its own process.
+    // Use a small cap to keep this regression inexpensive.
+    unsafe {
+        std::env::set_var("DONSETCH_FETCH__PDF_MAX_PAGES", "5");
+    }
+    let cap = crate::config::cfg().fetch.pdf_max_pages;
+    assert_eq!(cap, 5);
+
+    let bytes = empty_pages_pdf(cap + 1);
+
+    let extracted = extract::extract(
+        &bytes,
+        "application/pdf",
+        "https://example.com/capped.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract capped PDF");
+
+    let partial = extracted
+        .partial
+        .as_ref()
+        .expect("PDF page cap must mark source content partial");
+
+    assert_eq!(partial.reason, "PDF page limit");
+    assert_eq!(partial.items_found, cap);
+    assert_eq!(partial.items_total, Some(cap + 1));
+
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("NONEXISTENTREGRESSIONTERM").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+
+    let result = view::render(&extracted.markdown, &probe, Some(partial.reason.as_ref()));
+
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+
+    let complete = extract::extract(
+        &empty_pages_pdf(3),
+        "application/pdf",
+        "https://example.com/complete.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract uncapped PDF");
+
+    assert!(complete.partial.is_none());
 }
 
 // ---------- OCR pass: what it renders, and how much at once ----------
@@ -1028,6 +1088,52 @@ fn extract_pdf(bytes: &[u8]) -> crate::extract::Extracted {
 }
 
 const SCANNED_NOTE: &str = "*[pdf: scanned/image-only PDF (1 pages): no text layer could be recovered; the pages could not be extracted]*";
+
+#[test]
+fn pdf_ocr_limit_counts_recovered_pages_only() {
+    // nextest isolates the configuration. Use a deterministic recognizer.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR_MAX_PAGES", "1") };
+    let _guard = OcrSeamGuard;
+    crate::pdf::ocr::test_ocr::fake(|_| {
+        vec![crate::pdf::ocr::OcrLine {
+            x0: 72.0,
+            y0: 300.0,
+            x1: 380.0,
+            y1: 328.0,
+            text: "Recovered invoice text".into(),
+            confidence: 0.9,
+        }]
+    });
+    let out = extract_pdf(&pua_text_pages_pdf(2));
+    let partial = out.partial.expect("OCR skipped the second page");
+    assert_eq!((partial.items_found, partial.items_total), (1, Some(2)));
+    assert!(out.markdown.contains("Recovered invoice text"));
+}
+
+#[test]
+fn pdf_unread_scan_cannot_prove_a_phrase_is_absent() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    // nextest runs each test with its own process-wide configuration.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR", "false") };
+    let out = extract_pdf(&scan_pdf(None));
+    let partial = out.partial.expect("an unread scan is partial");
+    assert_eq!((partial.items_found, partial.items_total), (0, Some(1)));
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("invoice").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+    let result = view::render(&out.markdown, &probe, Some(&partial.reason));
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+    assert!(
+        extract_pdf(include_bytes!("../../tests/fixtures/worker.pdf"))
+            .partial
+            .is_none()
+    );
+}
 
 // A document that yields no blocks and has no /Title gets the empty
 // marker; the engine notes that say why stay above it.
