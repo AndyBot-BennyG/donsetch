@@ -163,6 +163,12 @@ fn op_page(state: &mut OpState) -> String {
     state.borrow::<Shared>().page.clone()
 }
 
+#[op2]
+#[string]
+fn op_document_cookie(state: &mut OpState, #[string] assignment: String) -> String {
+    state.borrow::<Shared>().guard.jar().document(&assignment)
+}
+
 #[op2(fast)]
 fn op_register_inline_module(state: &mut OpState, #[string] url: String, #[string] code: String) {
     let shared = state.borrow::<Shared>();
@@ -483,11 +489,11 @@ fn op_fetch(
         .filter(|(name, _)| !FORBIDDEN_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    let cookie = if cookie.is_empty() || cookie == "-" {
-        None
-    } else {
-        Some(cookie.as_str())
-    };
+    let send_cookies = cookie != "-";
+    let header = send_cookies
+        .then(|| shared.guard.jar().header(&url))
+        .flatten();
+    let cookie = header.as_deref();
     let body = if body.is_empty() { None } else { Some(body) };
     let timeout = limits.op_timeout.min(remaining);
     let cap = shared.guard.body_allowance();
@@ -512,7 +518,12 @@ fn op_fetch(
             kind,
         },
     ) {
-        Ok(response) => format_op_response(&shared.guard, &method, &url, response),
+        Ok(response) => {
+            if send_cookies {
+                shared.guard.jar().receive(&response.url, &response.cookies);
+            }
+            format_op_response(&method, &url, response)
+        }
         Err(error) => refusal(error),
     }
 }
@@ -611,11 +622,7 @@ async fn op_fetch_async(
         .into_iter()
         .filter(|(name, _)| !FORBIDDEN_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
         .collect();
-    let cookie_opt = if cookie.is_empty() || cookie == "-" {
-        None
-    } else {
-        Some(cookie)
-    };
+    let cookie_opt = (cookie != "-").then(|| guard.jar().header(&url)).flatten();
     let req_body = if body_bytes.is_empty() {
         None
     } else {
@@ -652,19 +659,17 @@ async fn op_fetch_async(
         )
         .await
     {
-        Ok(response) => format_op_response(&guard, &method, &url, response),
+        Ok(response) => {
+            if cookie != "-" {
+                guard.jar().receive(&response.url, &response.cookies);
+            }
+            format_op_response(&method, &url, response)
+        }
         Err(error) => refusal(error),
     }
 }
 
-fn format_op_response(
-    guard: &Guard,
-    method: &str,
-    url: &str,
-    response: crate::http::Response,
-) -> String {
-    let size = response.raw.as_ref().map_or(response.body.len(), Vec::len);
-    guard.record_bytes(size);
+fn format_op_response(method: &str, url: &str, response: crate::http::Response) -> String {
     if let Ok(directory) = std::env::var("V5_ENGINE_DUMP_DIR") {
         if !directory.is_empty() {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -860,6 +865,7 @@ fn extension() -> Extension {
             op_result(),
             op_parse_html(),
             op_prefetch_wait(),
+            op_document_cookie(),
             op_fetch(),
             op_fetch_async(),
             op_now(),
@@ -904,7 +910,6 @@ struct ContentModuleLoader {
     wire: WireHandle,
     identity: &'static Identity,
     guard: Arc<Guard>,
-    cookie_header: Option<String>,
     deadline: Instant,
     op_timeout: Duration,
     logs: Arc<Mutex<Vec<String>>>,
@@ -922,7 +927,6 @@ impl ContentModuleLoader {
         wire: WireHandle,
         identity: &'static Identity,
         guard: Arc<Guard>,
-        cookie_header: Option<String>,
         deadline: Instant,
         op_timeout: Duration,
         logs: Arc<Mutex<Vec<String>>>,
@@ -950,7 +954,6 @@ impl ContentModuleLoader {
             wire,
             identity,
             guard,
-            cookie_header,
             deadline,
             op_timeout,
             logs,
@@ -1007,6 +1010,17 @@ impl ContentModuleLoader {
     }
 }
 
+/// Strict RFC 6454 origin equality (`scheme`, lowercase `host`, effective `port`)
+/// so HTTPS pages never send `Secure` cookies to `http://` subresources on the same host.
+fn same_origin_url(page_url: &str, candidate_url: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(page_url), url::Url::parse(candidate_url)) else {
+        return false;
+    };
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_module_dedup(
     url: String,
@@ -1015,10 +1029,9 @@ async fn fetch_module_dedup(
     wire: WireHandle,
     identity: &'static Identity,
     guard: Arc<Guard>,
-    page_host: String,
+    _page_host: String,
     page_url: String,
     origin: String,
-    cookie_header: Option<String>,
     deadline: Instant,
     op_timeout: Duration,
     logs: Arc<Mutex<Vec<String>>>,
@@ -1060,12 +1073,12 @@ async fn fetch_module_dedup(
         if cap == 0 {
             return Err("blocked: response byte budget spent".to_string());
         }
-        let same_origin = url::Url::parse(&url)
-            .ok()
-            .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
-            .as_deref()
-            == Some(page_host.as_str());
-        let cookie = if same_origin { cookie_header } else { None };
+        let same_origin = same_origin_url(&page_url, &url);
+        let cookie = if same_origin {
+            guard.jar().header(&url)
+        } else {
+            None
+        };
         let site = if same_origin {
             "same-origin"
         } else {
@@ -1104,8 +1117,9 @@ async fn fetch_module_dedup(
             .await
         {
             Ok(resp) => {
-                let size = resp.raw.as_ref().map_or(resp.body.len(), Vec::len);
-                guard.record_bytes(size);
+                if same_origin && same_origin_url(&url, &resp.url) {
+                    guard.jar().receive(&resp.url, &resp.cookies);
+                }
                 if !(200..300).contains(&resp.status) {
                     let msg = format!("module fetch {} -> status {}", url, resp.status);
                     ContentModuleLoader::push_log(&logs, msg.clone());
@@ -1270,7 +1284,6 @@ impl ModuleLoader for ContentModuleLoader {
         let page_host = self.page_host.clone();
         let page_url = self.page_url.clone();
         let origin = self.origin.clone();
-        let cookie_header = self.cookie_header.clone();
         let deadline = self.deadline;
         let op_timeout = self.op_timeout;
         let logs = Arc::clone(&self.logs);
@@ -1290,7 +1303,6 @@ impl ModuleLoader for ContentModuleLoader {
                 page_host.clone(),
                 page_url.clone(),
                 origin.clone(),
-                cookie_header.clone(),
                 deadline,
                 op_timeout,
                 Arc::clone(&logs),
@@ -1312,7 +1324,6 @@ impl ModuleLoader for ContentModuleLoader {
                     let page_host_c = page_host.clone();
                     let page_url_c = page_url.clone();
                     let origin_c = origin.clone();
-                    let cookie_c = cookie_header.clone();
                     let logs_c = Arc::clone(&logs);
                     tokio::task::spawn_local(async move {
                         let _ = fetch_module_dedup(
@@ -1325,7 +1336,6 @@ impl ModuleLoader for ContentModuleLoader {
                             page_host_c,
                             page_url_c,
                             origin_c,
-                            cookie_c,
                             deadline,
                             op_timeout,
                             logs_c,
@@ -1518,7 +1528,6 @@ fn start_prefetch(
     guard: Arc<Guard>,
     proxy: Option<String>,
     op_timeout: Duration,
-    cookie_header: Option<String>,
     deadline: Instant,
 ) -> Option<Arc<PrefetchBoard>> {
     const PREFETCH_MAX: usize = 32;
@@ -1626,7 +1635,6 @@ fn start_prefetch(
         let page_host = Arc::new(page_host);
         let origin = Arc::new(origin);
         let page_url = Arc::new(page_url);
-        let cookie_header = Arc::new(cookie_header);
         let total = Arc::new(AtomicUsize::new(0));
         let sem = Arc::new(tokio::sync::Semaphore::new(PREFETCH_WORKERS));
         rt.block_on(async move {
@@ -1635,10 +1643,9 @@ fn start_prefetch(
                 let board = Arc::clone(&board_bg);
                 let guard = Arc::clone(&guard);
                 let wire = wire_handle.clone();
-                let page_host = Arc::clone(&page_host);
+                let _page_host = Arc::clone(&page_host);
                 let origin = Arc::clone(&origin);
                 let page_url = Arc::clone(&page_url);
-                let cookie_header = Arc::clone(&cookie_header);
                 let total = Arc::clone(&total);
                 let sem = Arc::clone(&sem);
                 handles.push(tokio::spawn(async move {
@@ -1665,13 +1672,9 @@ fn start_prefetch(
                         return;
                     }
                     let timeout = PREFETCH_TIMEOUT.min(op_timeout).min(remaining);
-                    let same_origin = url::Url::parse(&url)
-                        .ok()
-                        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-                        .as_deref()
-                        == Some(page_host.as_str());
+                    let same_origin = same_origin_url(page_url.as_str(), &url);
                     let cookie = if same_origin {
-                        cookie_header.as_deref().map(str::to_string)
+                        guard.jar().header(&url)
                     } else {
                         None
                     };
@@ -1707,8 +1710,10 @@ fn start_prefetch(
                     };
                     match wire.call_async(identity, call).await {
                         Ok(response) => {
+                            if same_origin && same_origin_url(&page_url, &response.url) {
+                                guard.jar().receive(&response.url, &response.cookies);
+                            }
                             let size = response.raw.as_ref().map_or(response.body.len(), Vec::len);
-                            guard.record_bytes(size);
                             if size > PREFETCH_BODY_MAX {
                                 board.finish_one(&url, None);
                                 return;
@@ -1803,16 +1808,40 @@ pub fn mint_within_via_policy(
     proxy: Option<&str>,
     allow_private: bool,
 ) -> Result<Mint, MintError> {
+    mint_with_jar(
+        limits,
+        url,
+        html,
+        identity,
+        crate::engine_cookies::legacy(url, cookie_header),
+        proxy,
+        allow_private,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mint_with_jar(
+    limits: &Limits,
+    url: &str,
+    html: &str,
+    identity: &'static Identity,
+    seed: Vec<StoredCookie>,
+    proxy: Option<&str>,
+    allow_private: bool,
+    route: Option<crate::http::RequestStart>,
+) -> Result<Mint, MintError> {
     let (value, cost, _) = run_within(
         Mode::Mint,
         limits,
         url,
         html,
         identity,
-        cookie_header,
+        seed,
         proxy,
         0,
         allow_private,
+        route,
     )?;
     mint_from(value, cost)
 }
@@ -1849,16 +1878,42 @@ pub fn content_within_via_policy(
     text_target: usize,
     allow_private: bool,
 ) -> Result<Content, MintError> {
+    content_with_jar(
+        limits,
+        url,
+        html,
+        identity,
+        crate::engine_cookies::legacy(url, cookie_header),
+        proxy,
+        text_target,
+        allow_private,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn content_with_jar(
+    limits: &Limits,
+    url: &str,
+    html: &str,
+    identity: &'static Identity,
+    seed: Vec<StoredCookie>,
+    proxy: Option<&str>,
+    text_target: usize,
+    allow_private: bool,
+    route: Option<crate::http::RequestStart>,
+) -> Result<Content, MintError> {
     let (value, cost, loader_logs) = run_within(
         Mode::Content,
         limits,
         url,
         html,
         identity,
-        cookie_header,
+        seed,
         proxy,
         text_target,
         allow_private,
+        route,
     )?;
     content_from(value, cost, loader_logs)
 }
@@ -1870,10 +1925,11 @@ fn run_within(
     url: &str,
     html: &str,
     identity: &'static Identity,
-    cookie_header: Option<&str>,
+    seed: Vec<StoredCookie>,
     proxy: Option<&str>,
     text_target: usize,
     allow_private: bool,
+    route: Option<crate::http::RequestStart>,
 ) -> Result<(serde_json::Value, Cost, Vec<String>), MintError> {
     let _slot = envelope::slot();
     envelope::init_v8().map_err(MintError::Runtime)?;
@@ -1883,7 +1939,8 @@ fn run_within(
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_string))
         .unwrap_or_default();
-    let guard = Guard::with_policy(limits.clone(), &page_host, allow_private);
+    let guard = Guard::with_route(limits.clone(), &page_host, allow_private, route);
+    guard.jar().seed(url, seed);
     let wire = Wire::guarded(identity, &guard, proxy).map_err(MintError::Runtime)?;
     let wire_handle = wire.handle();
 
@@ -1914,7 +1971,6 @@ fn run_within(
                 Arc::clone(&guard),
                 proxy.map(str::to_string),
                 limits.op_timeout,
-                cookie_header.map(str::to_string),
                 deadline,
             )
         })
@@ -1936,7 +1992,6 @@ fn run_within(
         Mode::Mint => serde_json::json!({
             "url": url,
             "html": html,
-            "cookie": cookie_header.unwrap_or(""),
             "identity": identity.script_view(),
             "debug": debug,
             "referrer": "",
@@ -1946,7 +2001,6 @@ fn run_within(
             "url": url,
             "baseUrl": base_url,
             "html": html,
-            "cookie": cookie_header.unwrap_or(""),
             "identity": identity.script_view(),
             "debug": debug,
             "referrer": "",
@@ -1981,7 +2035,6 @@ fn run_within(
                 wire_handle.clone(),
                 identity,
                 Arc::clone(&guard),
-                cookie_header.map(str::to_string),
                 deadline,
                 limits.op_timeout,
                 Arc::clone(&loader_logs),
@@ -2159,32 +2212,14 @@ fn run_within(
         board.close();
     }
     let raw = raw.ok_or(MintError::NoResult)?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
+    let mut value: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|error| MintError::Script(format!("engine result: {error}")))?;
+    if !value.is_object() {
+        return Err(MintError::Script("bad result".into()));
+    }
+    value["cookies"] = serde_json::json!(guard.jar().changes());
     let extra_logs = loader_logs.lock().map(|l| l.clone()).unwrap_or_default();
     Ok((value, cost, extra_logs))
-}
-
-fn stored_cookies(value: &serde_json::Value) -> Vec<StoredCookie> {
-    let mut cookies = Vec::new();
-    for cookie in value["cookies"].as_array().cloned().unwrap_or_default() {
-        let Some(name) = cookie["name"].as_str() else {
-            continue;
-        };
-        let Some(cookie_value) = cookie["value"].as_str() else {
-            continue;
-        };
-        cookies.push(StoredCookie {
-            name: name.to_string(),
-            value: cookie_value.to_string(),
-            domain: cookie["domain"].as_str().map(str::to_string),
-            path: cookie["path"].as_str().map(str::to_string),
-            expires_unix: cookie["expires"].as_i64(),
-            secure: cookie["secure"].as_bool().unwrap_or(true),
-            http_only: cookie["httpOnly"].as_bool().unwrap_or(false),
-        });
-    }
-    cookies
 }
 
 fn string_list(value: &serde_json::Value) -> Vec<String> {
@@ -2206,7 +2241,8 @@ fn mint_from(value: serde_json::Value, cost: Cost) -> Result<Mint, MintError> {
         cost,
         ..Default::default()
     };
-    mint.cookies = stored_cookies(&value);
+    mint.cookies = serde_json::from_value(value["cookies"].clone())
+        .map_err(|e| MintError::Script(e.to_string()))?;
     mint.surfaces = string_list(&value["surfaces"]);
     mint.logs = string_list(&value["logs"]);
     if std::env::var("V5_ENGINE_LOG").is_ok() {
@@ -2250,7 +2286,8 @@ fn content_from(
         cost,
         ..Default::default()
     };
-    content.cookies = stored_cookies(&value);
+    content.cookies = serde_json::from_value(value["cookies"].clone())
+        .map_err(|e| MintError::Script(e.to_string()))?;
     content.surfaces = string_list(&value["surfaces"]);
     content.logs = string_list(&value["logs"]);
     content.logs.extend(extra_logs);

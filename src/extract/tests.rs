@@ -3049,9 +3049,7 @@ fn fallback_br_line_and_paragraph_breaks() {
     );
 }
 
-// The fetch tool parsed a PDF inline on the tokio worker; the crawl
-// used the blocking pool. One helper now serves both: a PDF body is
-// parsed off the worker under a budget, HTML goes straight through.
+// Fetch and crawl share the child process path for PDFs. HTML stays inline.
 #[tokio::test]
 async fn extract_off_worker_parses_pdf_off_the_runtime_and_html_inline() {
     let html = b"<html><head><title>T</title></head><body><article><p>Hello there, a paragraph long enough to keep.</p></article></body></html>";
@@ -3060,15 +3058,13 @@ async fn extract_off_worker_parses_pdf_off_the_runtime_and_html_inline() {
         .await
         .expect("html");
     assert!(out.markdown.contains("Hello there"));
-    // A PDF body: routed through spawn_blocking; pdfium rejects the
-    // truncated bytes, and the error must come back typed, not as a
-    // join panic.
+    // This unit test re-executes the test harness. tests/it/fetch_views.rs
+    // checks the actual child response through the product binary.
     let pdf = b"%PDF-1.4\ngarbage";
     let err = super::extract_off_worker(pdf, "application/pdf", "https://ex.com/x.pdf", &opts)
         .await
         .err();
-    // Either a typed failure or, on a lenient pdfium, an empty doc;
-    // never a panic.
+    // Only checking for a panic here.
     let _ = err;
 }
 
@@ -3726,4 +3722,96 @@ fn markdown_document_gets_nonzero_quality_title_and_fingerprint() {
     .unwrap();
     assert_eq!(empty.quality, 0.0);
     assert!(empty.fingerprint.is_none());
+}
+
+#[test]
+fn issue_507_image_only_links_and_inline_images_are_preserved() {
+    // Exact structure from kanjitisiki.com (#507): <ul><li><a><span><img alt="..."></span></a></li></ul>.
+    let html = r##"<!doctype html><html><head><title>⺗の検索結果 | 漢字辞典</title></head><body>
+    <div id="main">
+      <h1>⺗の検索結果</h1>
+      <p>「⺗」の検索結果です。</p>
+      <div class="kensaku-midasi">部首</div>
+      <ul class="kensaku kensaku-busyu">
+        <li class="kensaku-item"><a class="kensaku-card kensaku-card--imgonly" href="https://kanjitisiki.com/busyu/4kaku/02.html"><span class="kensaku-img"><img src="../busyu/busyu04-01-03.gif" alt="部首「⺗」"></span></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/busyu/4kaku/no-alt.html"><img src="../busyu/no-alt.png"></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/tracker"><img src="/px.gif" width="16" height="16"></a></li>
+        <li class="kensaku-item"><a href="#top"><img src="/arrow.png"></a></li>
+      </ul>
+      <p>Lazy diagram: <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="../busyu/lazy-diagram.png" alt="Stroke diagram"></p>
+      <p>※漢字を検索したい場合は「漢字/読み」を選択して、漢字1字、または読みを入力して検索してください。</p>
+    </div></body></html>"##;
+    let url = "https://kanjitisiki.com/search/search.php?kensaku=%E2%BA%97&how=auto";
+
+    let with_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions {
+            include_links: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        with_links
+            .markdown
+            .contains("[部首「⺗」](https://kanjitisiki.com/busyu/4kaku/02.html)"),
+        "expected alt-text image link in markdown:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        with_links
+            .markdown
+            .contains("[image](https://kanjitisiki.com/busyu/4kaku/no-alt.html)"),
+        "expected alt-less content image link in markdown:\n{}",
+        with_links.markdown
+    );
+    // Negative: tiny 16x16 icon without alt and #fragment alt-less image link stay dropped.
+    assert!(
+        !with_links
+            .markdown
+            .contains("https://kanjitisiki.com/tracker"),
+        "tiny 16x16 icon link should not appear:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        !with_links.markdown.contains("#top"),
+        "fragment alt-less image link should not appear:\n{}",
+        with_links.markdown
+    );
+    // Inline images inside <ul><li> and lazy data-src inside <p> are surfaced for image_text OCR.
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "部首「⺗」" && src == "https://kanjitisiki.com/busyu/busyu04-01-03.gif"
+        }),
+        "expected radical gif in ex.images, got: {:?}",
+        with_links.images
+    );
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "Stroke diagram" && src == "https://kanjitisiki.com/busyu/lazy-diagram.png"
+        }),
+        "expected lazy data-src image in ex.images, got: {:?}",
+        with_links.images
+    );
+
+    // Without include_links: alt text still renders, alt-less image link does not emit bare "image" noise.
+    let no_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        no_links.markdown.contains("部首「⺗」"),
+        "{}",
+        no_links.markdown
+    );
+    assert!(
+        !no_links.markdown.contains("- image\n"),
+        "{}",
+        no_links.markdown
+    );
 }

@@ -176,6 +176,14 @@ const KNOWN_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__pdf-worker")) {
+        load_and_install_config(&[]);
+        if let Err(error) = donsetch::pdf::worker::serve() {
+            donsetch::diag!("PDF worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_STACK_BYTES)
@@ -194,24 +202,16 @@ async fn run() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
 
-    // CLI convention (rg, curl): a closed stdout pipe is normal,
-    // not an error. Rust masks SIGPIPE by default, so every pipe-
-    // tiled run (donsetch --help | head) turned the write into an
-    // EPIPE panic with a full backtrace after head quit. Restoring
-    // the default disposition makes the kill silent with exit 141,
-    // exactly what the shell expects.
-    //
-    // NOT for `mcp`, though : SIG_DFL is process-wide, and in the
-    // daemon it turns every EPIPE into an instant kill. That
-    // bypasses stdio.rs's clean broken-transport shutdown (browser-child
-    // cleanup included; macOS Chrome has no pdeathsig to fall
-    // back on), lets a BYOK plugin that exits without reading its
-    // stdin take the whole daemon down through the request write,
-    // and kills the supervisor exactly when its crashed child's
-    // stdin comes back EPIPE : the hold-restart-replay contract
-    // (supervisor.rs) depends on seeing that as an error.
+    // Tool commands write to child processes (PDF workers, search plugins,
+    // browser helpers). Keep Rust's ignored SIGPIPE so early child exits
+    // return EPIPE instead of killing the whole batch. tool.rs handles a
+    // closed stdout separately. The MCP supervisor also needs EPIPE.
     #[cfg(unix)]
-    if cmd != "mcp" {
+    if !matches!(cmd, "mcp" | "fetch" | "crawl" | "screenshot")
+        && (cmd != "search"
+            || donsetch::search::doctor::wants(&args[2..])
+            || donsetch::search::explain::wants(&args[2..]))
+    {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
