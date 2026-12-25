@@ -18,7 +18,7 @@ pub const INLINE_TAGS: &[&str] = &[
     "br", "wbr", "u", "s", "q", "cite", "font", "label",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Block {
     Heading {
         level: u8,
@@ -32,6 +32,8 @@ pub enum Block {
     },
     List {
         ordered: bool,
+        /// The items keep the markers their source prints: do not number them.
+        literal_markers: bool,
         items: Vec<String>,
         link_density: f32,
         path: Vec<String>,
@@ -101,7 +103,31 @@ impl Block {
     }
 
     pub fn chars(&self) -> usize {
-        self.text().len()
+        let body_len = match self {
+            Block::Heading { text, .. } => text.len(),
+            Block::Para { md, .. } | Block::Quote { md, .. } => md.len(),
+            Block::List { items, .. } => {
+                items.iter().map(String::len).sum::<usize>() + items.len().saturating_sub(1)
+            }
+            Block::Table { headers, rows, .. } => {
+                let mut len = headers.iter().map(String::len).sum::<usize>()
+                    + headers.len().saturating_sub(1);
+                for r in rows {
+                    len += 1 + r.iter().map(String::len).sum::<usize>() + r.len().saturating_sub(1);
+                }
+                len
+            }
+            Block::Code { code, .. } => code.len(),
+            Block::Media { alt, .. } => alt.len(),
+        };
+        let path = self.path();
+        if path.is_empty() {
+            body_len
+        } else {
+            let path_len =
+                path.iter().map(String::len).sum::<usize>() + path.len().saturating_sub(1);
+            path_len + 1 + body_len
+        }
     }
 }
 
@@ -114,6 +140,19 @@ pub fn segment(
     let mut headings: Vec<(u8, String)> = Vec::new();
     walk(root, base, opts, &mut headings, out, 0, &mut None);
     fold_code_labels(out);
+}
+
+/// Short titles in forum rows and cards are content even if the entire
+/// title is a link. Match title tokens, never a substring such as subtitle.
+pub(super) fn is_listing_title(el: &scraper::node::Element) -> bool {
+    el.attr("role") == Some("heading")
+        || el.attr("itemprop") == Some("headline")
+        || el.attr("class").is_some_and(|class| {
+            class.split_ascii_whitespace().any(|name| {
+                let last = name.rsplit(['-', '_']).next().unwrap_or_default();
+                last.eq_ignore_ascii_case("title") || last.eq_ignore_ascii_case("headline")
+            })
+        })
 }
 
 /// A code block's language often arrives as its own element: MDN renders
@@ -309,6 +348,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         // A tabbed layout keeps each tab's whole content in a `<ul>` of
         // `<li role="tabpanel">`, and an accordion keeps each section's in an
@@ -332,6 +372,7 @@ fn walk<'a>(
                 push_block(
                     Block::List {
                         ordered: name == "ol",
+                        literal_markers: true,
                         items,
                         link_density: ld,
                         path: current_path(headings),
@@ -339,6 +380,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         "table" if is_link_farm_table(el, base, opts) => {}
         "table" => {
@@ -371,6 +413,7 @@ fn walk<'a>(
                 }
             } else if let Some(t) = table_block(el, headings, base, opts) {
                 push_block(t, out);
+                collect_inline_media(el, base, headings, out);
             }
         }
         "math" => {
@@ -436,6 +479,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         "summary" => {
             // <summary> is the clickable label of a <details>
@@ -468,6 +512,7 @@ fn walk<'a>(
                 push_block(
                     Block::List {
                         ordered: false,
+                        literal_markers: false,
                         items,
                         link_density: 0.0,
                         path: current_path(headings),
@@ -475,6 +520,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         // Media blocks are ALWAYS segmented (cheap) : the render
         // layer drops them unless include_media. On-demand image
@@ -525,7 +571,12 @@ fn walk<'a>(
                     // kicker or timestamp printed above it.
                     heading_only: has_heading(el),
                 });
+            let target_url = target.as_ref().map(|c| c.url.clone());
             let outer = std::mem::replace(card, target.or_else(|| card.clone()));
+            let before_non_media = out
+                .iter()
+                .filter(|b| !matches!(b, Block::Media { .. }))
+                .count();
             for child in el.children() {
                 let Some(child_el) = ElementRef::wrap(child) else {
                     continue;
@@ -535,6 +586,31 @@ fn walk<'a>(
                 }
                 walk(child_el, base, opts, headings, out, depth + 1, card);
             }
+            let after_non_media = out
+                .iter()
+                .filter(|b| !matches!(b, Block::Media { .. }))
+                .count();
+            // A block-wrapping anchor whose children contained only images
+            // (e.g. `<a><div><img alt="…"></div></a>`) emitted no text block
+            // to claim `card`: preserve the link from the image's label (#507).
+            if after_non_media == before_non_media
+                && let Some(url) = target_url
+                && let Some(label) = inline::image_only_link_label(el, base, opts)
+            {
+                let md = if label != url {
+                    format!("[{label}]({url})")
+                } else {
+                    label
+                };
+                push_block(
+                    Block::Para {
+                        md,
+                        link_density: 1.0,
+                        path: current_path(headings),
+                    },
+                    out,
+                );
+            }
             // An unclaimed card link ends with its card.
             *card = outer;
         }
@@ -543,6 +619,7 @@ fn walk<'a>(
             // paragraph (div-soup), then recurse into children.
             // Inline elements emit nothing themselves : their
             // text was captured by the nearest block ancestor.
+            let start = out.len();
             if !INLINE_TAGS.contains(&name) {
                 let loose = loose_text(el, base, opts);
                 if !loose.0.is_empty() {
@@ -571,6 +648,18 @@ fn walk<'a>(
                 // which is in NEGATIVE_SUBSTR : the gate was
                 // silently dropping all short comments).
                 walk(child_el, base, opts, headings, out, depth + 1, card);
+            }
+            // Starlight puts the visible title in an aria-hidden paragraph
+            // and gives the aside the same accessible name. Keep the label
+            // with its own paragraph even when several notes share it.
+            if name == "aside"
+                && let Some(label) = el.value().attr("aria-label")
+                && let Some(title) = el.children().find_map(ElementRef::wrap)
+                && title.value().attr("aria-hidden") == Some("true")
+                && title.text().any(|s| s.trim() == label)
+                && let Some(Block::Para { md, .. }) = out.get_mut(start)
+            {
+                md.insert_str(0, &format!("**{label}:** "));
             }
         }
     }
@@ -703,7 +792,9 @@ fn loose_text(el: ElementRef<'_>, base: &str, opts: &super::ExtractOptions) -> (
                         }
                         buf.push_str(t);
                         total += t.len();
-                        if n == "a" {
+                        // A linked title identifies the item, however short.
+                        // Only ordinary links count towards navigation noise.
+                        if n == "a" && !is_listing_title(el.value()) {
                             link += t.len();
                         }
                     }
@@ -766,10 +857,65 @@ fn contains_block(el: ElementRef<'_>) -> bool {
     false
 }
 
-/// Items of a `<ul>`/`<ol>`, nested lists flattened to indented
-/// entries ("  " per level, up to 4 deep). Shared with the docs
-/// and Wikipedia adapters so nested lists render the same way
-/// everywhere.
+/// Parse the signed decimal prefix of an HTML start/value attribute. Keep
+/// the counter wider than the source integer so a following step cannot wrap.
+fn ordinal(value: &str) -> Option<i64> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let sign = usize::from(value.starts_with(['+', '-']));
+    let digits = value[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    value[..sign + digits].parse::<i32>().ok().map(i64::from)
+}
+
+fn list_prefix(number: i64, style: &str) -> String {
+    // Only positive ordinals have letters, and Roman numerals stop at 3999.
+    // Keep non-Markdown markers visible behind a bullet, like PDF clauses.
+    match style {
+        "a" | "A" if number > 0 => {
+            let mut n = number;
+            let mut letters = String::new();
+            let base = style.as_bytes()[0];
+            while n > 0 {
+                n -= 1;
+                letters.push((base + (n % 26) as u8) as char);
+                n /= 26;
+            }
+            format!("- {}. ", letters.chars().rev().collect::<String>())
+        }
+        "i" | "I" if (1..=3999).contains(&number) => {
+            let mut n = number;
+            let mut roman = String::new();
+            for (value, glyph) in [
+                (1000, "M"),
+                (900, "CM"),
+                (500, "D"),
+                (400, "CD"),
+                (100, "C"),
+                (90, "XC"),
+                (50, "L"),
+                (40, "XL"),
+                (10, "X"),
+                (9, "IX"),
+                (5, "V"),
+                (4, "IV"),
+                (1, "I"),
+            ] {
+                while n >= value {
+                    roman.push_str(glyph);
+                    n -= value;
+                }
+            }
+            if style == "i" {
+                roman.make_ascii_lowercase();
+            }
+            format!("- {roman}. ")
+        }
+        _ if number < 0 => format!("- {number}. "),
+        _ => format!("{number}. "),
+    }
+}
+
+/// Return Markdown items with their own markers. Each list owns a counter,
+/// even inside another list. Do this before selection can discard any rows.
 pub(crate) fn list_items(
     list: ElementRef<'_>,
     base: &str,
@@ -779,36 +925,68 @@ pub(crate) fn list_items(
     let mut items = Vec::new();
     let mut total = 0usize;
     let mut link = 0usize;
-    for child in list.children() {
-        let Some(li) = ElementRef::wrap(child) else {
-            continue;
-        };
-        if li.value().name() != "li" || crate::extract::junk::skip(li) {
+    let attrs = list.value();
+    let ordered = attrs.name() == "ol";
+    let reversed = ordered && attrs.attr("reversed").is_some();
+    // aria-hidden and visibility:hidden leave a list-item box in place.
+    // Its ordinal (including a value reset) affects later visible items.
+    let children = || {
+        list.children().filter_map(ElementRef::wrap).filter(|li| {
+            li.value().name() == "li" && (!ordered || !super::junk::no_box(li.value()))
+        })
+    };
+    let mut next = attrs.attr("start").and_then(ordinal).unwrap_or_else(|| {
+        if reversed {
+            children().count() as i64
+        } else {
+            1
+        }
+    });
+    // Keep the compact bullet for a single, unnumbered subpoint.
+    let numbered = ordered
+        && (depth == 0
+            || reversed
+            || attrs.attr("start").is_some()
+            || attrs.attr("type").is_some()
+            || children().nth(1).is_some());
+    let indent = "  ".repeat(depth as usize);
+    for li in children() {
+        let reset = li.value().attr("value").and_then(ordinal);
+        let number = reset.unwrap_or(next);
+        next = number + if reversed { -1 } else { 1 };
+        if super::junk::skip(li) {
             continue;
         }
-        // Below the cap the nested lists are rendered as indented
-        // items (so the item's own line must not include them); at
-        // the cap they are flattened into the line instead, never
-        // dropped.
+        let style = li
+            .value()
+            .attr("type")
+            .filter(|s| matches!(*s, "a" | "A" | "i" | "I" | "1"))
+            .or_else(|| attrs.attr("type"));
+        // At the depth cap the inline renderer keeps deeper text on this line.
         let (md, ld) = if depth < 4 {
             inline::item_markdown(li, base, opts)
         } else {
             inline::markdown(li, base, opts)
         };
-        let md = md.trim().to_string();
+        let md = md.trim();
         if !md.is_empty() {
-            items.push(format!("{}{}", "  ".repeat(depth as usize), md));
+            let mut line = String::with_capacity(indent.len() + 4 + md.len());
+            line.push_str(&indent);
+            if numbered || (ordered && (reset.is_some() || style.is_some())) {
+                line.push_str(&list_prefix(number, style.unwrap_or("1")));
+            } else {
+                line.push_str("- ");
+            }
+            line.push_str(md);
+            items.push(line);
             total += md.len();
             link += (ld * md.len() as f32) as usize;
         }
-        // Nested lists.
-        for sub in li.children() {
-            let Some(sub_el) = ElementRef::wrap(sub) else {
-                continue;
-            };
-            if matches!(sub_el.value().name(), "ul" | "ol") && depth < 4 {
-                let (nested, _) = list_items(sub_el, base, opts, depth + 1);
-                items.extend(nested);
+        if depth < 4 {
+            for sub in li.children().filter_map(ElementRef::wrap) {
+                if matches!(sub.value().name(), "ul" | "ol") && !super::junk::skip(sub) {
+                    items.extend(list_items(sub, base, opts, depth + 1).0);
+                }
             }
         }
     }
@@ -1345,14 +1523,101 @@ fn table_block(
     })
 }
 
+/// Pick the best real image URL from an `<img>` element, skipping inline
+/// `data:` / `blob:` / `about:` lazy-load placeholders on `src` so real
+/// `data-src` / `data-lazy-src` / `data-original` URLs survive.
+fn best_img_src<'a>(img: ElementRef<'a>) -> Option<&'a str> {
+    let usable = |v: &str| {
+        let s = v.trim();
+        !s.is_empty()
+            && !s.starts_with("data:")
+            && !s.starts_with("blob:")
+            && !s.starts_with("about:")
+    };
+    ["src", "data-src", "data-lazy-src", "data-original"]
+        .iter()
+        .find_map(|attr| img.value().attr(attr).map(str::trim).filter(|v| usable(v)))
+}
+
+/// Record non-icon `<img>` descendants of a block that `walk` consumes without
+/// recursing (`<p>`, `<ul>/<ol>`, `<table>`, `<blockquote>`, `<dl>`) so
+/// `ex.images` and `image_text` OCR still see content images inside lists and
+/// paragraphs (issue #507). Capped at 12 total media blocks per page (matching
+/// `ex.images`) and deduplicated by resolved `src`.
+fn collect_inline_media(
+    el: ElementRef<'_>,
+    base: &str,
+    headings: &[(u8, String)],
+    out: &mut Vec<Block>,
+) {
+    const MAX_PAGE_MEDIA: usize = 12;
+    let mut media_count = out
+        .iter()
+        .filter(|b| matches!(b, Block::Media { .. }))
+        .count();
+    if media_count >= MAX_PAGE_MEDIA {
+        return;
+    }
+    let mut stack: Vec<ElementRef<'_>> = el.children().filter_map(ElementRef::wrap).collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if media_count >= MAX_PAGE_MEDIA {
+            break;
+        }
+        if crate::extract::junk::skip(node) {
+            continue;
+        }
+        if node.value().name() == "img" {
+            let Some(src) = best_img_src(node) else {
+                continue;
+            };
+            let small = ["width", "height"].iter().any(|a| {
+                node.value()
+                    .attr(a)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|n| n < 40)
+            });
+            if small {
+                continue;
+            }
+            let Some(abs) = inline::absolutize(base, src) else {
+                continue;
+            };
+            let already = out
+                .iter()
+                .any(|b| matches!(b, Block::Media { src: s, .. } if s == &abs));
+            if already {
+                continue;
+            }
+            let alt = node
+                .value()
+                .attr("alt")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            out.push(Block::Media {
+                alt,
+                src: abs,
+                path: current_path(headings),
+            });
+            media_count += 1;
+            continue;
+        }
+        let at = stack.len();
+        stack.extend(node.children().filter_map(ElementRef::wrap));
+        stack[at..].reverse();
+    }
+}
+
 fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &mut Vec<Block>) {
-    let sel = scraper::Selector::parse("img").unwrap();
+    static IMG_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("img").unwrap());
+    static FIGCAPTION_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("figcaption").unwrap());
     // figcaption = the alt an agent actually wants (chart/
     // diagram descriptions) when the img alt is empty.
     let caption = if el.value().name() == "figure" {
-        scraper::Selector::parse("figcaption")
-            .ok()
-            .and_then(|s| el.select(&s).next())
+        el.select(&FIGCAPTION_SEL)
+            .next()
             .map(|c| inline::plain(c))
             .filter(|c| !c.is_empty())
     } else {
@@ -1361,14 +1626,12 @@ fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &
     let imgs: Vec<ElementRef<'_>> = if el.value().name() == "img" {
         vec![el]
     } else {
-        el.select(&sel).collect()
+        el.select(&IMG_SEL).collect()
     };
     for img in imgs.into_iter().take(3) {
-        let src = img
-            .value()
-            .attr("src")
-            .or_else(|| img.value().attr("data-src"));
-        let Some(src) = src else { continue };
+        let Some(src) = best_img_src(img) else {
+            continue;
+        };
         // Skip icons/spacers.
         let small = ["width", "height"].iter().any(|a| {
             img.value()
@@ -1461,7 +1724,9 @@ fn detect_code_lang(el: ElementRef<'_>) -> Option<String> {
     if let Some(c) = el.value().attr("class") {
         classes.push(c.to_string());
     }
-    if let Some(code_el) = el.select(&scraper::Selector::parse("code").unwrap()).next()
+    static CODE_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("code").unwrap());
+    if let Some(code_el) = el.select(&CODE_SEL).next()
         && let Some(c) = code_el.value().attr("class")
     {
         classes.push(c.to_string());

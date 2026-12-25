@@ -267,6 +267,22 @@ fn cache_ttl(intent: Intent, query: &str) -> Duration {
     }
 }
 
+/// A new merge must not restart the clock on cached evidence. Keep each
+/// source's recorded age intact for reporting, including after a restart.
+fn merged_ttl(intent: Intent, query: &str, reports: &[EngineReport]) -> Duration {
+    let limit = if news::wants_news(query, intent) {
+        lane_cache::NEWS_TTL
+    } else {
+        cache_ttl(intent, query)
+    };
+    let oldest = reports
+        .iter()
+        .filter_map(|r| r.cache_age_ms)
+        .max()
+        .unwrap_or(0);
+    limit.saturating_sub(Duration::from_millis(oldest))
+}
+
 /// Year mentions inside the [current-2, current+1] window are
 /// time-sensitive ("inflation 2026"); outside years ("cars 1998",
 /// "medieval 1400") cache normally. Generated from the clock so the
@@ -297,13 +313,6 @@ fn calendar_year(days: i64) -> i64 {
     era * 400 + yoe + i64::from(mp >= 10)
 }
 
-/// Normalize a query for cache and single-flight keys. Casing,
-/// punctuation and stopwords collapse. These stay distinct: `+` and
-/// `#` as word characters (`c++`, `c#`), a `-` that starts a token (an
-/// exclusion, of a word or of a quoted phrase), a `"…"` phrase with
-/// its stopwords, an uppercase `OR`, and the `site:`, `filetype:` and
-/// `intitle:` operators as [`query::compile`] reads them, appended in
-/// that order after the terms.
 /// The language part of a search cache/single-flight key. Two languages are
 /// two searches: the same words can answer in different source sets.
 fn lang_tag(query: &str, lang: Option<&Lang>) -> String {
@@ -312,6 +321,28 @@ fn lang_tag(query: &str, lang: Option<&Lang>) -> String {
         .unwrap_or_default()
 }
 
+/// Local search keys include the optional source configuration.
+fn local_cache_key(
+    query: &str,
+    intent: Intent,
+    lang: Option<&Lang>,
+    config: &crate::config::SearchSection,
+) -> String {
+    let optional = lang.is_none();
+
+    format!(
+        "{}|{}|lang={}|sources={}{}{}",
+        norm_query(query),
+        intent.code(),
+        lang_tag(query, lang),
+        u8::from(optional && config.exa_mcp),
+        u8::from(optional && config.keenable),
+        u8::from(optional && config.parallel_mcp),
+    )
+}
+
+/// Normalize free words for cache and single-flight keys. Preserve punctuation
+/// in quoted phrases and exclusions, where it can change the requested match.
 fn norm_query(q: &str) -> String {
     const STOP: &[&str] = &[
         "a", "an", "the", "is", "are", "was", "were", "of", "in", "on", "at", "to", "for", "and",
@@ -324,8 +355,9 @@ fn norm_query(q: &str) -> String {
             .map(str::to_string)
             .collect()
     }
-    let compiled = query::compile(q);
-    if query::QueryFacts::new(q).is_identifier() {
+    let facts = query::QueryFacts::new(q);
+    let compiled = facts.compiled();
+    if facts.is_identifier() {
         return format!(
             "identifier:{}",
             q.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -338,10 +370,10 @@ fn norm_query(q: &str) -> String {
     let mut exclude_phrase = false;
     for (i, segment) in segments.iter().enumerate() {
         if i % 2 == 1 {
-            let phrase = words(segment);
+            let phrase = segment.trim().to_lowercase();
             if !phrase.is_empty() {
                 let sign = if exclude_phrase { "-" } else { "" };
-                key.push(format!("{sign}\"{}\"", phrase.join(" ")));
+                key.push(format!("{sign}\"{phrase}\""));
             }
             continue;
         }
@@ -354,9 +386,8 @@ fn norm_query(q: &str) -> String {
             if token == "OR" {
                 key.push(token.to_string());
             } else if let Some(excluded) = token.strip_prefix('-') {
-                let excluded = words(excluded);
                 if !excluded.is_empty() {
-                    key.push(format!("-{}", excluded.join("-")));
+                    key.push(token.to_lowercase());
                 }
             } else {
                 key.extend(
@@ -367,36 +398,57 @@ fn norm_query(q: &str) -> String {
             }
         }
     }
-    if let Some(site) = compiled.site {
+    if let Some(site) = &compiled.site {
         key.push(format!("site:{site}"));
     }
-    if let Some(filetype) = compiled.filetype {
+    if let Some(filetype) = &compiled.filetype {
         key.push(format!("filetype:{filetype}"));
     }
-    if let Some(title) = compiled.intitle {
+    if let Some(title) = &compiled.intitle {
         key.push(format!("intitle:\"{}\"", title.to_lowercase()));
     }
     key.join(" ")
 }
 
 /// Cache key for BYOK provider results (issue #195, #476). The `byok|`
-/// prefix keeps them out of the local path's slot, and `|lang=` isolates
-/// explicit-language answers (e.g. SearXNG) across languages.
-fn byok_cache_key(query: &str, intent: Intent, lang: Option<&Lang>) -> String {
-    format!(
+/// prefix keeps them out of the local path's slot, `|lang=` isolates
+/// explicit-language answers (e.g. SearXNG) across languages, and optional
+/// `|scope=` isolates answers across provider/plugin/SearXNG config switches.
+fn byok_cache_key_scoped(query: &str, intent: Intent, lang: Option<&Lang>, scope: &str) -> String {
+    let base = format!(
         "byok|{}|{}|lang={}",
         norm_query(query),
         intent.code(),
         lang.map(Lang::tag).unwrap_or_default()
-    )
+    );
+    if scope.is_empty() {
+        base
+    } else {
+        format!("{base}|scope={scope}")
+    }
+}
+
+#[cfg(test)]
+fn byok_cache_key(query: &str, intent: Intent, lang: Option<&Lang>) -> String {
+    byok_cache_key_scoped(query, intent, lang, "")
 }
 
 /// Extract `(norm_query, intent)` from any search cache key:
-/// - `{query}|{intent}|lang={tag}` (current local)
-/// - `byok|{query}|{intent}|lang={tag}` (current BYOK)
+/// - `{query}|{intent}|lang={tag}|sources={mask}` (current local)
+/// - `{query}|{intent}|lang={tag}` (legacy local)
+/// - `byok|{query}|{intent}|lang={tag}|scope={hash}` (current BYOK)
+/// - `byok|{query}|{intent}|lang={tag}` (legacy BYOK)
 /// - `{query}|{intent}` / `byok|{query}|{intent}` (legacy)
 pub(super) fn parse_cache_key(key: &str) -> (&str, Intent) {
     let body = key.strip_prefix("byok|").unwrap_or(key);
+    let body = match body.rsplit_once('|') {
+        Some((head, tail)) if tail.starts_with("scope=") => head,
+        _ => body,
+    };
+    let body = match body.rsplit_once('|') {
+        Some((head, tail)) if tail.starts_with("sources=") => head,
+        _ => body,
+    };
     let without_lang = match body.rsplit_once('|') {
         Some((head, tail)) if tail.starts_with("lang=") => head,
         _ => body,
@@ -949,8 +1001,19 @@ impl Searcher {
         max_results: usize,
         lang: Option<&Lang>,
     ) -> Option<SearchOutcome> {
+        self.byok_cache_get_scoped(query, intent, max_results, lang, "")
+    }
+
+    pub fn byok_cache_get_scoped(
+        &self,
+        query: &str,
+        intent: Intent,
+        max_results: usize,
+        lang: Option<&Lang>,
+        scope: &str,
+    ) -> Option<SearchOutcome> {
         let t0 = Instant::now();
-        let key = byok_cache_key(query, intent, lang);
+        let key = byok_cache_key_scoped(query, intent, lang, scope);
         let cache = self
             .cache
             .lock()
@@ -991,29 +1054,20 @@ impl Searcher {
         })
     }
 
-    /// The single-flight key for a BYOK query, keyed by query + intent + lang.
-    pub fn byok_flight_key_with_lang(
-        &self,
-        query: &str,
-        intent: Intent,
-        lang: Option<&Lang>,
-    ) -> String {
-        byok_cache_key(query, intent, lang)
-    }
-
     /// BYOK single-flight: a concurrent identical query JOINS the
     /// leader's provider round-trip instead of double-billing the
     /// metered provider. Uses a `LocalFlight` slot with pointer-checked
     /// drop guard so a follower never steals or removes the leader's slot.
     pub async fn byok_flight(
         &self,
-        key: String,
         query: &str,
         intent: Intent,
         max: usize,
         lang: Option<&Lang>,
+        scope: &str,
         compute: impl std::future::Future<Output = Result<SearchOutcome, String>>,
     ) -> Result<SearchOutcome, String> {
+        let key = byok_cache_key_scoped(query, intent, lang, scope);
         let started = Instant::now();
         let wait_cap = Duration::from_secs(35).max(single_flight_wait());
         let flight = loop {
@@ -1037,7 +1091,7 @@ impl Searcher {
                 break flight;
             }
             loop {
-                if let Some(hit) = self.byok_cache_get_with_lang(query, intent, max, lang) {
+                if let Some(hit) = self.byok_cache_get_scoped(query, intent, max, lang, scope) {
                     return Ok(hit);
                 }
                 if let Some(mut answer) = flight
@@ -1080,42 +1134,52 @@ impl Searcher {
 
     #[cfg(test)]
     pub fn byok_cache_put(&self, query: &str, out: &SearchOutcome) {
-        self.byok_cache_put_with_lang(query, out, None);
+        self.byok_cache_put_scoped(query, out, None, "");
     }
 
-    pub fn byok_cache_put_with_lang(&self, query: &str, out: &SearchOutcome, lang: Option<&Lang>) {
+    pub fn byok_cache_put_scoped(
+        &self,
+        query: &str,
+        out: &SearchOutcome,
+        lang: Option<&Lang>,
+        scope: &str,
+    ) {
         if out.results.is_empty()
             || (out.quality.single_provider && out.quality.confidence == quality::Confidence::Low)
         {
             return;
         }
-        let key = byok_cache_key(query, out.intent, lang);
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // LRU-ish cap, same rule as the local write path.
-        if cache.len() >= 500
-            && let Some(oldest) = cache
-                .iter()
-                .max_by_key(|(_, (at, _, _, _, _))| at.elapsed())
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-        let results: Vec<Merged> = out.results.iter().take(12).cloned().collect();
-        let total = results.len();
-        cache.insert(
-            key,
-            (
-                Instant::now(),
-                results,
-                total,
-                out.report.clone(),
-                out.quality,
-            ),
-        );
-        save_cache_disk(&cache);
+        let key = byok_cache_key_scoped(query, out.intent, lang, scope);
+        let snapshot = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // LRU-ish cap, same rule as the local write path.
+            if cache.len() >= 500
+                && let Some(oldest) = cache
+                    .iter()
+                    .max_by_key(|(_, (at, _, _, _, _))| at.elapsed())
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+            let results: Vec<Merged> = out.results.iter().take(12).cloned().collect();
+            let total = results.len();
+            cache.insert(
+                key,
+                (
+                    Instant::now(),
+                    results,
+                    total,
+                    out.report.clone(),
+                    out.quality,
+                ),
+            );
+            // Snapshot and drop the mutex before JSON serialization + disk I/O.
+            cache.clone()
+        };
+        save_cache_disk(&snapshot);
     }
 
     /// Probe configured proxies in the background and seed their RTTs.
@@ -1548,12 +1612,7 @@ impl Searcher {
         // max_results: the leader publishes the full top-12 into
         // the cache, so a query run once at max=2 and again at
         // max=10 shares one fan-out instead of paying two.
-        let lang_key = lang_tag(query, lang);
-        let sf_key = format!(
-            "{}|{}|lang={lang_key}",
-            norm_query(query),
-            intent_probe.code()
-        );
+        let sf_key = local_cache_key(query, intent_probe, lang, &crate::config::cfg().search);
         let flight = loop {
             let (leader, flight) = {
                 let mut map = self
@@ -1641,21 +1700,17 @@ impl Searcher {
         let intent = forced_intent.unwrap_or_else(|| intent::detect(query));
         // The caller's language, or the English default for a Latin query.
         // No script is turned into a language or a market here.
+        let cache_key = local_cache_key(query, intent, lang, &crate::config::cfg().search);
         let explicit_lang = lang.is_some();
         let lang = lang::effective(query, lang);
         let effective_lang_tag = lang.as_ref().map(|lang| lang.tag()).unwrap_or_default();
-        let cache_key = format!(
-            "{}|{}|lang={effective_lang_tag}",
-            norm_query(query),
-            intent.code(),
-        );
 
         if let Some((at, cached, _total, reports, quality)) = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key)
-            && at.elapsed() < cache_ttl(intent, query)
+            && at.elapsed() < merged_ttl(intent, query, reports)
             && quality.confidence == quality::Confidence::High
         {
             let mut results = cached.clone();
@@ -1910,11 +1965,12 @@ impl Searcher {
         for (engine, q, eg) in assign_egresses(self.pool.as_ref(), assignments, &mut used_egresses)
         {
             let name = engine_name(&engine).to_string();
+            let key = lane_cache::engine_key(&name, intent, &effective_lang_tag, query, &q);
             let cached = self
                 .lane_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&name, &q, intent, &effective_lang_tag);
+                .contains_key(&key);
             let via_proxy = eg.proxy.is_some();
             let pace = if cached {
                 Some(Duration::ZERO)
@@ -1940,10 +1996,10 @@ impl Searcher {
                 name.clone(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    key,
                     name.clone(),
-                    q.clone(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(tasks::engine_task_with_budget(
@@ -1990,10 +2046,10 @@ impl Searcher {
                 engine_name(v).to_string(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    lane_cache::lane_key(v, intent, &effective_lang_tag, query),
                     v.to_string(),
-                    query.to_string(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(vertical_task(
@@ -2587,7 +2643,8 @@ impl Searcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let cacheable = quality.confidence == quality::Confidence::High;
+        let cacheable = quality.confidence == quality::Confidence::High
+            && !merged_ttl(intent, query, &report).is_zero();
         if cacheable {
             let snapshot = {
                 let mut cache = self
@@ -2622,10 +2679,14 @@ impl Searcher {
             save_cache_disk(&snapshot);
         }
 
-        self.lane_cache
+        let lane_snap = self
+            .lane_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .save();
+            .snapshot_for_save();
+        if let Some(snap) = lane_snap {
+            snap.write_snapshot();
+        }
 
         // Persist learned engine health once per search (single
         // small write; failures inside the loop are already
@@ -2927,49 +2988,12 @@ fn web_answer(status: &str) -> bool {
     )
 }
 
-/// Enforce `site:domain.com` operator: extract the target domain
-/// from the query and remove results whose host doesn't match.
-/// Engines (especially Bing/DDG) don't strictly respect `site:` :
-/// they often inject related results from other domains. This
-/// post-merge filter ensures the agent only sees results from the
-/// requested domain.
-///
-/// Matches `domain.com` and any subdomain `*.domain.com`.
-/// Case-insensitive. Strips `www.` prefix before comparison.
-/// `site:domain.com/path` also requires the URL path to start with
-/// `/path`; a scheme in the value (`site:https://domain.com`) is
-/// ignored.
-/// (#190) site: filters BYOK results too: the same filtering and count
-/// semantics as the local engine sweeps. Redirect rows whose target
-/// host can not match the scanned domain (google goto proxies) drop;
-/// fail closed.
+/// Reapply the same site constraint to merged, cached and provider answers.
 pub(crate) fn site_filter(query: &str, results: &mut Vec<Merged>) {
-    let q = query.to_lowercase();
-    let mut site_domain: Option<String> = None;
-    for token in q.split_whitespace() {
-        if let Some(rest) = token.strip_prefix("site:") {
-            let domain = rest.trim_end_matches('/');
-            if !domain.is_empty() {
-                site_domain = Some(domain.to_string());
-                break;
-            }
-        }
-    }
-    let Some(site) = site_domain else {
+    let Some(site) = query::compile(query).site else {
         return;
     };
-    let (domain, path) = query::site_scope(&site);
-    // Use raw host (not host_of which strips www.) so
-    // `site:www.wikipedia.org` matches only www., while
-    // `site:wikipedia.org` matches all subdomains.
-    results.retain(|r| {
-        let Ok(u) = url::Url::parse(&r.url) else {
-            return false;
-        };
-        let host = u.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
-        (host == domain || host.ends_with(&format!(".{domain}")))
-            && query::site_path_matches(&u, path)
-    });
+    results.retain(|r| url::Url::parse(&r.url).is_ok_and(|url| query::site_matches(&url, &site)));
 }
 
 /// A fresh answer shared only with callers waiting on the same request.
@@ -3010,12 +3034,7 @@ mod tests {
 
     /// The cache/single-flight key `search_inner` uses for a Latin query.
     fn test_cache_key(query: &str, intent: Intent) -> String {
-        format!(
-            "{}|{}|lang={}",
-            norm_query(query),
-            intent.code(),
-            lang_tag(query, None)
-        )
+        local_cache_key(query, intent, None, &crate::config::cfg().search)
     }
 
     // nextest isolates the installed process configuration and native_script cache.
@@ -3372,21 +3391,7 @@ mod tests {
             std::fs::write(&bundle, cert.cert.pem()).unwrap();
             // Nextest gives this owned trust bundle its own process.
             unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls_pki_types::CertificateDer::from(
-                        cert.cert.der().to_vec(),
-                    )],
-                    rustls_pki_types::PrivateKeyDer::Pkcs8(
-                        rustls_pki_types::PrivatePkcs8KeyDer::from(
-                            cert.signing_key.serialize_der(),
-                        ),
-                    ),
-                )
-                .unwrap();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
+            Some(Arc::new(crate::test_tls::acceptor(&cert, &[b"http/1.1"])))
         } else {
             None
         };
@@ -3890,6 +3895,124 @@ mod tests {
         assert!(s.byok_cache_get("shared query", Intent::News, 5).is_none());
     }
 
+    #[test]
+    fn local_cache_keys_isolate_optional_source_configurations() {
+        let query = "Oracle ORA-01552 cause action";
+        let intent = Intent::Web;
+        let mut keys = std::collections::HashSet::new();
+
+        for mask in 0..8 {
+            let cfg = crate::config::SearchSection {
+                exa_mcp: mask & 4 != 0,
+                keenable: mask & 2 != 0,
+                parallel_mcp: mask & 1 != 0,
+                ..Default::default()
+            };
+
+            let key = local_cache_key(query, intent, None, &cfg);
+
+            assert!(keys.insert(key.clone()));
+            assert!(key.ends_with(&format!("sources={mask:03b}")));
+
+            let (normalized, parsed_intent) = parse_cache_key(&key);
+
+            assert_eq!(normalized, norm_query(query));
+            assert_eq!(parsed_intent, intent);
+
+            assert_eq!(key, local_cache_key(query, intent, None, &cfg));
+
+            let explicit = local_cache_key(query, intent, Some(&Lang::en()), &cfg);
+
+            assert!(explicit.ends_with("sources=000"));
+        }
+
+        assert_eq!(keys.len(), 8);
+
+        let legacy = format!("{}|{}|lang=en", norm_query(query), intent.code());
+
+        let (normalized, parsed_intent) = parse_cache_key(&legacy);
+
+        assert_eq!(normalized, norm_query(query));
+        assert_eq!(parsed_intent, intent);
+
+        let byok = byok_cache_key(query, intent, None);
+        let (normalized, parsed_intent) = parse_cache_key(&byok);
+
+        assert_eq!(normalized, norm_query(query));
+        assert_eq!(parsed_intent, intent);
+        assert!(!keys.contains(&byok));
+
+        // Scoped BYOK cache keys isolate across provider configurations and parse cleanly.
+        let scoped_a = byok_cache_key_scoped(query, intent, None, "aaaa1111bbbb2222");
+        let scoped_b = byok_cache_key_scoped(query, intent, None, "cccc3333dddd4444");
+        assert_ne!(scoped_a, scoped_b);
+        assert_eq!(
+            parse_cache_key(&scoped_a),
+            (norm_query(query).as_str(), intent)
+        );
+        assert_eq!(
+            parse_cache_key(&scoped_b),
+            (norm_query(query).as_str(), intent)
+        );
+    }
+
+    // Uses nextest's process-per-test isolation for the cache root.
+    #[test]
+    fn source_aware_cache_survives_reload_and_forget() {
+        let s = test_searcher();
+        let query = "Oracle ORA-01552 cause action";
+        let other = "tokio runtime overview";
+
+        let enabled = crate::config::SearchSection::default();
+        let mut disabled = enabled.clone();
+
+        disabled.exa_mcp = false;
+        disabled.keenable = false;
+        disabled.parallel_mcp = false;
+
+        let on = local_cache_key(query, Intent::Web, None, &enabled);
+        let off = local_cache_key(query, Intent::Web, None, &disabled);
+        let unrelated = local_cache_key(other, Intent::Web, None, &enabled);
+
+        assert_ne!(on, off);
+
+        let mut map = persist::CacheMap::new();
+
+        for key in [&on, &off, &unrelated] {
+            map.insert(
+                key.clone(),
+                (
+                    Instant::now(),
+                    vec![merged("https://example.test/")],
+                    1,
+                    Vec::new(),
+                    quality::Assessment {
+                        confidence: quality::Confidence::High,
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+
+        persist::save_cache_disk(&map);
+
+        let loaded = persist::load_cache_disk();
+
+        assert!(loaded.contains_key(&on));
+        assert!(loaded.contains_key(&off));
+        assert!(loaded.contains_key(&unrelated));
+
+        *s.cache.lock().unwrap() = loaded;
+
+        s.forget(query);
+
+        let cache = s.cache.lock().unwrap();
+
+        assert!(!cache.contains_key(&on));
+        assert!(!cache.contains_key(&off));
+        assert!(cache.contains_key(&unrelated));
+    }
+
     const JAGUAR_REVIEW: &str = "https://cars.example/jaguar-f-type-review";
 
     /// Bench every engine and vertical the queries would fan out to,
@@ -3927,6 +4050,78 @@ mod tests {
                     ..Default::default()
                 },
             ),
+        );
+    }
+
+    // nextest isolates the installed process configuration.
+    #[tokio::test]
+    async fn disabled_search_sources_do_not_reuse_enabled_source_cache() {
+        let mut cfg = crate::config::DonsetchConfig::default();
+
+        cfg.search.exa_mcp = false;
+        cfg.search.keenable = false;
+        cfg.search.parallel_mcp = false;
+
+        crate::config::install(cfg).unwrap();
+
+        let s = test_searcher();
+        let query = "Oracle ORA-01552 cause action";
+
+        bench_every_source(&s, &[query]);
+
+        // Simulate an existing high-confidence entry produced
+        // before the operator disabled the optional sources.
+        let key = format!(
+            "{}|{}|lang={}",
+            norm_query(query),
+            Intent::Web.code(),
+            lang_tag(query, None)
+        );
+
+        let mut result = merged("https://cached.example/oracle-error");
+        result.sources = vec![
+            ("keenable".into(), 0),
+            ("exa-mcp".into(), 0),
+            ("parallel-mcp".into(), 0),
+        ];
+
+        s.cache.lock().unwrap().insert(
+            key,
+            (
+                Instant::now(),
+                vec![result],
+                1,
+                Vec::new(),
+                quality::Assessment {
+                    confidence: quality::Confidence::High,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let legacy = format!(
+            "{}|{}|lang={}",
+            norm_query(query),
+            Intent::Web.code(),
+            lang_tag(query, None)
+        );
+
+        let entry = s.cache.lock().unwrap().get(&legacy).unwrap().clone();
+
+        let enabled = crate::config::SearchSection::default();
+
+        s.cache
+            .lock()
+            .unwrap()
+            .insert(local_cache_key(query, Intent::Web, None, &enabled), entry);
+
+        let outcome = s.search(query, 5, Some(Intent::Web), None).await;
+
+        assert!(
+            matches!(&outcome, Err(e)
+                if e.to_string().contains("all engines failed")),
+            "disabled sources must not leak through the cache: {:?}",
+            outcome.map(|out| (out.cached, out.results))
         );
     }
 
@@ -4587,6 +4782,21 @@ mod tests {
     }
 
     #[test]
+    fn search_fidelity_cache_separates_quoted_code_and_exclusions() {
+        for (a, b) in [
+            (r#"C++ "operator<<""#, r#"C++ "operator>>""#),
+            (r#"rust "spawn_blocking""#, r#"rust "spawn blocking""#),
+            ("rust -spawn_blocking", "rust -spawn-blocking"),
+        ] {
+            assert_ne!(norm_query(a), norm_query(b));
+        }
+        assert_eq!(
+            norm_query(r#"rust "error   code""#),
+            norm_query(r#"rust "ERROR code""#)
+        );
+    }
+
+    #[test]
     fn norm_query_collapses_variants() {
         assert_eq!(
             norm_query("Rust Async: the Runtime, comparison!"),
@@ -4948,6 +5158,21 @@ mod tests {
             from_page: false,
             tier: 0,
         }
+    }
+
+    #[test]
+    fn quoted_site_does_not_override_a_real_filter() {
+        let mut results = vec![
+            merged("https://example.org/docs/topic"),
+            merged("https://example.org/docs-old/topic"),
+            merged("https://docs.rs/crate"),
+        ];
+        site_filter(
+            r#"intitle:"using site:docs.rs" site:example.org/docs/"#,
+            &mut results,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.org/docs/topic");
     }
 
     #[test]

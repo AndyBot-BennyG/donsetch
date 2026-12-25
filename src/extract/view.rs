@@ -211,6 +211,8 @@ struct Doc<'a> {
     /// with one.
     body: usize,
     headings: Vec<Heading>,
+    /// Where a word that is not in `text` is reported missing.
+    place: &'static str,
 }
 
 fn fence_open(line: &str) -> Option<(u8, usize)> {
@@ -247,7 +249,13 @@ fn heading_of(line: &str) -> Option<(u8, &str)> {
     if !(1..=6).contains(&hashes) || !line[hashes..].starts_with(' ') {
         return None;
     }
-    let text = line[hashes..].trim().trim_end_matches('#').trim();
+    let title = line[hashes..].trim();
+    let before_hashes = title.trim_end_matches('#');
+    let text = if before_hashes.is_empty() || before_hashes.ends_with([' ', '\t']) {
+        before_hashes.trim_end()
+    } else {
+        title
+    };
     (!text.is_empty()).then_some((hashes as u8, text))
 }
 
@@ -563,6 +571,7 @@ impl<'a> Doc<'a> {
             text,
             body,
             headings,
+            place: "on the page",
         }
     }
 
@@ -681,6 +690,24 @@ fn frontmatter_end(text: &str) -> usize {
     yaml_frontmatter_end(text, at)
 }
 
+/// The intro followed by each heading and its own text, excluding child
+/// sections. History and the reading views must agree on heading boundaries.
+pub(crate) fn section_bodies(text: &str) -> Vec<(u8, String, &str)> {
+    let doc = Doc::parse(text);
+    let mut parts = Vec::with_capacity(doc.headings.len() + 1);
+    let mut at = 0;
+    let mut level = 0;
+    let mut title = "(intro)".to_string();
+    for h in doc.headings {
+        parts.push((level, title, &text[at..h.start]));
+        level = h.level;
+        title = h.text;
+        at = h.heading_end;
+    }
+    parts.push((level, title, &text[at..]));
+    parts
+}
+
 fn size_label(chars: usize) -> String {
     if chars >= 1000 {
         format!("{:.1}k", chars as f64 / 1000.0)
@@ -790,7 +817,7 @@ struct TableRow {
     row: String,
 }
 
-fn list_item(line: &str) -> Option<usize> {
+pub(crate) fn list_item(line: &str) -> Option<usize> {
     let t = line.trim_start();
     let indent = line.len() - t.len();
     let bullet = t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ");
@@ -1221,7 +1248,7 @@ fn render_focus(
     let absent_note = if absent.is_empty() {
         String::new()
     } else {
-        format!("; not on the page: {}", quoted_list(&absent))
+        format!("; not {}: {}", doc.place, quoted_list(&absent))
     };
     if best <= 0.0 {
         return Focused {
@@ -1583,7 +1610,7 @@ fn near_miss(doc: &Doc, lo: usize, hi: usize, term: &Term) -> String {
     if missing.is_empty() || missing.len() == term.words.len() {
         String::new()
     } else {
-        format!("; not on the page: {}", quoted_list(&missing))
+        format!("; not {}: {}", doc.place, quoted_list(&missing))
     }
 }
 
@@ -1609,19 +1636,25 @@ pub struct Rendered {
 /// of the document was not read (a partial listing, a size cap), which
 /// turns a probe's missing term into `unverified` rather than absent.
 pub fn render(markdown: &str, view: &View, incomplete: Option<&str>) -> Rendered {
-    render_with_lang(markdown, view, incomplete, None)
+    render_with_lang(markdown, view, incomplete, None, false)
 }
 
 /// Like [`render`], supplying the extracted document's language code so
 /// `focus` mode runs language-aware stemming and stopword filtering instead
-/// of falling back to `"unknown"`.
+/// of falling back to `"unknown"`. With `replayed`, `markdown` is the data of a
+/// replayed API request: a term missing from it is `unverified`, and missing
+/// words are reported as not in that data instead of not on the page.
 pub fn render_with_lang(
     markdown: &str,
     view: &View,
     incomplete: Option<&str>,
     doc_lang: Option<&str>,
+    replayed: bool,
 ) -> Rendered {
-    let doc = Doc::parse(markdown);
+    let mut doc = Doc::parse(markdown);
+    if replayed {
+        doc.place = "in the replayed data";
+    }
     let page = |text: &str, status: &'static str, state: Value| {
         let (slice, next, past_end) = window(text, view);
         Rendered {
@@ -1667,7 +1700,10 @@ pub fn render_with_lang(
     };
 
     if !view.must_contain.is_empty() {
-        let probed = render_probe(&doc, lo, hi, &view.must_contain, scope, incomplete);
+        let unread = replayed
+            .then_some("the page was not loaded, a saved API request was replayed instead")
+            .or(incomplete);
+        let probed = render_probe(&doc, lo, hi, &view.must_contain, scope, unread);
         return Rendered {
             text: probed.text,
             next_offset: None,
@@ -2896,5 +2932,19 @@ Body text.
         assert_eq!(doc.body, 0);
         let names: Vec<&str> = doc.headings.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(names, ["Intro Heading"]);
+    }
+
+    #[test]
+    fn fidelity_headings_keep_trailing_hashes_that_are_part_of_a_word() {
+        assert!(heading_of("## ###").is_none());
+        assert_eq!(heading_of("## #include"), Some((2, "#include")));
+        let doc = Doc::parse("## C#\nText\n## F# ###\nText\n## C ###\nText");
+        assert_eq!(
+            doc.headings
+                .iter()
+                .map(|h| h.text.as_str())
+                .collect::<Vec<_>>(),
+            ["C#", "F#", "C"]
+        );
     }
 }

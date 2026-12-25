@@ -34,12 +34,15 @@ ARG INSTALL_CHROME=false
 # (__isoc23_strtoll/strtoull), so they will not link against an older
 # glibc — and a binary built against a newer glibc will not run on one.
 # rust:slim and debian:trixie-slim track Debian trixie together.
-FROM rust:slim AS builder
+FROM rust:slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS builder
 
 # Install build dependencies for boring-sys (BoringSSL) and PDFium.
 # Go is required by BoringSSL's build system; NASM builds the x86_64
 # crypto assembly; libclang drives bindgen. No system linker is needed:
 # build.rs links PDFium with the Rust toolchain's own rust-lld.
+RUN sed -i 's|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/20261219T000000Z|;s|http://deb.debian.org/debian$|http://snapshot.debian.org/archive/debian/20261219T000000Z|' /etc/apt/sources.list.d/debian.sources \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/90snapshot
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake \
         g++ \
@@ -60,7 +63,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # classic builds) selects the tarball so arm64 builds work too.
 ARG TARGETARCH
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && curl -fsSL "https://go.dev/dl/go1.23.4.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+    && curl -fsSL "https://go.dev/dl/go1.27.5.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+    && case "$arch" in \
+         amd64) hash=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+         arm64) hash=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
+         *) exit 1 ;; esac \
+    && echo "$hash  /tmp/go.tar.gz" | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz
 
@@ -72,8 +80,11 @@ WORKDIR /build
 # and emits the linux_like cfg)
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
 COPY build.rs ./
+# v5 library module src/search/bench.rs requires bench/live.rs (#[path = "../../bench/live.rs"])
+COPY bench/live.rs bench/live.rs
 COPY src/ ./src/
 COPY crates/ ./crates/
+COPY hermes-plugin/ ./hermes-plugin/
 COPY tests/ ./tests/
 
 # Pre-fetch PDFium before cargo build. build.rs vendors the library
@@ -123,18 +134,18 @@ RUN mkdir -p /stage-onnx \
            cp vendor/onnx/libonnxruntime.so /stage-onnx/; \
        fi
 
-# Stage the native Bladebro companion binary (v4.8.4) for tier-2 rendering,
+# Stage the native Bladebro companion binary (v4.9.1) for tier-2 rendering,
 # matching the release tarballs (SHA-256 verified against upstream pins).
 ARG TARGETARCH
 RUN set -eu; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     asset="bladebro-linux-x64"; \
-    hash="87439d4632f18d21af8fe021d2dc069572e1688cef4da874a1ee8ef97f6c4362"; \
+    hash="f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a"; \
     if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then \
         asset="bladebro-linux-arm64"; \
-        hash="0a5e3a4753a62ddfa161f3f00568b75249b058a4a9d4e0008cfc43c0bfe75ba5"; \
+        hash="ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f"; \
     fi; \
-    url="https://github.com/dondai44423/bladebro/releases/download/v4.8.4/${asset}"; \
+    url="https://github.com/dondai44423/bladebro/releases/download/v4.9.1/${asset}"; \
     curl -fSL --proto '=https' --proto-redir '=https' \
          --retry 8 --retry-all-errors --retry-delay 3 \
          --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
@@ -145,7 +156,11 @@ RUN set -eu; \
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 # Minimal Debian image for runtime — trixie, matching the builder stage's
 # glibc generation (see the glibc note on the builder stage above)
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+# Use the same signed Debian package snapshot for each architecture.
+RUN sed -i 's|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/20261219T000000Z|;s|http://deb.debian.org/debian$|http://snapshot.debian.org/archive/debian/20261219T000000Z|' /etc/apt/sources.list.d/debian.sources \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/90snapshot
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

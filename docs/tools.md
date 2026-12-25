@@ -6,6 +6,10 @@ Run `donsetch tools` for live MCP JSON schemas or `donsetch <command> --help` fo
 
 ## Fetch
 
+Use a public URL without a username or password. Since 3.2.4, fetch rejects credentials in the URL before it contacts the site. HTTP Basic Auth is unsupported, including with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
+
+The old `tier` argument is rejected. Omit it for automatic browser fallback. Use `mode` on crawl only. If a full page is cut off, `next_action` shows how to continue at `next_offset` or request a smaller view. For links, pass `links="handles"` and reuse the returned handles in the same MCP session.
+
 ```bash
 donsetch fetch https://example.com
 donsetch fetch https://docs.python.org/3/library/asyncio-task.html --focus "cancel a task"
@@ -15,6 +19,8 @@ donsetch fetch https://example.com/pricing --must-contain "free tier" --must-con
 ```
 
 Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, plain text, and site adapters (Reddit, GitHub, Stack Exchange, YouTube, Wikipedia, docs, package registries — marked `via=adapter:…`).
+
+The text searched by `must_contain` and `focus` includes visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm what a page says, even with `tier2="force"`. Check `content_ok` before treating a missing phrase as evidence.
 
 | MCP argument | CLI flag | Behavior |
 |---|---|---|
@@ -26,21 +32,56 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 | `max_chars` | `--max-chars` | Output cap: default 16,000 single URL / 48,000 batch total |
 | `offset` | `--offset` | Resume from returned `next_offset` (character offset in rendered Markdown; keep the same view) |
 | `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs; `handles` emits session-local `L-` handles; default keeps anchor text only |
-| `since_last` | `--since-last` | Diff against the previous stored read (standalone view; returns full page on first read) |
+| `since_last` | `--since-last` | Compare heading names, levels, order and section text against the last read. Without a full saved baseline, a changed page comes back in place of a diff. |
 | `image_text` | `--image-text` | OCR up to 4 content images (`ocr` build required) |
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
 | `tier2` | `--tier2` | Per-call browser render control: `auto` (default, escalate only on wall/shell), `force` (render directly in the owned browser), or `off` (stay strictly local HTTP/V8) |
-| `lang` | `--lang` | Explicit BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and Tier-2 browser locale emulation (overrides `[persona] locale` for this call) |
+| `replay_contract` | `--replay-contract` | Saved API request that may be replayed instead of loading the page: `auto` (default), or `off` (load the page; use when a result with `transport: "replay"` looks wrong or incomplete). See "Replayed answers" below |
+| `lang` | `--lang` | BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and browser emulation. Overrides `[persona] locale` for this call. A change of locale restarts the lane. Rendered snapshots are separate for each locale. |
 | `deadline_ms` | `--deadline-ms` | Hard call budget: 500–600,000 ms (per URL in batches) |
 
 - **Robots policy:** `web_fetch` is direct single-URL retrieval and does not fetch or enforce `robots.txt` (unlike `web_crawl`, which enforces `robots.txt` by default via `respect_robots: true`); configure `[rules.url]` for operator-level URL allow/deny policy.
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
-- **PDFs:** detected by `Content-Type` or `%PDF` magic bytes; fuses PDFium glyphs + pixels for layout, tables, and AcroForms, running PP-OCR on scanned/corrupt regions with explicit uncertainty markers. OCR ONNX sessions bound intra-op threads (`[fetch] ocr_threads`, default auto capped at 4) and unload after idle (`[fetch] ocr_idle_secs`, default 120 s) so long-lived MCP daemons return to baseline memory and threads.
+- **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
+- **Words split across PDF lines** can rejoin in paragraphs and wrapped list items. For example, `defer-` followed by `ence` becomes `deference` if the document also prints the whole word and has no competing hyphenated spelling. The reader checks that the pieces are adjacent in the PDF text stream. Ambiguous pairs such as `re-sign` and `resign` can still be misread when only one spelling appears elsewhere.
+- **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
+- **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
+- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
+- **Change reports** use complete saved text up to 64 KiB per page. Larger pages keep a fingerprint for detecting unchanged reads.
+- **Partial PDFs** report the readable page count in `items_found` and document total in `items_total`. Pages past the cap, pages that failed to load and scans without recovered text all make a missing phrase `unverified`.
+- **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
 - **Direct raster images:** PNG, JPEG, WebP, and GIF URLs up to 8 MiB (verified by magic bytes) return a native MCP `image` content block plus dimensions (`read_status: "image"`); on the CLI, pass `--out photo.png` to write the image bytes directly to disk. Text views (`focus`, `toc`, `section`, `must_contain`) still fail honestly on raw images.
-- **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` says who answered (`local`, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that re-checks its shape on every use); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; native Bladebro ships bundled with DonSeTch releases and auto-installs with SHA-256 verification when missing (or on demand via `donsetch browser install`).
+- **Replayed answers:** when the content of an app page is returned by an API request, that request is saved (a *replay contract*), and later reads of the URL replay it without running the page, and usually without requesting its HTML. The reply then has `transport: "replay"` and `replay_contract: "used"`, starts with a note that the page was not loaded (left out when `offset` is above 0), and omits `content_complete`; the CLI status line contains `fetch: replay`.
+  - For a list, its heading is the title of the page the request was saved from, or the host name if the request was saved by an earlier version or is shared by several URLs. A single record takes its title from the JSON, an HTML fragment from its own `h1` or `h2`, or else from the host name.
+  - A `must_contain` term that is not in the replayed data gives the verdict `unverified`, never `no_match`, because the page was not loaded. `focus` and `must_contain` list missing words as "not in the replayed data".
+  - If the replayed data is refused as content, the failure carries the same two fields, and its `next_action` names `replay_contract="off"`. If the read was redirected to a sign-in address, `next_action` is the one for a login wall. If tier 2 then rendered the page and found a wall on it, the failure describes that wall and has neither field.
+  - `since_last` and `changed` in `web_fetch` compare a replay only with earlier replays of the URL, and a loaded page only with earlier loads of it. A page recorded by `web_crawl` counts as a loaded page even if the crawl replayed a saved request. `web_crawl` does not mark replayed pages; their heading is the page's title or the host name, as above.
+- **`replay_contract: "off"`:** the page is loaded by the local engine or tier 2, or taken from a local cache. If it was read as content, every request saved for the URL (and for the URL it redirected to) is removed, except one saved by this read. Whether a saved request was good is not checked: a good one is removed too, including one shared by several URLs (`/tool/*`), and later reads load those pages until a read saves the request again. `replay_contract` in the reply is the outcome:
+  - `saved`: this read saved a request for the URL, also when it is the same one again;
+  - `dropped`: the saved request was removed, and this read saved none;
+  - `kept`: the page was not read (an error, a wall, an empty shell), so the saved request stays;
+  - `none`: no request was saved for the URL before or after.
+
+  A reply to a call that reached `deadline_ms` or was cancelled has no outcome, and nothing is removed.
+
+  **Limits:**
+  - While the request for the page's own content still fails, the same read can save the request for a menu again. Repeat `off` when the page shows its content again.
+  - If tier 2 renders the page on an MCP server, a request can also be saved after the reply is returned.
+  - Saved requests of one host are stored together. Any other read of the host that runs at the same time, in the same batch or not, can restore a request that `off` removed, or remove one that it saved. Send these reads one after another.
+  - A running MCP server can write back a request that a separate CLI call removed. Call `web_fetch` with `off` on that server instead.
+  - A request that another call or process saves for the URL during the read is reported as `saved` too.
+
+  To clear saved requests without loading a page, use `donsetch browser reset <host> --contracts` or `donsetch settings browser`.
+- **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` is how the content was obtained (`local`, `replay` for a saved API request sent without loading the page, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that, on every use, re-checks its shape and that it is not a menu with the page itself among its entries); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; releases bundle Bladebro. For source installs, see [browser setup](setup.md#browser-for-screenshots).
 
 ## Search
+
+Use `site:example.org/docs/` to search the section root and its descendants. It excludes `/docs-old`. A bare domain includes subdomains. An explicit `www.` stays in the host filter. Place operators outside quotes. In `"using site:docs.rs" site:example.org`, only `example.org` restricts the search.
+
+Quoted identifiers retain punctuation, so `"operator<<"` and `"operator>>"` are distinct searches. Exclusions match whole words. Results keep the publisher’s encoded query fields when removing search redirects.
+
+Search accepts neither `tier` nor `tier2`. Send related queries together with `query_variants` and pass the selected search handles to `web_fetch` in the same MCP session. In shell scripts use URLs and `--json` so a line limit such as `head` cannot cut off the result or its metadata.
 
 ```bash
 donsetch search "rust async cancellation" --intent code --max-results 5
@@ -62,7 +103,7 @@ donsetch search "中華人民共和国 人口" --lang ja
 
 Supports `site:`, `filetype:`, `intitle:`, `"…"`, `-term`, exact identifiers, and versions. Script never implies language: without `lang`, Latin queries default to English (`en`, no country) and non-Latin queries send no language/country.
 
-- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence merged sets are cached).
+- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence local results are cached as a set). Local search counts the age of reused source results toward the time limit for the combined answer. For news, that limit is two minutes.
 - **Diagnostics:** `donsetch search --sources`, `donsetch search doctor`, `donsetch search --explain "query" [--lang TAG]`.
 - **Parallel MCP (keyless, enabled by default):** searches without an explicit `lang` include Parallel's anonymous MCP endpoint (`https://mcp.parallel.ai/mcp`) alongside the other keyless search engines using a reusable per-route session, DonSeTch's versioned `User-Agent`, and automatic ledger backoff on rate limits. Set `[search] parallel_mcp = false` (`DONSETCH_SEARCH__PARALLEL_MCP=false`) or deny `mcp.parallel.ai` in `[rules.url]` to disable it.
 - **Keenable (keyless, enabled by default):** searches without an explicit `lang` include Keenable's public search endpoint (`https://api.keenable.ai/v1/search/public`) alongside the other keyless search engines with a single stateless POST, no key or cookies, `X-Keenable-Title: DonSeTch`, proactive low-quota cooling, and automatic ledger backoff on rate limits (keyless tier: 1,000 requests/hour per IP). Set `[search] keenable = false` (`DONSETCH_SEARCH__KEENABLE=false`) or deny `api.keenable.ai` in `[rules.url]` to disable it.
@@ -121,13 +162,15 @@ donsetch crawl forget docs.python.org
 
 | Mode / CLI verb | Work |
 |---|---|
-| `full` (default) / `run` | Plan over the site model, execute one page at a time per host, persist job `<id>`, and return the evidence digest + `pN` handles |
+| `full` (default) / `run` | Plan over the site model, start serially and allow bounded parallel reads on healthy hosts without a crawl delay, persist job `<id>`, and return the evidence digest + `pN` handles |
 | `map` | Build/read the site model (`llms.txt`, sitemaps, feeds, seed/hub links): site kind, sections, families, URL counts, freshness — zero content-page fetches |
 | `plan` / `explain` | Preview planned pages (topics → breadth → family members + reserves) with per-row reasons and cost; `explain` (`explain=true`) adds the scored candidate table |
 | `get` | Read stored page `pN` from a job (`--job <id>`, defaults to newest) with zero network I/O; supports `--section` and `--offset` |
 | `diff` / `--since-last` | Compare against the host dossier (`--refresh` forces live revalidation), fetch only new/changed pages, and list removed URLs |
-| `resume` | Continue unfinished job `<id>` (`crawl resume <id>` or MCP `resume="<id>"`); completed/walled jobs return idempotently with zero network requests |
+| `resume` | Continue unfinished work with `crawl resume <id>` or MCP `mode="run"` and `resume="<id>"`. Completed and walled jobs return saved results without network requests. |
 | `sites` / `forget` | List cached host dossiers or delete one host's dossier (`fetch` cache untouched) |
+
+Pages with the same introduction keep distinct `pN` handles when the rest differs. A redirect keeps the original plan’s topic and the final URL. The same handle identifies the saved page and its dataset row.
 
 MCP `focus` (CLI `--topic`) scores URLs and site link/title labels lexically (no embeddings or query rewriting). Every named term in `focus` is planned before breadth; receipts report `n/m topics answered` and name missing terms, falling back to breadth when nothing matches.
 
@@ -136,13 +179,13 @@ MCP `focus` (CLI `--topic`) scores URLs and site link/title labels lexically (no
 | `max_pages` | 10 / 1–200 | Pages planned (`plan`) and fetched (`full`/`run`) |
 | `map_limit` | 120 / 1–50,000 | Flat URL list cap in `map` (model still summarizes full inventory up to 100k URLs / 32 sitemaps) |
 | `max_depth` | 2 (`0` = seed only) | Discovery depth |
-| `max_total_chars` (`--max-chars`) | 60,000 / 1–500,000 | Total page Markdown envelope |
+| `max_total_chars` (`--max-chars`) | 60,000 / 1–500,000 | Total Markdown across saved pages. Increase this limit on resume to read pending URLs. Use fetch to read beyond a page already cut short. |
 | `per_page_max` | 8,000 / 1–40,000 | Per-page Markdown cap (`next_offset` marks truncated pages) |
 | `deadline_s` (`--deadline`) | 120 / 1–600 s | Wall-clock budget |
 | `include_paths` / `exclude_paths` | Auto-scoped to seed section | Path globs (`--include` / `--exclude`) |
 | `dataset` (`--dataset`) | `false` | Emit JSONL rows under schema `donsetch.crawl.page` v3 (`handle`, `headings`, `card`, full `markdown`) |
 
-- **Politeness, egress, tier 2 & storage:** honors `robots.txt` by default, shares cross-process host pacing, and starts on direct IP before spreading across [proxy pool lanes](proxies.md). On a direct lane, a classified bot wall (`challenge`/`blocked`, never `auth`/`paywall`) gets at most one capped tier-2 Bladebro escalation per host to render and harvest proven state for tier-1 follow-ups; if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately (`walled` with class/vendor/status) — never rendering page by page. Jobs keep 50 entries / 7 days; dossiers keep 256 hosts / 20k inventory URLs / 4,096 LRU page memories.
+- **Politeness, egress, tier 2 & storage:** honors `robots.txt` by default, shares cross-process host pacing, and starts on direct IP before spreading across [proxy pool lanes](proxies.md). On a direct lane, a classified bot wall (`challenge`/`blocked`, never `auth`/`paywall`) gets at most one capped tier-2 Bladebro escalation per host to render and harvest proven state for tier-1 follow-ups; if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately (`walled` with class/vendor/status) — never rendering page by page. Cleanup keeps the newest 50 jobs for up to 7 days, independently of the legacy `fetch.resume_ttl_secs` setting. Dossiers keep 256 hosts / 20k inventory URLs / 4,096 LRU page memories.
 - **Stop reasons:** `map` finishes with `InventoryComplete`, `InventoryLimit`, `FrontierEmpty`, or `Deadline`; `plan` reports `covered`, `budget` (`MaxPages`), or `empty`; `run`/`full` reports `covered`, `budget`, `empty`, `deadline`, `walled`, `cancelled`, or `throttled`.
 
 ## Screenshot
@@ -152,7 +195,7 @@ donsetch screenshot https://example.com --out page.png
 donsetch screenshot https://example.com --full-page --wait-ms 1500
 ```
 
-Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots) with an isolated throwaway profile — or attaches an isolated incognito target on an external CDP browser via `browser.cdp_url` (`DONSETCH_BROWSER__CDP_URL`) on hosts without local Chrome (default settle `600 ms`, `wait_ms` up to `5,000 ms`, default deadline `60 s`), checking document requests against SSRF and local rules. MCP returns the inline PNG block plus server-local path.
+Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots) with an isolated throwaway profile — or attaches an isolated incognito target on an external CDP browser via `browser.cdp_url` (`DONSETCH_BROWSER__CDP_URL`) sharing DonSeTch’s loopback network (default settle `600 ms`, `wait_ms` up to `5,000 ms`, default deadline `60 s`), checking document requests against SSRF and local rules. MCP returns the inline PNG block plus server-local path.
 
 ## Result contract
 
@@ -160,7 +203,8 @@ Default MCP responses lead with `[meta] {JSON}` followed by Markdown (`--json` p
 
 | Field | Meaning |
 |---|---|
-| `ok`, `content_ok`, `content_complete` | Verify before treating text as complete target content |
+| `ok`, `content_ok`, `content_complete` | Verify before treating text as complete target content; a successful replay has no `content_complete` |
+| `transport`, `replay_contract` | `replay` / `used` when a saved API request was replayed instead of loading the page. After `replay_contract: "off"`, `replay_contract` is `saved`, `dropped`, `kept` or `none`, also on a failed read (there the CLI shows it only with `--json`), but not when the call reached its deadline or was cancelled |
 | `read_status` | `content`, `partial`, `probe`, `focus`, `section`, `outline`, `unchanged`, `thin`, or failure status |
 | `next_offset`, `next_page`, `job` / `resume` | Continuation handles |
 | `code`, `errorKind`, `next_action` | Stable error code (`wall.auth`, `wall.challenge`, `policy.denied.<reason>`, `guard.ssrf`, `deadline.hit`, `network.dns`), retry class (`permanent`, `transient`, `walled`), and recommended next step |

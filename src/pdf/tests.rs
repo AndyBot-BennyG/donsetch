@@ -17,10 +17,11 @@ fn read(name: &str) -> Option<Vec<u8>> {
     let p = corpus(name);
     match std::fs::read(&p) {
         Ok(b) => Some(b),
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             crate::diag!("SKIP: {} missing (scripts/download-corpus.sh)", p.display());
             None
         }
+        Err(e) => panic!("could not read {}: {e}", p.display()),
     }
 }
 
@@ -246,6 +247,7 @@ fn furniture_page(index: usize) -> crate::pdf::layout::PageLines {
         font: 0,
         glyphs: text.chars().count(),
         order,
+        hyphen: None,
         page: index,
     };
     crate::pdf::layout::PageLines {
@@ -612,42 +614,23 @@ fn swin_structure() {
 /// A minimal, well-formed PDF with `n` empty Letter pages and a
 /// correct xref table.
 fn empty_pages_pdf(n: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut offsets = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
-    let obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &str| {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", offsets.len(), body).as_bytes());
-    };
-    obj(&mut out, &mut offsets, "<< /Type /Catalog /Pages 2 0 R >>");
-    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", i + 3)).collect();
-    obj(
-        &mut out,
-        &mut offsets,
-        &format!("<< /Type /Pages /Count {n} /Kids [ {} ] >>", kids.join(" ")),
-    );
-    for _ in 0..n {
-        obj(
-            &mut out,
-            &mut offsets,
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
-        );
+    use std::fmt::Write;
+    let mut pages = format!("<< /Type /Pages /Count {n} /Kids [");
+    for i in 3..n + 3 {
+        write!(pages, " {i} 0 R").unwrap();
     }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    pages.push_str(" ] >>");
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>";
+    let header = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+        pages.as_bytes(),
+    ];
+    fixture_pdf(
+        header
+            .into_iter()
+            .chain(std::iter::repeat_n(page.as_slice(), n)),
+        None,
+    )
 }
 
 // The size gate admits a document of hundreds of thousands of
@@ -660,6 +643,8 @@ fn pages_past_the_cap_are_reported_not_read() {
     let bytes = empty_pages_pdf(8);
     let doc = crate::pdf::parse_with(&bytes, 5).expect("parse");
     assert_eq!(doc.page_count, 8, "the true page count is reported");
+    assert_eq!(doc.pages_meta.len(), 5);
+
     assert!(
         doc.notes
             .iter()
@@ -670,39 +655,99 @@ fn pages_past_the_cap_are_reported_not_read() {
     // Under the cap nothing changes and nothing is noted.
     let small = crate::pdf::parse_with(&empty_pages_pdf(3), 5).expect("parse");
     assert_eq!(small.page_count, 3);
+    assert_eq!(small.pages_meta.len(), 3);
+
     assert!(!small.notes.iter().any(|x| x.contains("page cap")));
     // The production cap is what `parse` uses.
     assert_eq!(crate::pdf::engine::MAX_PAGES, 500);
+}
+
+#[test]
+fn pdf_page_cap_propagates_partial_content() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    use crate::extract::{self, ExtractOptions};
+
+    // nextest isolates each test in its own process.
+    // Use a small cap to keep this regression inexpensive.
+    unsafe {
+        std::env::set_var("DONSETCH_FETCH__PDF_MAX_PAGES", "5");
+    }
+    let cap = crate::config::cfg().fetch.pdf_max_pages;
+    assert_eq!(cap, 5);
+
+    let bytes = empty_pages_pdf(cap + 1);
+
+    let extracted = extract::extract(
+        &bytes,
+        "application/pdf",
+        "https://example.com/capped.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract capped PDF");
+
+    let partial = extracted
+        .partial
+        .as_ref()
+        .expect("PDF page cap must mark source content partial");
+
+    assert_eq!(partial.reason, "PDF page limit");
+    assert_eq!(partial.items_found, cap);
+    assert_eq!(partial.items_total, Some(cap + 1));
+
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("NONEXISTENTREGRESSIONTERM").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+
+    let result = view::render(&extracted.markdown, &probe, Some(partial.reason.as_ref()));
+
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+
+    let complete = extract::extract(
+        &empty_pages_pdf(3),
+        "application/pdf",
+        "https://example.com/complete.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract uncapped PDF");
+
+    assert!(complete.partial.is_none());
 }
 
 // ---------- OCR pass: what it renders, and how much at once ----------
 
 /// Serialize `objects` (bodies of objects 1..=n; object 1 is the
 /// catalog) into a PDF with a correct xref table.
-fn pdf_of_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+fn fixture_pdf<'a>(objects: impl Iterator<Item = &'a [u8]>, info: Option<&'a [u8]>) -> Vec<u8> {
+    use std::io::Write;
     let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in objects.iter().enumerate() {
+    let mut offsets = Vec::with_capacity(objects.size_hint().0 + usize::from(info.is_some()));
+    for body in objects.chain(info) {
         offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        writeln!(out, "{} 0 obj", offsets.len()).unwrap();
         out.extend_from_slice(body);
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    let size = offsets.len() + 1;
+    writeln!(out, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for o in offsets {
+        writeln!(out, "{o:010} 00000 n ").unwrap();
     }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
+    write!(out, "trailer\n<< /Size {size} /Root 1 0 R").unwrap();
+    if info.is_some() {
+        write!(out, " /Info {} 0 R", size - 1).unwrap();
+    }
+    writeln!(out, " >>\nstartxref\n{xref}\n%%EOF").unwrap();
     out
+}
+
+fn pdf_of_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+    fixture_pdf(objects.iter().map(Vec::as_slice), None)
 }
 
 fn stream_object(dict_entries: &str, data: &[u8]) -> Vec<u8> {
@@ -950,35 +995,10 @@ fn extract_integration_magic_sniff() {
 /// A well-formed PDF from object bodies (object 1 is the catalog), with
 /// an optional /Info dictionary and a correct xref table.
 fn pdf_from_objects(objects: &[String], info: Option<String>) -> Vec<u8> {
-    let has_info = info.is_some();
-    let mut bodies: Vec<String> = objects.to_vec();
-    bodies.extend(info);
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in bodies.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    let info_ref = if has_info {
-        format!(" /Info {} 0 R", offsets.len())
-    } else {
-        String::new()
-    };
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R{info_ref} >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    fixture_pdf(
+        objects.iter().map(String::as_bytes),
+        info.as_deref().map(str::as_bytes),
+    )
 }
 
 /// One Letter page whose only content is an image of bars: no text
@@ -1028,6 +1048,52 @@ fn extract_pdf(bytes: &[u8]) -> crate::extract::Extracted {
 }
 
 const SCANNED_NOTE: &str = "*[pdf: scanned/image-only PDF (1 pages): no text layer could be recovered; the pages could not be extracted]*";
+
+#[test]
+fn pdf_ocr_limit_counts_recovered_pages_only() {
+    // nextest isolates the configuration. Use a deterministic recognizer.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR_MAX_PAGES", "1") };
+    let _guard = OcrSeamGuard;
+    crate::pdf::ocr::test_ocr::fake(|_| {
+        vec![crate::pdf::ocr::OcrLine {
+            x0: 72.0,
+            y0: 300.0,
+            x1: 380.0,
+            y1: 328.0,
+            text: "Recovered invoice text".into(),
+            confidence: 0.9,
+        }]
+    });
+    let out = extract_pdf(&pua_text_pages_pdf(2));
+    let partial = out.partial.expect("OCR skipped the second page");
+    assert_eq!((partial.items_found, partial.items_total), (1, Some(2)));
+    assert!(out.markdown.contains("Recovered invoice text"));
+}
+
+#[test]
+fn pdf_unread_scan_cannot_prove_a_phrase_is_absent() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    // nextest runs each test with its own process-wide configuration.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR", "false") };
+    let out = extract_pdf(&scan_pdf(None));
+    let partial = out.partial.expect("an unread scan is partial");
+    assert_eq!((partial.items_found, partial.items_total), (0, Some(1)));
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("invoice").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+    let result = view::render(&out.markdown, &probe, Some(&partial.reason));
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+    assert!(
+        extract_pdf(include_bytes!("../../tests/fixtures/worker.pdf"))
+            .partial
+            .is_none()
+    );
+}
 
 // A document that yields no blocks and has no /Title gets the empty
 // marker; the engine notes that say why stay above it.
@@ -1242,27 +1308,7 @@ fn spacing_preserves_digits_and_real_word_gaps() {
 /// Serialize `objects` (bodies of objects 1..=n) into a PDF with a
 /// correct xref table. Object 1 is the catalog.
 fn audit_pdf(objects: &[String]) -> Vec<u8> {
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    pdf_from_objects(objects, None)
 }
 
 fn audit_stream(content: &str) -> String {
@@ -1630,4 +1676,311 @@ fn sparse_row_keeps_letterspaced_and_kerned_words_whole() {
             line.text
         );
     }
+}
+
+/// The markdown of a one-page PDF with one line of 12 pt Helvetica per
+/// `(x, text)`, 16 pt apart.
+fn markdown_of_lines(lines: &[(i32, &str)]) -> String {
+    let mut ops = Vec::new();
+    for (i, (x, text)) in lines.iter().enumerate() {
+        let y = 700 - 16 * i as i32;
+        let text = text.replace('(', "\\(").replace(')', "\\)");
+        ops.push(format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET"));
+    }
+    extract_pdf(&audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        audit_stream(&ops.join("\n")),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ]))
+    .markdown
+}
+
+/// Modelled on article 1 of the Spanish constitution (BOE-A-1978-31229): a
+/// paragraph whose wrapped line is not indented ends the list, and the next
+/// one is still paragraph 2.
+#[test]
+fn list_items_keep_the_markers_the_document_prints() {
+    let md = markdown_of_lines(&[
+        (90, "1. Spain is established as a democratic"),
+        (72, "State, subject to the rule of law."),
+        (90, "2. Sovereignty belongs to the people."),
+        (90, "3. The form of the State is a monarchy."),
+        (90, "7) An item after a gap in the sequence."),
+        (90, "(b) A lettered item that wraps onto an"),
+        (110, "indented line."),
+        (90, "(iv) A roman item."),
+    ]);
+    for want in [
+        "\n2. Sovereignty belongs to the people.\n",
+        "\n3. The form of the State is a monarchy.\n",
+        "\n7) An item after a gap in the sequence.\n",
+        "\n- (b) A lettered item that wraps onto an indented line.\n",
+        "\n- (iv) A roman item.\n",
+    ] {
+        assert!(md.contains(want), "{want:?} not found in {md:?}");
+    }
+}
+
+/// A bullet still becomes "- ", also before a number, and prose that only
+/// contains or resembles a marker stays prose.
+#[test]
+fn bullets_and_prose_gain_no_marker() {
+    let md = markdown_of_lines(&[
+        (72, "The figures of section 2. were revised in"),
+        (72, "2014. The committee (a) read them all."),
+        (90, "- 2024 was the first bullet"),
+        (90, "* Second bullet"),
+    ]);
+    for want in [
+        "revised in 2014. The committee (a) read them all.\n",
+        "\n- 2024 was the first bullet\n- Second bullet\n",
+    ] {
+        assert!(md.contains(want), "{want:?} not found in {md:?}");
+    }
+}
+
+/// All widgets in a radio group share the same field value. Only one of
+/// their appearance states is selected.
+#[test]
+fn radio_group_marks_only_the_selected_option() {
+    let bytes = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /FT /Btn /Ff 32768 /T (Delivery) /V /Express /Kids [5 0 R 6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [72 600 84 612] /Parent 4 0 R /AS /Off /AP << /N << /Off 7 0 R /Standard 7 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [72 560 84 572] /Parent 4 0 R /AS /Express /AP << /N << /Off 7 0 R /Express 7 0 R >> >> >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 12 12] /Length 0 >>\nstream\n\nendstream".into(),
+    ]);
+    let md = extract_pdf(&bytes).markdown;
+    assert!(md.contains("- [x] Express (Delivery)"), "{md:?}");
+    assert!(md.contains("- [ ] Standard (Delivery)"), "{md:?}");
+    assert_eq!(md.matches("[x]").count(), 1);
+    assert!(!md.contains("no extractable text"), "{md:?}");
+}
+
+#[test]
+fn ocr_without_usable_glyphs_stays_partial() {
+    let _guard = OcrSeamGuard;
+    let mut heights = [1.0, 18.0].into_iter();
+    crate::pdf::ocr::test_ocr::fake(move |_| {
+        vec![crate::pdf::ocr::OcrLine {
+            x0: 72.0,
+            y0: 300.0,
+            x1: 380.0,
+            y1: 300.0 + heights.next().unwrap(),
+            text: "Invoice amount due".into(),
+            confidence: 0.9,
+        }]
+    });
+    let parsed = crate::pdf::parse(&pua_text_pages_pdf(2)).unwrap();
+    assert_eq!(parsed.unread_pages, 1);
+    assert!(!parsed.pages_meta[0].ocr);
+    assert!(parsed.pages_meta[1].ocr);
+    assert!(all_block_text(&parsed.blocks).contains("Invoice amount due"));
+}
+
+/// Exercise the same semantic pass on synthetic lines and page boundaries.
+fn classified_pages(pages: &[crate::pdf::layout::PageLines]) -> Vec<crate::extract::blocks::Block> {
+    use crate::pdf::blocks;
+    let lines: Vec<_> = pages.iter().map(|p| p.lines.clone()).collect();
+    let ctx = blocks::font_ctx(&lines.iter().flatten().collect::<Vec<_>>());
+    blocks::classify(pages, &lines, &ctx)
+}
+
+#[test]
+fn paragraph_continuation_respects_the_actual_page_boundary() {
+    let pages = [
+        band_page(0, &[("Independent label", 100.0), ("First half of", 330.0)]),
+        band_page(1, &[("the paragraph.", 100.0), ("Other half of", 330.0)]),
+        // Page 2 could not load.
+        band_page(3, &[("a different sentence.", 100.0)]),
+    ];
+    let paras: Vec<_> = classified_pages(&pages)
+        .iter()
+        .map(|b| b.body_text())
+        .collect();
+    assert_eq!(
+        paras,
+        [
+            "Independent label",
+            "First half of the paragraph.",
+            "Other half of",
+            "a different sentence."
+        ]
+    );
+}
+
+#[test]
+fn list_continuations_keep_words_and_stop_at_headings() {
+    use crate::extract::blocks::Block;
+    let mut page = band_page(
+        0,
+        &[
+            ("7. A multi-", 100.0),
+            ("stage operation", 114.0),
+            ("(b) 取扱", 128.0),
+            ("説明書", 142.0),
+            ("8. Next section", 156.0),
+        ],
+    );
+    for i in [1, 3] {
+        page.lines[i].x0 += 15.0;
+    }
+    page.lines[4].weight = 700;
+    let blocks = classified_pages(&[page]);
+    assert_eq!(
+        blocks[0].body_text(),
+        "7. A multi-stage operation - (b) 取扱説明書"
+    );
+    assert!(matches!(&blocks[1], Block::Heading { text, .. } if text == "8. Next section"));
+}
+
+#[test]
+fn explicit_word_spaces_survive_in_table_geometry() {
+    use crate::pdf::{layout, ocr};
+    let line = ocr::OcrLine {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 180.0,
+        y1: 12.0,
+        text: "Unit\u{00a0}price  Total".into(),
+        confidence: 1.0,
+    };
+    let page = layout::assemble(ocr::lines_to_chars(&[line], 0, 612.0, 792.0));
+    let words: Vec<_> = page.lines[0]
+        .words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
+    assert_eq!(words, ["Unit", "price", "Total"]);
+}
+
+// ---------- words split at the end of a line ----------
+
+/// The text of a one-page PDF that prints `runs` at `(x, y)`, in stream order.
+fn text_of_runs(runs: &[(u32, u32, &str)]) -> String {
+    let show: String = runs
+        .iter()
+        .map(|(x, y, text)| format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET "))
+        .collect();
+    let pdf = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>".into(),
+        audit_stream(&show),
+    ]);
+    all_block_text(&crate::pdf::parse(&pdf).expect("parse").blocks)
+}
+
+#[test]
+fn a_word_split_at_a_line_end_is_joined_when_the_document_prints_it_whole() {
+    let text = text_of_runs(&[
+        (
+            72,
+            700,
+            "The agency reads the statute and the court gives defer-",
+        ),
+        (
+            72,
+            686,
+            "ence to it. That deference has limits, says the Constituci\\363n.",
+        ),
+        (72, 660, "1. La reforma de la constitu-"),
+        (86, 646, "ci\\363n sigue vigente."),
+    ]);
+    assert!(text.contains("gives deference to it"), "{text}");
+    assert!(text.contains("la constitución sigue"), "{text}");
+}
+
+#[test]
+fn a_line_end_hyphen_is_not_removed_without_evidence() {
+    for (left, right, printed) in [
+        (
+            "must be well-",
+            "formed too",
+            "a well-formed wellformed one",
+        ),
+        ("the franco-", "italian treaty", "a treaty"),
+        ("from day-to-", "day life", "today"),
+        ("see the sub-", "Grants table", "the subgrants"),
+        ("the covid-", "19 wave", "no other"),
+        ("the UN-", "supported plan", "an unsupported plan"),
+        ("sent by e-", "mail today", "an email"),
+        ("they co-", "op it", "a coop, not two co-ops"),
+    ] {
+        let text = text_of_runs(&[(72, 700, left), (72, 686, right), (72, 672, printed)]);
+        let split = format!("{} {right}", left.trim_end_matches('-'));
+        assert!(text.contains(&split), "{split}: {text}");
+    }
+}
+
+#[test]
+fn a_line_end_hyphen_is_not_joined_to_another_column() {
+    let text = text_of_runs(&[
+        (72, 700, "the agency was in-"),
+        (72, 686, "formed of it, then"),
+        (176, 700, "side the inside in-"),
+        (176, 686, "land informed it"),
+        (72, 672, "to go inland and into the park with it"),
+    ]);
+    assert!(text.contains("the inside in formed of it"), "{text}");
+}
+
+#[test]
+fn a_line_end_hyphen_on_the_line_of_a_superscript_joins_nothing() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    let mut pages = [vec![
+        line("18", 0, Some(9)),
+        line("rechtlicher Streitigkeiten", 10, None),
+    ]];
+    crate::pdf::layout::confirm_hyphens(&mut pages);
+    assert_eq!(pages[0][0].hyphen, None);
+}
+
+#[test]
+fn printed_unicode_hyphens_veto_ambiguous_joins() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    for dash in ['-', '\u{2010}', '\u{2011}'] {
+        let mut pages = [vec![
+            line("They will re", 0, Some(12)),
+            line("sign this form", 13, None),
+            line(&format!("resign or re{dash}sign"), 40, None),
+        ]];
+        crate::pdf::layout::confirm_hyphens(&mut pages);
+        assert_eq!(pages[0][0].hyphen, None, "{dash:?}");
+    }
+}
+
+#[test]
+fn different_breaks_in_a_compound_have_independent_evidence() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    let mut pages = [vec![
+        line("The non", 0, Some(7)),
+        line("stop-flight", 8, None),
+        line("The non-stop", 25, Some(36)),
+        line("flight", 37, None),
+        line("a nonstop-flight", 60, None),
+    ]];
+    crate::pdf::layout::confirm_hyphens(&mut pages);
+    assert_eq!(pages[0][0].hyphen, Some(7));
+    assert_eq!(pages[0][2].hyphen, None);
 }

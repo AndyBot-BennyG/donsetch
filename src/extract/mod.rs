@@ -181,6 +181,7 @@ pub enum ExtractError {
     Wall(crate::detect::walls::Verdict),
     /// The body was refused (nesting gate) or the parse did not finish off the worker (budget, or the task died).
     Failed(String),
+    Pdf(crate::pdf::PdfFailure),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -188,6 +189,7 @@ impl std::fmt::Display for ExtractError {
         match self {
             ExtractError::Wall(v) => write!(f, "access wall: {v:?}"),
             ExtractError::Failed(s) => write!(f, "{s}"),
+            ExtractError::Pdf(e) => e.fmt(f),
         }
     }
 }
@@ -335,21 +337,10 @@ fn classify(blocks: &[&blocks::Block]) -> ContentKind {
     ContentKind::Page
 }
 
-/// Extract agent-ready markdown from a fetched body.
-///
-/// `content_type` is the raw Content-Type header value (may be
-/// empty). Non-HTML bodies pass through (truncated by max_chars).
-/// Budget for one PDF parse off the async runtime.
+/// Maximum lifetime of a PDF worker.
 pub const PDF_EXTRACT_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// `extract`, with a PDF body parsed on the blocking pool under
-/// `PDF_EXTRACT_BUDGET`. pdfium rasterizes and lays out every page
-/// synchronously; run inline on a tokio worker that pinned the
-/// worker for the whole parse, the caller's deadline could not fire
-/// (the future never yields inside it), and every other tool call
-/// scheduled there waited. The crawl already did this; the fetch
-/// tool called `extract` inline at every site. HTML goes straight
-/// through: it is fast and already bounded by the walk caps.
+/// Native PDF processing runs in a killable child. HTML needs no IPC.
 pub async fn extract_off_worker(
     body: &[u8],
     ct: &str,
@@ -359,24 +350,53 @@ pub async fn extract_off_worker(
     if !is_pdf_body(body, ct) {
         return extract(body, ct, url, opts);
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return extract(body, ct, url, opts);
-    };
-    let body = body.to_vec();
-    let ct = ct.to_string();
-    let url = url.to_string();
-    let opts = opts.clone();
-    let task = handle.spawn_blocking(move || extract(&body, &ct, &url, &opts));
-    match tokio::time::timeout(PDF_EXTRACT_BUDGET, task).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(join_err)) => Err(ExtractError::Failed(format!(
-            "extract task failed: {join_err}"
-        ))),
-        Err(_) => Err(ExtractError::Failed(format!(
-            "PDF extraction timed out after {}s",
-            PDF_EXTRACT_BUDGET.as_secs()
-        ))),
+    let parsed = crate::pdf::worker::run(body, PDF_EXTRACT_BUDGET)
+        .await
+        .map_err(ExtractError::Failed)?;
+    finish_pdf(parsed, body.len(), url, opts)
+}
+
+fn finish_pdf(
+    parsed: Result<crate::pdf::ParsedPdf, crate::pdf::PdfFailure>,
+    body_len: usize,
+    url: &str,
+    opts: &ExtractOptions,
+) -> Result<Extracted, ExtractError> {
+    // A parser diagnostic is not searchable text. In particular, a probe
+    // against a corrupt or encrypted document cannot prove absence.
+    let parsed = parsed.map_err(ExtractError::Pdf)?;
+    let loaded = parsed.pages_meta.len();
+    let readable = loaded - parsed.unread_pages;
+    let mut extracted = downstream(
+        &parsed.meta,
+        parsed.blocks,
+        body_len,
+        false,
+        false,
+        parsed.notes,
+        parsed.lang_info,
+        Some(parsed.pages_meta),
+        url,
+        opts,
+        opts.max_chars.unwrap_or(16_000).max(200),
+        None,
+        None,
+    )?;
+    if readable < parsed.page_count {
+        let reason = if parsed.pages_attempted < parsed.page_count {
+            "PDF page limit"
+        } else if loaded < parsed.pages_attempted {
+            "PDF page failed to load"
+        } else {
+            "PDF text could not be recovered"
+        };
+        extracted.partial = Some(PartialContent {
+            reason: reason.into(),
+            items_found: readable,
+            items_total: Some(parsed.page_count),
+        });
     }
+    Ok(extracted)
 }
 
 fn is_pdf_body(body: &[u8], ct: &str) -> bool {
@@ -501,49 +521,7 @@ pub fn extract(
 
     // --- PDF: DonSheet parses bytes into the same block model. ---
     if is_pdf {
-        match crate::pdf::parse(body) {
-            Ok(parsed) => {
-                return downstream(
-                    &parsed.meta,
-                    parsed.blocks,
-                    body.len(),
-                    false,
-                    false,
-                    parsed.notes,
-                    parsed.lang_info,
-                    Some(parsed.pages_meta),
-                    url,
-                    opts,
-                    max_chars,
-                    None,
-                    None,
-                );
-            }
-            Err(crate::pdf::PdfFailure::Encrypted) => {
-                return Ok(empty_pdf(
-                    url,
-                    "encrypted document : a password is required; could not extract text",
-                ));
-            }
-            Err(crate::pdf::PdfFailure::Corrupt(msg)) => {
-                return Ok(empty_pdf(url, &format!("{msg}; could not extract text")));
-            }
-            Err(crate::pdf::PdfFailure::TooLarge(n)) => {
-                return Ok(empty_pdf(
-                    url,
-                    &format!(
-                        "document too large ({:.0} MB > limit); could not extract text",
-                        n as f64 / 1_048_576.0
-                    ),
-                ));
-            }
-            Err(crate::pdf::PdfFailure::NotPdf) => {
-                return Ok(empty_pdf(
-                    url,
-                    "bytes do not decode as a PDF; could not extract text",
-                ));
-            }
-        }
+        return finish_pdf(crate::pdf::parse(body), body.len(), url, opts);
     }
 
     // --- HTML upstream ---
@@ -709,7 +687,8 @@ pub fn extract(
             && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
                 || extracted.blocks_total == 0));
     if needs_fallback
-        && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && let Some(&root) = roots.first()
+        && let Some(mut fb) = fallback::text_from_root(&doc, root, &meta, url, opts, max_chars)
         && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
@@ -823,37 +802,6 @@ fn plain_text_quality(trimmed: &str) -> f32 {
     }
 }
 
-/// Honest stub for PDFs that could not be parsed.
-fn empty_pdf(url: &str, reason: &str) -> Extracted {
-    let md = format!("{url}\n\n*[pdf: {reason}]*\n");
-    Extracted {
-        page: None,
-        tokens_est: md.len() / 4,
-        total_chars: md.len(),
-        markdown: md,
-        title: None,
-        byline: None,
-        published: None,
-        site: None,
-        next_offset: None,
-        blocks_total: 0,
-        blocks_shown: 0,
-        focus_omitted: false,
-        thin: false,
-        content_kind: ContentKind::Page,
-        lang: "unknown".to_string(),
-
-        lang_source: None,
-        script: None,
-        quality: 0.0,
-        pdf_pages: None,
-        images: Vec::new(),
-        fingerprint: None,
-        via: None,
-        partial: None,
-    }
-}
-
 fn bot_wall(verdict: crate::detect::walls::Verdict) -> bool {
     use crate::detect::walls::Verdict;
     matches!(verdict, Verdict::Challenge(_) | Verdict::Blocked)
@@ -902,6 +850,14 @@ fn downstream(
     }
 
     let blocks_total = all_blocks.len();
+    // The title and URL alone cannot verify a page. The initial verdict
+    // sees the whole document, including regions discarded by extraction.
+    let page = match page {
+        Some(v) if v.is_content() && blocks_total == 0 => {
+            Some(crate::detect::substance::Verdict::Empty)
+        }
+        other => other,
+    };
 
     // Content images for on-demand OCR (v3) : capped, order kept.
     let images: Vec<(String, String)> = all_blocks
@@ -947,7 +903,15 @@ fn downstream(
     };
 
     // Render markdown (frontmatter + blocks) then paginate.
-    let mut full = render::render(meta, url, &kept, opts);
+    // Fast path: when focus is unset and include_links is false (the default),
+    // `identity` was already rendered from the exact same `all_blocks` with
+    // `ExtractOptions::default()` — reuse it instead of running `collapse_repeats`
+    // and full markdown serialization a second time.
+    let mut full = if opts.focus.is_none() && !opts.include_links {
+        identity.clone()
+    } else {
+        render::render(meta, url, &kept, opts)
+    };
 
     // Empty page → silence looks like a bug. Judged on the render
     // alone, before the engine notes go on top: a document that
@@ -1187,6 +1151,11 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    // Guarantee forward progress when max_chars is smaller than the next
+    // multi-byte UTF-8 character; otherwise `next == Some(start)` loops forever.
+    if end == start && start < text.len() && max_chars > 0 {
+        end = ceil_char_boundary(text, start + 1);
+    }
     if end < text.len() {
         // Prefer a block boundary within the last quarter of the window.
         let window_start = ceil_char_boundary(text, start + (end - start) * 3 / 4);
@@ -1296,4 +1265,32 @@ fn count_ascii_ci(hay: &str, needle: &str, max: usize) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod paginate_tests {
+    use super::paginate;
+
+    #[test]
+    fn paginate_advances_past_multibyte_char_when_budget_is_tiny() {
+        let text = "日本語テスト";
+        let mut offset = 0usize;
+        let mut collected = String::new();
+        for _ in 0..16 {
+            let (chunk, next) = paginate(text, offset, 2);
+            collected.push_str(&chunk);
+            match next {
+                Some(n) => {
+                    assert!(n > offset, "paginate must advance past {offset}, got {n}");
+                    offset = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(collected, text);
+        // Zero budget returns an empty slice and reports the unconsumed start offset.
+        let (empty, next) = paginate(text, 0, 0);
+        assert!(empty.is_empty());
+        assert_eq!(next, Some(0));
+    }
 }

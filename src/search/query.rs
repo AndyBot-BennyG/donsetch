@@ -36,6 +36,30 @@ pub fn engine_honors(engine: &str) -> (bool, bool, bool) {
     }
 }
 
+/// Keep quoted phrases together before looking for operators. An open
+/// quote consumes the remaining words, including in exclusions and titles.
+pub(super) fn tokens(raw: &str) -> impl Iterator<Item = String> + '_ {
+    let mut words = raw.split_whitespace();
+    std::iter::from_fn(move || {
+        let first = words.next()?;
+        let value = match first.split_once(':') {
+            Some((key, value)) if key.eq_ignore_ascii_case("intitle") => value,
+            _ => first.strip_prefix('-').unwrap_or(first),
+        };
+        let mut token = first.to_string();
+        if value.strip_prefix('"').is_some_and(|s| !s.ends_with('"')) {
+            for part in words.by_ref() {
+                token.push(' ');
+                token.push_str(part);
+                if part.ends_with('"') {
+                    break;
+                }
+            }
+        }
+        Some(token)
+    })
+}
+
 /// Split operators out of the raw query.
 ///
 /// First occurrence wins for each operator family. Values are
@@ -45,16 +69,8 @@ pub fn compile(raw: &str) -> CompiledQuery {
     let mut site = None;
     let mut filetype = None;
     let mut intitle = None;
-    let mut words: Vec<&str> = Vec::new();
-    // Peekable so a quoted operator value spanning several
-    // whitespace tokens (`intitle:"HTTP status codes"`) can be
-    // reassembled: split_whitespace alone kept only the first word
-    // ("HTTP") as the title and leaked `status codes"` (stray quote
-    // and all) into free-text ranking, and `for_engine`'s multi-word
-    // `intitle:"…"` branch was dead because compile never produced
-    // one.
-    let mut it = raw.split_whitespace().peekable();
-    while let Some(token) = it.next() {
+    let mut words = Vec::new();
+    for token in tokens(raw) {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("site:") {
             let v = rest.trim_end_matches('/');
@@ -77,24 +93,9 @@ pub fn compile(raw: &str) -> CompiledQuery {
             // name is ASCII, so this split is byte-safe).
             let value = token.split_once(':').map(|(_, v)| v).unwrap_or("");
             let phrase = if let Some(open) = value.strip_prefix('"') {
-                // Quoted value: closes in this token, or spans the
-                // following whitespace tokens until the closing quote
-                // (unterminated = best-effort, take what is there).
-                if let Some(inner) = open.strip_suffix('"') {
-                    inner.to_string()
-                } else {
-                    let mut parts = vec![open.to_string()];
-                    for next in it.by_ref() {
-                        if let Some(head) = next.strip_suffix('"') {
-                            parts.push(head.to_string());
-                            break;
-                        }
-                        parts.push(next.to_string());
-                    }
-                    parts.join(" ")
-                }
+                open.strip_suffix('"').unwrap_or(open)
             } else {
-                value.trim_end_matches('/').to_string()
+                value.trim_end_matches('/')
             };
             let phrase = phrase.trim();
             if !phrase.is_empty() && intitle.is_none() {
@@ -222,11 +223,23 @@ pub(crate) fn site_scope(site: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// True when `url`'s path starts with the `site:` path prefix, or
-/// when there is none. `prefix` comes lowercased from the query, so
-/// the path is compared ASCII case-insensitively.
+/// A site path names the exact section and its descendants. Require a
+/// segment boundary so /docs does not admit /docs-old.
 pub(crate) fn site_path_matches(url: &url::Url, prefix: Option<&str>) -> bool {
-    prefix.is_none_or(|prefix| url.path().to_ascii_lowercase().starts_with(prefix))
+    prefix.is_none_or(|prefix| {
+        url.path()
+            .to_ascii_lowercase()
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Use the requested host, including an explicit www, at every ranking stage.
+pub(super) fn site_matches(url: &url::Url, site: &str) -> bool {
+    let (domain, path) = site_scope(site);
+    url.host_str().is_some_and(|host| {
+        host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    }) && site_path_matches(url, path)
 }
 
 /// Constraints that can be checked from a candidate's URL and title, before
@@ -236,16 +249,10 @@ pub(crate) fn permits(c: &CompiledQuery, title: &str, raw: &str) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    if let Some(site) = &c.site {
-        let (host, path) = site_scope(site);
-        let want = host.trim_start_matches("www.");
-        if !url.host_str().is_some_and(|h| {
-            let h = h.trim_start_matches("www.");
-            h == want || h.ends_with(&format!(".{want}"))
-        }) || !site_path_matches(&url, path)
-        {
-            return false;
-        }
+    if let Some(site) = &c.site
+        && !site_matches(&url, site)
+    {
+        return false;
     }
     if let Some(needle) = &c.intitle
         && !phrase_matches(needle, title)
@@ -615,35 +622,16 @@ impl QueryFacts {
             anchors.push(title.to_lowercase());
         }
 
-        let tokens: Vec<&str> = compiled.text.split_whitespace().collect();
         let mut first_word = true;
-        let mut i = 0;
-        while i < tokens.len() {
-            let raw = tokens[i];
-            i += 1;
-            let excluded = raw.starts_with('-') && raw.len() > 1;
-            let raw = if excluded { &raw[1..] } else { raw };
-            // A quoted span is one unit, however many words it spans: it names
-            // an anchor and enters the terms as a phrase, so `"the quick brown
-            // fox"` cannot be satisfied by a page carrying three of its words
-            // in any order.
+        for token in tokens(&compiled.text) {
+            let excluded = token.starts_with('-') && token.len() > 1;
+            let raw = if excluded {
+                &token[1..]
+            } else {
+                token.as_str()
+            };
             if let Some(head) = raw.strip_prefix('"') {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(inner) = head.strip_suffix('"') {
-                    parts.push(inner.to_string());
-                } else {
-                    parts.push(head.to_string());
-                    while i < tokens.len() {
-                        let next = tokens[i];
-                        i += 1;
-                        if let Some(inner) = next.strip_suffix('"') {
-                            parts.push(inner.to_string());
-                            break;
-                        }
-                        parts.push(next.to_string());
-                    }
-                }
-                let phrase = parts.join(" ").trim().to_lowercase();
+                let phrase = head.strip_suffix('"').unwrap_or(head).trim().to_lowercase();
                 if excluded {
                     if !phrase.is_empty() {
                         negated.push(phrase);
@@ -672,10 +660,27 @@ impl QueryFacts {
                 anchors.push(bare.to_lowercase());
             }
             // A CJK run is one unit: bigrams, never whitespace words.
-            if script_of(bare) != Script::Latin {
+            // Non-Latin alphabetic scripts (Cyrillic, Arabic, Devanagari, Greek,
+            // etc.) and Latin segments inside mixed tokens (e.g. "Rust入門") still
+            // flow into the word tokenizer below.
+            if bare.chars().any(is_cjk) {
                 for run in cjk_runs(bare) {
                     for term in bigrams(&run) {
                         push_term(&mut terms, term, 1.0);
+                    }
+                }
+                for non_cjk in bare.split(is_cjk) {
+                    for word in
+                        non_cjk.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+                    {
+                        let lower = word.to_lowercase();
+                        if lower.is_empty() || STOP.contains(&lower.as_str()) {
+                            continue;
+                        }
+                        if lower.chars().count() < 2 && !lower.chars().any(|c| c.is_numeric()) {
+                            continue;
+                        }
+                        push_term(&mut terms, lower, if quoted { 2.0 } else { 1.0 });
                     }
                 }
                 first_word = false;
@@ -911,8 +916,17 @@ impl QueryFacts {
         if self.anchors.is_empty() {
             return (true, true);
         }
-        let hit: Vec<bool> = self.anchors.iter().map(|a| matches(a, text)).collect();
-        (hit.iter().any(|b| *b), hit.iter().all(|b| *b))
+        let mut any = false;
+        let mut all = true;
+        for anchor in &self.anchors {
+            let hit = matches(anchor, text);
+            any |= hit;
+            all &= hit;
+            if any && !all {
+                break;
+            }
+        }
+        (any, all)
     }
 
     /// Whether this text is *the* record the query asked for: it covers the
@@ -925,7 +939,7 @@ impl QueryFacts {
         if self
             .negated
             .iter()
-            .any(|n| matches(n, &text) || text.to_lowercase().contains(n))
+            .any(|n| super::contract::excluded(n, &text))
         {
             return false;
         }
@@ -994,10 +1008,29 @@ pub(crate) fn matches(term: &str, text: &str) -> bool {
         return phrase_matches(term, text);
     }
     let lower = text.to_lowercase();
+    // Quoted identifiers and error codes arrive as a single term. Splitting
+    // only the candidate at its punctuation made even a verbatim hit miss.
+    if term.contains(|c: char| !c.is_alphanumeric() && c != '+' && c != '#') {
+        return literal_matches(term, &lower);
+    }
+    let allow_prefix = term.chars().nth(4).is_some();
     let words = lower.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#');
     words
         .into_iter()
-        .any(|w| w == term || (term.chars().count() >= 5 && w.starts_with(term)))
+        .any(|w| w == term || (allow_prefix && w.starts_with(term)))
+}
+
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '+' | '#')
+}
+
+/// Match a literal between word boundaries in already lowercased text.
+pub(super) fn literal_matches(needle: &str, text: &str) -> bool {
+    !needle.is_empty()
+        && text.match_indices(needle).any(|(at, _)| {
+            !text[..at].chars().next_back().is_some_and(word)
+                && !text[at + needle.len()..].chars().next().is_some_and(word)
+        })
 }
 
 /// Whole phrase words in order, across punctuation and URL separators. Code
@@ -1008,15 +1041,10 @@ fn phrase_matches(term: &str, text: &str) -> bool {
     if term.chars().any(is_cjk) {
         return text.contains(&term);
     }
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '+' | '#');
     if term.contains(['+', '#', '<', '>', ':', '!', '&']) {
         let needle = term.split_whitespace().collect::<Vec<_>>().join(" ");
         let hay = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        return !needle.is_empty()
-            && hay.match_indices(&needle).any(|(at, _)| {
-                !hay[..at].chars().next_back().is_some_and(word)
-                    && !hay[at + needle.len()..].chars().next().is_some_and(word)
-            });
+        return literal_matches(&needle, &hay);
     }
     let words = |s: &str| {
         s.split(|c| !word(c))
@@ -1045,6 +1073,32 @@ mod tests {
             families: 0,
             from_page: false,
             tier: 0,
+        }
+    }
+
+    #[test]
+    fn quoted_operators_stay_in_the_phrase() {
+        let q = compile(r#""help site:docs.rs filetype:pdf intitle:guide" site:example.org"#);
+        assert_eq!(q.site.as_deref(), Some("example.org"));
+        assert_eq!(q.text, r#""help site:docs.rs filetype:pdf intitle:guide""#);
+        assert!(q.intitle.is_none() && q.filetype.is_none());
+        let f = QueryFacts::new(r#"rust -"try site:docs.rs" filetype:pdf"#);
+        assert_eq!(f.negated(), &["try site:docs.rs"]);
+        assert_eq!(f.compiled().filetype.as_deref(), Some("pdf"));
+        assert!(f.compiled().site.is_none());
+    }
+
+    #[test]
+    fn site_scope_is_consistent_before_ranking() {
+        let c = compile("site:www.example.org/docs/");
+        for (url, expected) in [
+            ("https://www.example.org/docs", true),
+            ("https://www.example.org/docs/page", true),
+            ("https://www.example.org/docs-old/page", false),
+            ("https://other.example.org/docs/page", false),
+            ("https://example.org/docs/page", false),
+        ] {
+            assert_eq!(permits(&c, "Docs", url), expected, "{url}");
         }
     }
 
@@ -1183,6 +1237,29 @@ mod tests {
     }
 
     #[test]
+    fn search_fidelity_quoted_identifiers_match_the_literal_symbol() {
+        for (symbol, other) in [
+            ("spawn_blocking", "spawn_blocking_extra"),
+            ("std::mem::take", "std mem take"),
+            ("operator<<", "operator>>"),
+            ("v1.2.3", "v1.2.30"),
+            ("ERR-204", "ERR 204"),
+        ] {
+            let q = QueryFacts::new(&format!("\"{symbol}\""));
+            let text = format!("Using {symbol} here");
+            assert!(q.is_exact(&text, "", ""), "{symbol}");
+            assert!(!q.is_exact(other, "", ""), "{other}");
+        }
+    }
+
+    #[test]
+    fn search_fidelity_exact_hits_use_exclusion_word_boundaries() {
+        let q = QueryFacts::new("jaguar -car");
+        assert!(q.is_exact("Jaguar carpet", "", "https://example.com/jaguar"));
+        assert!(!q.is_exact("Jaguar car", "", "https://example.com/jaguar"));
+    }
+
+    #[test]
     fn intitle_filter_drops_non_matching_titles() {
         let mut rs = vec![
             m("https://a.example/1", "Rust Book chapter"),
@@ -1279,5 +1356,21 @@ mod tests {
         assert_eq!(normalize("🦀"), "🦀");
         assert_eq!(normalize("C++ std::optional"), "C++ std::optional");
         assert_eq!(normalize("地震速報"), "地震速報");
+    }
+
+    #[test]
+    fn non_latin_alphabetic_and_mixed_cjk_queries_extract_terms() {
+        let cyr = QueryFacts::new("программирование на языке rust");
+        let cyr_terms: Vec<&str> = cyr.terms().collect();
+        assert!(cyr_terms.contains(&"программирование"), "{cyr_terms:?}");
+        assert!(cyr_terms.contains(&"языке"), "{cyr_terms:?}");
+        assert!(cyr_terms.contains(&"rust"), "{cyr_terms:?}");
+        // Negative: unrelated text must not get coverage 1.0.
+        assert_eq!(cyr.coverage("unrelated english text"), 0.0);
+
+        let mixed = QueryFacts::new("Rust入門 ガイド");
+        let mixed_terms: Vec<&str> = mixed.terms().collect();
+        assert!(mixed_terms.contains(&"rust"), "{mixed_terms:?}");
+        assert!(mixed_terms.contains(&"入門"), "{mixed_terms:?}");
     }
 }

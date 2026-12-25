@@ -37,6 +37,27 @@ const OTHER: &str = r#"<html><head><title>Changelog</title></head><body><main><a
 <p>Fixed CVE-2026-12345, a path traversal in the archive extractor that affected every earlier release.</p>
 </article></main></body></html>"#;
 
+// Reduced from Evoliz and Astro (#534). Only the callouts contain the answers.
+const CALLOUTS: &str = r#"<html><body><main><article>
+<h1>Export a file</h1>
+<p>Select the journals to include in your export. After downloading the file, check the list at the end for a description of each journal and the codes used in the report.</p>
+<div class="alert alert-warning" role="alert"><p><strong>Bon à savoir :</strong> Export a partial file.</p><ul><li>Journal de banque</li></ul></div>
+<aside aria-label="Caution" class="starlight-aside starlight-aside--caution"><p aria-hidden="true">Caution</p><p>Configuration files cannot load secrets.</p></aside>
+<aside class="starlight-aside"><p>Install the helper separately.</p></aside>
+<aside class="right-sidebar-container"><p>Sidebar promotion</p></aside>
+<div role="alert" hidden>Invisible toast</div>
+<div role="alertdialog">Dismiss this dialog</div>
+</article></main></body></html>"#;
+
+// XenForo places the consent controls outside the page wrapper (#535).
+const CONSENT: &str = r#"<li class="notice js-notice notice--cookieAdvanced">
+<div class="cookies-main"><p>We use essential cookies to make this site work.</p></div>
+<form id="cookieConsentConfig"><ul class="cookies-options">
+<li>Essential cookies. These cookies are required to enable core functionality such as security, network management, and accessibility.</li>
+<li>Optional cookies. We deliver enhanced functionality for your browsing experience by setting these cookies.</li>
+<li>Third-party cookies. Cookies set by third parties may be required to power functionality in conjunction with our captcha service provider.</li>
+</ul></form></li>"#;
+
 /// The docs site: every request counted, so a refused call can prove it
 /// fetched nothing.
 fn site() -> (String, Arc<AtomicUsize>) {
@@ -56,13 +77,31 @@ fn site() -> (String, Arc<AtomicUsize>) {
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 counter.fetch_add(1, Ordering::SeqCst);
-                let body = if path.starts_with("/changelog") {
-                    OTHER
-                } else {
-                    GUIDE
+                let large;
+                let (mime, body) = match path.as_str() {
+                    "/callouts" => ("text/html; charset=utf-8", CALLOUTS),
+                    "/thread" => {
+                        large = format!(
+                            r#"<html><body><div class="p-pageWrapper" id="top">
+                            <article><p>The console stopped working after updating my Mac. Other browsers work fine, and I have checked that all of the certificates are valid.</p></article>
+                            <article><p>Safari 26.1 breaks WebSockets in some cases. Try the latest update and check your network settings.</p></article>
+                            <article><p>The update fixed it.</p></article>
+                            </div><ul>{CONSENT}</ul></body></html>"#
+                        );
+                        ("text/html; charset=utf-8", large.as_str())
+                    }
+                    "/consent" => ("text/html; charset=utf-8", CONSENT),
+                    "/valid.pdf" => ("application/pdf", include_str!("../fixtures/worker.pdf")),
+                    "/broken.pdf" => ("application/pdf", "%PDF-1.4\ntruncated"),
+                    "/large.pdf" => {
+                        large = format!("%PDF-{}", "x".repeat(2 << 20));
+                        ("application/pdf", large.as_str())
+                    }
+                    p if p.starts_with("/changelog") => ("text/html; charset=utf-8", OTHER),
+                    _ => ("text/html; charset=utf-8", GUIDE),
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = s.write_all(resp.as_bytes());
@@ -72,7 +111,7 @@ fn site() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), hits)
 }
 
-fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
+pub(crate) fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("DONSETCH_") {
             cmd.env_remove(&k);
@@ -85,7 +124,7 @@ fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
 }
 
 /// One MCP session over stdio.
-struct Session {
+pub(crate) struct Session {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
@@ -93,7 +132,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(dir: &std::path::Path) -> Session {
+    pub(crate) fn open(dir: &std::path::Path) -> Session {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_donsetch"));
         cmd.arg("mcp")
             .stdin(Stdio::piped())
@@ -140,7 +179,7 @@ impl Session {
     }
 
     /// Call web_fetch: the [meta] state and the evidence text.
-    fn fetch(&mut self, arguments: Value) -> (Value, String) {
+    pub(crate) fn fetch(&mut self, arguments: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
@@ -175,6 +214,101 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn callout_probes_search_visible_notes_and_ignore_page_controls() {
+    let (base, _) = site();
+    let dir = temp_dir("callouts");
+    let mut s = Session::open(&dir);
+    let url = format!("{base}/callouts");
+    let (meta, text) = s.fetch(json!({
+        "url": url,
+        "must_contain": ["Bon à savoir", "Journal de banque", "Configuration files cannot load secrets", "Install the helper separately"]
+    }));
+    assert_eq!(meta["must_contain"]["verdict"], "match", "{meta} {text}");
+    let (_, text) = s.fetch(json!({"url": url}));
+    assert!(text.contains("**Caution:** Configuration files"), "{text}");
+    for noise in [
+        "Sidebar promotion",
+        "Invisible toast",
+        "Dismiss this dialog",
+    ] {
+        assert!(!text.contains(noise), "{text}");
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn thread_posts_survive_page_anchors_and_consent_alone_is_not_an_answer() {
+    let (base, _) = site();
+    let dir = temp_dir("thread");
+    let mut s = Session::open(&dir);
+    let (meta, text) = s.fetch(json!({"url": format!("{base}/thread")}));
+    assert_eq!(meta["content_ok"], true, "{meta}");
+    for post in [
+        "The console stopped",
+        "breaks WebSockets",
+        "The update fixed it",
+    ] {
+        assert!(text.contains(post), "{text}");
+    }
+    assert!(!text.contains("Essential cookies"), "{text}");
+    let (meta, text) = s.fetch(json!({
+        "url": format!("{base}/consent"), "must_contain": "The update fixed it"
+    }));
+    assert_eq!(meta["ok"], false, "{meta} {text}");
+    assert!(!text.contains("NO MATCH"), "{text}");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_worker_errors_do_not_become_matches_or_break_the_mcp_session() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-mcp");
+    let mut s = Session::open(&dir);
+    let (meta, text) = s.fetch(json!({
+        "url": format!("{base}/broken.pdf"), "must_contain": "needle"
+    }));
+    assert_eq!(meta["ok"], false, "{meta}");
+    assert_eq!(meta["code"], "content.extract", "{meta}");
+    assert_eq!(meta["errorKind"], "permanent", "{meta}");
+    assert!(!text.contains("NO MATCH"), "{text}");
+    let (meta, text) = s.fetch(json!({"url": format!("{base}/valid.pdf")}));
+    assert_eq!(meta["pdf"]["pages"], 1, "{meta}");
+    assert_eq!(meta["content_complete"], true, "{meta}");
+    assert!(
+        text.contains("The PDF worker read this sentence."),
+        "{text}"
+    );
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_size_limit_preserves_the_rest_of_a_cli_batch() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-cli");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+    hermetic(&mut cmd, &dir);
+    let out = cmd
+        .env("DONSETCH_FETCH__PDF_MAX_MB", "1")
+        .args([
+            "fetch",
+            "--json",
+            &format!("{base}/large.pdf"),
+            &format!("{base}/valid.pdf"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = &value["results"];
+    assert_eq!(rows[0]["meta"]["code"], "content.oversize", "{value}");
+    assert_eq!(rows[1]["meta"]["pdf"]["pages"], 1, "{value}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -349,4 +483,74 @@ fn the_cli_speaks_the_same_views() {
     let (ok, _, err) = run(&[&guide, "--stitch"]);
     assert!(!ok && err.contains("--stitch"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_options_point_to_the_right_tool_before_fetching() {
+    let (base, hits) = site();
+    let dir = temp_dir("stale-options");
+    let mut session = Session::open(&dir);
+    for (args, hint) in [
+        (json!({"url": base, "tier": "1"}), "tier2"),
+        (json!({"url": base, "mode": "map"}), "web_crawl"),
+    ] {
+        let (meta, text) = session.fetch(args);
+        assert_eq!(meta["code"], "fetch.invalid");
+        assert!(text.contains(hint), "{text}");
+    }
+    for (cmd, flag, hint) in [
+        ("fetch", "--tier", "--tier2 auto"),
+        ("fetch", "--mode", "crawl"),
+        ("search", "--tier", "remove --tier"),
+    ] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+        hermetic(&mut cli, &dir);
+        let out = cli.args([cmd, &base, flag, "1"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(hint), "{stderr}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let (meta, _) = session.fetch(json!({"url": base, "tier2": "auto", "max_chars": 400}));
+    let next = meta["next_offset"].as_u64().unwrap();
+    let action = meta["next_action"].as_str().unwrap();
+    assert!(action.contains(&format!("offset={next}")) && action.contains("focus"));
+    let (last, _) = session.fetch(json!({"url": base, "offset": next}));
+    assert!(last.get("next_action").is_none(), "{last}");
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fetch_refuses_url_credentials_without_echoing_them() {
+    let (base, hits) = site();
+    let dir = temp_dir("url-credentials");
+    let mut session = Session::open(&dir);
+    let private = base.replace("://", "://fixture-user:fixture-pass@");
+    let (meta, text) = session.fetch(json!({"url": private}));
+    assert_eq!(meta["code"], "guard.ssrf");
+    assert!(text.contains("Basic Auth"), "{text}");
+    assert!(!format!("{meta}{text}").contains("fixture-"));
+    let (batch, text) = session.fetch(json!({"url": [private, "invalid"]}));
+    assert_eq!(batch["results"][0]["code"], "guard.ssrf");
+    assert!(!format!("{batch}{text}").contains("fixture-"));
+    for flag in ["--json", "--quiet"] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+        hermetic(&mut cli, &dir);
+        let out = cli
+            .args(["fetch", &private, &private, flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        for bytes in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8(bytes).unwrap().contains("fixture-"));
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let public = format!("{base}/@user/guide");
+    let (meta, _) = session.fetch(json!({"url": public}));
+    assert_eq!(meta["url"], public);
+    assert!(hits.load(Ordering::SeqCst) > 0);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
 }
