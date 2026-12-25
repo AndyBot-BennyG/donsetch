@@ -114,6 +114,7 @@ section!(FetchSection {
     crawl_shape: bool = true,
     prewarm: bool = true,
     pdf_max_mb: usize = 100,
+    pdf_max_pages: usize = 500,
     ocr: bool = true,
     ocr_max_pages: u32 = 25,
     /// Intra-op threads per ONNX OCR session (0 = auto, capped at 4).
@@ -527,7 +528,7 @@ fn load_inner(allow_missing_explicit: bool) -> Result<Loaded, ConfigError> {
         )));
     }
 
-    let (legacy_map, legacy_warnings) = legacy_layer();
+    let (legacy_map, legacy_warnings) = legacy_layer()?;
     warnings.extend(legacy_warnings);
     let (env_map, env_warnings, env_errors) = new_env_layer();
     warnings.extend(env_warnings);
@@ -1099,7 +1100,7 @@ fn legacy_flag(name: &str) -> bool {
     env_flag_value(std::env::var_os(name).as_deref())
 }
 
-fn legacy_layer() -> (VMap, Vec<String>) {
+fn legacy_layer() -> Result<(VMap, Vec<String>), ConfigError> {
     let mut m = VMap::new();
     let mut warnings = Vec::new();
     let int_env = |name: &str| -> Option<i64> {
@@ -1164,7 +1165,9 @@ fn legacy_layer() -> (VMap, Vec<String>) {
             "DONSETCH_HTTP_TOKEN",
         ),
         Err(std::env::VarError::NotUnicode(_)) => {
-            warnings.push("ignoring DONSETCH_HTTP_TOKEN: not valid UTF-8".into())
+            return Err(ConfigError::Env(
+                "DONSETCH_HTTP_TOKEN: not valid UTF-8".into(),
+            ));
         }
         Err(std::env::VarError::NotPresent) => {}
     }
@@ -1723,7 +1726,7 @@ fn legacy_layer() -> (VMap, Vec<String>) {
         );
     }
 
-    (m, warnings)
+    Ok((m, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -2011,7 +2014,14 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "pdf_max_mb",
             FieldKind::Int,
             "100",
-            "max PDF download size in MB (1..=4096)",
+            "max PDF size for extraction in MiB (1..=4096)",
+        ),
+        (
+            "fetch",
+            "pdf_max_pages",
+            FieldKind::Int,
+            "500",
+            "max pages read per PDF (1..=10000)",
         ),
         (
             "fetch",
@@ -2046,7 +2056,7 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "resume_ttl_secs",
             FieldKind::Int,
             "7200",
-            "crawl resume-token TTL seconds (clamped 300..86400)",
+            "legacy resume-token lifetime in seconds, unused by saved crawl jobs",
         ),
         (
             "fetch",
@@ -2280,7 +2290,7 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "cdp_url",
             FieldKind::Str,
             "(unset)",
-            "external CDP endpoint (http(s)://host:port or ws(s)://...) for web_screenshot without local Chrome",
+            "isolated CDP endpoint sharing Donsetch’s loopback network for web_screenshot",
         ),
         (
             "browser",
@@ -2461,6 +2471,7 @@ const RESERVED_VARS: &[&str] = &[
     "DONSETCH_RELEASES_BASE",
     "DONSETCH_SKIP_DOWNLOAD",
     "DONSETCH_BINARY",
+    "DONSETCH_AUTO_BLADEBRO",
     "DONSETCH_NO_AUTO_BLADEBRO",
     "DONSETCH_BLADEBRO_RELEASES_BASE",
     "DONSETCH_BLADEBRO_TAG",
@@ -2743,6 +2754,9 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
     if !(1..=4096).contains(&c.fetch.pdf_max_mb) {
         return err("fetch.pdf_max_mb must be 1..=4096".into());
     }
+    if !(1..=10000).contains(&c.fetch.pdf_max_pages) {
+        return err("fetch.pdf_max_pages must be 1..=10000".into());
+    }
     if c.fetch.ocr_max_pages == 0 || c.fetch.ocr_max_pages > 500 {
         return err("fetch.ocr_max_pages must be 1..=500".into());
     }
@@ -2782,6 +2796,9 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
             ));
         }
     }
+    if !(1..=4).contains(&c.browser.lanes) {
+        return err("browser.lanes must be 1..=4".into());
+    }
     if c.browser.probe_scan_secs == 0 || c.browser.probe_scan_secs > 3600 {
         return err("browser.probe_scan_secs must be 1..=3600".into());
     }
@@ -2792,12 +2809,14 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
     if !cdp.is_empty() {
         let parsed = url::Url::parse(cdp).map_err(|_| {
             ConfigError::Validate(format!(
-                "browser.cdp_url must be a valid http(s):// or ws(s):// URL (got {cdp:?})"
+                "browser.cdp_url must be a valid http(s):// or ws(s):// URL (got {:?})",
+                mask_url_credentials(cdp)
             ))
         })?;
         if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") || !parsed.has_host() {
             return err(format!(
-                "browser.cdp_url must use http(s):// or ws(s):// with a host (got {cdp:?})"
+                "browser.cdp_url must use http(s):// or ws(s):// with a host (got {:?})",
+                mask_url_credentials(cdp)
             ));
         }
     }
@@ -2964,7 +2983,9 @@ fn mask_url_secret(url: &str) -> String {
     });
     if let Some(scheme_end) = scheme_end {
         let rest = &url[scheme_end + 3..];
-        if let Some(at) = rest.rfind('@') {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
             return format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]);
         }
         return url.to_string();
@@ -4079,14 +4100,15 @@ mod tests {
                 "DONSETCH_HTTP_TOKEN",
                 std::ffi::OsString::from_vec(b"legacy-\xff-token".to_vec()),
             );
-            let loaded = load().expect("legacy non-UTF-8 keeps its historical fallback");
-            assert_eq!(configured_http_token(&loaded.config.transport.token), None);
+            let error = load()
+                .err()
+                .expect("invalid token must stop startup")
+                .to_string();
             assert!(
-                loaded
-                    .warnings
-                    .iter()
-                    .any(|warning| warning == "ignoring DONSETCH_HTTP_TOKEN: not valid UTF-8")
+                error.contains("DONSETCH_HTTP_TOKEN: not valid UTF-8"),
+                "{error}"
             );
+            assert!(!error.contains("legacy-"));
         }
         drop(guard);
     }
@@ -5050,6 +5072,38 @@ mod tests {
     }
 
     #[test]
+    fn pdf_max_pages_defaults_and_validation() {
+        let mut cfg = DonsetchConfig::default();
+
+        assert_eq!(cfg.fetch.pdf_max_pages, 500);
+        assert!(validate(&cfg).is_ok());
+
+        for pages in [1, 3000, 10000] {
+            cfg.fetch.pdf_max_pages = pages;
+            assert!(validate(&cfg).is_ok());
+        }
+
+        for pages in [0, 10001] {
+            cfg.fetch.pdf_max_pages = pages;
+            assert!(validate(&cfg).is_err());
+        }
+
+        let parsed = validate_toml_document("[fetch]\npdf_max_pages = 3000\n")
+            .expect("valid PDF page limit");
+
+        assert_eq!(parsed.fetch.pdf_max_pages, 3000);
+
+        let (map, warnings, errors) = new_env_layer_from(vec![(
+            std::ffi::OsString::from("DONSETCH_FETCH__PDF_MAX_PAGES"),
+            std::ffi::OsString::from("3000"),
+        )]);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(map.contains_key("fetch"));
+    }
+
+    #[test]
     fn issue_470_search_timeout_ms_defaults_loads_and_validates() {
         let def = DonsetchConfig::default();
         assert_eq!(def.search.timeout_ms, 4000);
@@ -5231,6 +5285,35 @@ crawl_rotate = true
         assert!(parsed.proxy.crawl_rotate);
         // Existing commented section header is reused, not duplicated.
         assert_eq!(updated.matches("search").count(), 1, "{updated}");
+    }
+
+    #[test]
+    fn browser_lanes_validated_and_url_masking_scopes_to_authority() {
+        let mut cfg = DonsetchConfig::default();
+        cfg.browser.lanes = 0;
+        assert!(validate(&cfg).is_err());
+        cfg.browser.lanes = 5;
+        assert!(validate(&cfg).is_err());
+        cfg.browser.lanes = 2;
+        assert!(validate(&cfg).is_ok());
+
+        // Invalid cdp_url error must not echo embedded basic-auth credentials.
+        cfg.browser.cdp_url = "ftp://alice:supersecret@127.0.0.1:9222".into();
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(
+            !err.contains("supersecret"),
+            "leaked secret in error: {err}"
+        );
+
+        // '@' in the path of a credential-free URL must not be masked.
+        assert_eq!(
+            mask_url_secret("https://example.com/@user/search"),
+            "https://example.com/@user/search"
+        );
+        assert_eq!(
+            mask_url_secret("https://alice:secret@example.com/@user"),
+            "https://***@example.com/@user"
+        );
     }
 }
 

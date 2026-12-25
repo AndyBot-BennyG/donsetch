@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::egress::request_route::RequestRoute;
 use crate::fetch::browser::trace::btrace;
+use crate::fetch::guards::display_fetch_url;
 
 /// State selected once for the whole call.
 struct FetchCall {
@@ -32,7 +33,8 @@ async fn fetch_with_budget(
         crate::fetch::browser::trace::write_as(
             &format!("f{fetch_id}"),
             format_args!(
-                "fetch: start {url} (tier2 {:?}, deadline {:?})",
+                "fetch: start {} (tier2 {:?}, deadline {:?})",
+                display_fetch_url(url),
                 args.get("tier2"),
                 deadline
             ),
@@ -56,7 +58,7 @@ async fn fetch_with_budget(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    let mut result = deadline_error(url);
+                    let mut result = deadline_error(display_fetch_url(url));
                     fold_trace_into_result(&mut result, prior);
                     result
                 },
@@ -67,6 +69,24 @@ async fn fetch_with_budget(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     drop(trace);
+    // Only the final reply knows whether a page window survived projection
+    // and history processing. Never replace an existing recovery instruction.
+    if let Some(state) = result.get_mut("structuredContent")
+        && let Some(next) = state["next_offset"].as_u64()
+        && state.get("next_action").is_none()
+        && state["ok"] != false
+        && !["focus", "section", "must_contain"]
+            .iter()
+            .any(|k| !args[*k].is_null())
+        && args["toc"] != true
+        && args["since_last"] != true
+    {
+        state["next_action"] = json!(if daemon.cli {
+            format!("continue with --offset {next}, or start a new read with --focus or --toc")
+        } else {
+            format!("continue with offset={next}, or start a new read with focus or toc=true")
+        });
+    }
     if link_mode(args) != LinkMode::Off {
         result["structuredContent"]["budget_scope"] =
             json!("rendered markdown, including link markup");
@@ -300,6 +320,7 @@ pub(super) async fn resolve_fetch_url(daemon: &Arc<Daemon>, raw: &str) -> Result
             })),
         ));
     }
+    let raw = display_fetch_url(raw);
     Err(tool_error_structured(
         format!("fetch: url must be http(s), got: {raw}"),
         "permanent",
@@ -374,6 +395,7 @@ pub(super) async fn fetch_multi(
     let (urls, results): (Vec<_>, Vec<_>) = futures_util::future::join_all(futs)
         .await
         .into_iter()
+        .map(|(url, result)| (display_fetch_url(&url).to_owned(), result))
         .unzip();
 
     let is_err = is_failure;
@@ -499,7 +521,7 @@ pub(super) fn render_fetch_batch(
                 if state.get("content_ok").and_then(Value::as_bool) == Some(false) {
                     o["content_ok"] = json!(false);
                 }
-                for field in ["next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "transcript", "transcript_available"] {
+                for field in ["next_offset", "next_action", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "replay_contract", "transcript", "transcript_available"] {
                     if let Some(value) = state.get(field)
                         && !value.is_null()
                     {
@@ -536,7 +558,7 @@ pub(super) fn render_fetch_batch(
             if is_err(r) {
                 o["content_ok"] = json!(false);
                 o["content_complete"] = json!(false);
-                for field in ["read_status", "next_action"] {
+                for field in ["read_status", "next_action", "transport", "replay_contract"] {
                     if let Some(value) = r["structuredContent"].get(field) {
                         o[field] = value.clone();
                     }
@@ -800,6 +822,16 @@ fn fetch_input(url: &str) -> Result<url::Url, Value> {
         // would outrank the classifier and hide the operator's message.
         if matches!(error, FetchError::Denied { .. }) {
             return Err(policy_error_value(&error, url, None));
+        }
+        if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+            return Err(tool_error_structured(
+                "fetch: URL contains credentials. Basic Auth is unsupported",
+                "permanent",
+                Some(json!({
+                    "code": "guard.ssrf",
+                    "next_action": "remove the credentials for a public page or use a separate authenticated browser such as Bladebro",
+                })),
+            ));
         }
         return Err(tool_error_structured(
             error.to_string(),
@@ -1084,12 +1116,24 @@ pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) 
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    crate::fetch::layer::CALLER_LANG
-        .scope(
-            explicit_lang,
-            Box::pin(fetch_single_inner(daemon, args, url, &call)),
-        )
-        .await
+    let read = crate::fetch::layer::CALLER_LANG.scope(
+        explicit_lang,
+        Box::pin(fetch_single_inner(daemon, args, url, &call)),
+    );
+    if args.get("replay_contract").and_then(Value::as_str) != Some("off") {
+        return read.await;
+    }
+    let layer = daemon.fetcher.layer();
+    let before = layer.state_snapshot();
+    let mut res = crate::fetch::layer::REPLAY_OFF.scope((), read).await;
+    let state = &mut res["structuredContent"];
+    state["replay_contract"] = json!(layer.settle_replay_off(
+        &before,
+        url,
+        state["url"].as_str().unwrap_or(url),
+        state["content_ok"] == true,
+    ));
+    res
 }
 
 /// Classified `rel="next"` link: distinguishes multi-page article pagination
@@ -1110,18 +1154,22 @@ pub(super) fn find_rel_next(html: &str, base: &str) -> Option<String> {
 }
 
 pub(super) fn find_rel_next_classified(html: &str, base: &str) -> Option<NextLink> {
+    static REL_SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("link[rel], a[rel]").expect("static selector")
+    });
+    static BASE_SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("base[href]").expect("static selector")
+    });
     let doc = scraper::Html::parse_document(html);
-    let sel = scraper::Selector::parse("link[rel], a[rel]").ok()?;
     let mut resolve_base = url::Url::parse(base).ok()?;
-    if let Ok(base_sel) = scraper::Selector::parse("base[href]")
-        && let Some(base_el) = doc.select(&base_sel).next()
+    if let Some(base_el) = doc.select(&BASE_SEL).next()
         && let Some(href) = base_el.value().attr("href")
         && let Ok(joined) = resolve_base.join(href)
         && matches!(joined.scheme(), "http" | "https")
     {
         resolve_base = joined;
     }
-    for el in doc.select(&sel) {
+    for el in doc.select(&REL_SEL) {
         let rel = el.value().attr("rel").unwrap_or_default();
         let tokens: Vec<String> = rel
             .split_whitespace()
@@ -1520,6 +1568,8 @@ async fn fetch_single_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(&orig_url)
             .filter(|entry| entry.outcome.route == call.route)
+            // The copy stored by the search can itself be a replay.
+            .filter(|entry| !crate::fetch::layer::replay_off() || !is_replay(&entry.outcome))
     } else {
         None
     };
@@ -1564,6 +1614,7 @@ async fn fetch_single_inner(
         && !is_pdf_url
         && !explicit_lang
         && direct_route
+        && crate::config::cfg().browser.tier != crate::config::BrowserTier::Off
         && tier2_mode != CallTier2::Off
         && args.get("_noscript_hop").is_none()
     {
@@ -1961,15 +2012,21 @@ async fn fetch_single_inner(
                         verdict_error(v, o.status, &o.url)
                     },
                     kind,
-                    Some(json!({
-                        "url": o.url,
-                        "status": o.status,
-                        "verdict": format!("{:?}", v),
-                        "next_action": if human_wall {
-                            "complete this verification in an interactive browser session; no automated solver can pass it".to_string()
-                        } else { after_tier2(next_action_for(Some(v), o.status, kind), &trace) },
-                        "escalation": trace.value(),
-                    })),
+                    Some(mark_failed_replay(
+                        json!({
+                            "url": o.url,
+                            "status": o.status,
+                            "verdict": format!("{:?}", v),
+                            "next_action": if human_wall {
+                                "complete this verification in an interactive browser session; no automated solver can pass it".to_string()
+                            } else { after_tier2(next_action_for(Some(v), o.status, kind), &trace) },
+                            "escalation": trace.value(),
+                        }),
+                        Some(o),
+                        &url,
+                        &trace,
+                        daemon.cli,
+                    )),
                 );
             }
         }
@@ -2014,11 +2071,12 @@ async fn fetch_single_inner(
     // What answered: the local engine, or a browser that rendered the page.
     // It travels with the result so a rendered read is never mistaken for a
     // plain HTTP one.
-    let mut final_fetch: String = out
-        .as_ref()
-        .filter(|o| o.alpn.starts_with("browser:"))
-        .map(|o| o.alpn.clone())
-        .unwrap_or_else(|| "local".to_string());
+    // A replayed API request is named too: the page was not loaded for it.
+    let mut final_fetch: String = match &out {
+        Some(o) if o.alpn.starts_with("browser:") => o.alpn.clone(),
+        Some(o) if is_replay(o) => REPLAY.to_string(),
+        _ => "local".to_string(),
+    };
     let mut final_status: u16 = if final_ex.is_some() {
         200
     } else {
@@ -2223,6 +2281,31 @@ async fn fetch_single_inner(
                 extraction_wall = Some(v);
                 final_verdict = format!("{v:?}");
             }
+            Err(extract::ExtractError::Pdf(error)) => {
+                use crate::pdf::PdfFailure;
+                let (code, action) = match &error {
+                    PdfFailure::TooLarge(_) => (
+                        "content.oversize",
+                        format!(
+                            "use a smaller PDF or raise fetch.pdf_max_mb (currently {} MiB) in donsetch settings fetch",
+                            crate::config::cfg().fetch.pdf_max_mb
+                        ),
+                    ),
+                    PdfFailure::Encrypted => (
+                        "content.extract",
+                        "choose an unlocked copy of the PDF".into(),
+                    ),
+                    PdfFailure::NotPdf | PdfFailure::Corrupt(_) => (
+                        "content.extract",
+                        "check the PDF link or choose another copy".into(),
+                    ),
+                };
+                return tool_error_structured(
+                    error.to_string(),
+                    "permanent",
+                    Some(json!({"url": url, "code": code, "next_action": action})),
+                );
+            }
             Err(e) => {
                 return tool_error_structured(
                     format!("content extraction failed: {e}"),
@@ -2322,7 +2405,7 @@ async fn fetch_single_inner(
     // its structure at extraction: authoritative for an HTML read. The text
     // heuristics below stand in only where no verdict exists, and a
     // verdict of content overrides them (a short real page is content).
-    let page_verdict = final_ex.as_ref().and_then(|e| e.page);
+    let mut page_verdict = final_ex.as_ref().and_then(|e| e.page);
     let mut page_content = page_verdict.is_some_and(|v| v.is_content());
     let shell_text = status_2xx
         && !is_pdf_content
@@ -2470,12 +2553,12 @@ async fn fetch_single_inner(
                     }
                     let rendered_login =
                         crate::detect::substance::login_redirect(&url, &rendered_out.url);
-                    let rendered_pv = e.page;
-                    page_content = rendered_pv.is_some_and(|v| v.is_content());
+                    page_verdict = e.page;
+                    page_content = page_verdict.is_some_and(|v| v.is_content());
                     login_redirected = rendered_login;
                     auth_gate = rendered_login
-                        || rendered_pv == Some(crate::detect::substance::Verdict::AuthGate)
-                        || (rendered_pv.is_none()
+                        || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
+                        || (page_verdict.is_none()
                             && crate::detect::walls::auth_shell(&rendered_out.body));
                     final_fetch = rendered_out.alpn.clone();
                     final_status = rendered_out.status;
@@ -2485,10 +2568,10 @@ async fn fetch_single_inner(
                         daemon.state.lock().await.note_browser_shell_rescue(&host);
                     }
                     out = Some(rendered_out);
+                    shell_like = e.thin;
                     final_ex = Some(e);
                     extraction_wall = None;
                     wall_like = false;
-                    shell_like = false;
                 }
                 Err(extract::ExtractError::Wall(v)) => {
                     extraction_wall = Some(v);
@@ -2527,7 +2610,7 @@ async fn fetch_single_inner(
             })),
         );
     }
-    if shell_like || login_redirected {
+    if shell_like || login_redirected || auth_gate {
         // A document with no content that tells script-less clients where
         // to go (`<noscript><meta http-equiv=refresh>`, duckduckgo's HTML
         // site) is followed once, on the same site: it is the site's own
@@ -2555,32 +2638,33 @@ async fn fetch_single_inner(
         // A thin shell whose visible content is sign-in prompts, or a read
         // redirected to a sign-in endpoint, is an authentication gate, not a
         // hydration failure: the honest answer a browser would give.
+        let failed = |state| mark_failed_replay(state, out.as_ref(), &url, &trace, daemon.cli);
         if login_redirected || auth_gate {
             return tool_error_structured(
                 format!(
                     "login required at {url} : the page is an authentication gate and served no public content"
                 ),
                 "permanent",
-                Some(json!({
+                Some(failed(json!({
                     "url": url,
                     "status": final_status,
                     "verdict": "AuthWall",
                     "next_action": "the page needs a signed-in session, which fetch does not carry; choose a public source for this content",
                     "escalation": trace.value(),
-                })),
+                }))),
             );
         }
         let (msg, kind, action) = shell_failure(&url, page_verdict, out.as_ref());
         return tool_error_structured(
             msg,
             kind,
-            Some(json!({
+            Some(failed(json!({
                 "url": url,
                 "status": final_status,
                 "verdict": "Incomplete",
                 "next_action": after_tier2(action, &trace),
                 "escalation": trace.value(),
-            })),
+            }))),
         );
     }
 
@@ -2676,7 +2760,7 @@ async fn fetch_single_inner(
     // The document is whole here; the view projects it. OCR text joins the
     // document first, so every view (a probe, focus) searches it too.
     let mut ex = ex;
-    let document = ex.markdown.clone();
+    let original_len = ex.markdown.len();
     let ocr_state = if image_text {
         let (section, state) = image_ocr(daemon, &ex.images).await;
         ex.markdown.push_str(&section);
@@ -2684,21 +2768,19 @@ async fn fetch_single_inner(
     } else {
         None
     };
-    let incomplete = ex
-        .partial
-        .as_ref()
-        .map(|p| match p.items_total {
-            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
-            None => format!("{}: {} items loaded", p.reason, p.items_found),
-        })
-        .or_else(|| {
-            ex.next_offset.map(|_| {
-                format!("the document is longer than the {DOCUMENT_MAX_CHARS}-char read limit")
-            })
-        });
-    let rendered =
-        extract::view::render_with_lang(&ex.markdown, &view, incomplete.as_deref(), Some(&ex.lang));
-    ex.markdown = rendered.text;
+    let incomplete = incomplete_reason(&ex);
+    let replayed = final_fetch == REPLAY;
+    let rendered = extract::view::render_with_lang(
+        &ex.markdown,
+        &view,
+        incomplete.as_deref(),
+        Some(&ex.lang),
+        replayed,
+    );
+    // History compares the source without optional image OCR. Reuse the
+    // extraction buffer instead of copying the entire page for each view.
+    let mut document = std::mem::replace(&mut ex.markdown, rendered.text);
+    document.truncate(original_len);
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
 
@@ -2748,6 +2830,9 @@ async fn fetch_single_inner(
             if let Some(age) = rendered_age {
                 sc["rendered_age_ms"] = json!(age.saturating_mul(1000));
             }
+        }
+        if replayed {
+            mark_replay(sc);
         }
         if let Some(tmeta) = yt_transcript_meta {
             sc["transcript"] = tmeta;
@@ -2809,7 +2894,68 @@ async fn fetch_single_inner(
         },
         since_last,
     );
+    if replayed {
+        if let Some(state) = res["structuredContent"].as_object_mut() {
+            state.remove("content_complete");
+        }
+        // A resumed read continues text the caller holds, note included.
+        if view.offset == 0
+            && let Some(cell) = res.pointer_mut("/content/0/text")
+        {
+            *cell = json!(format!(
+                "*[rebuilt from a saved API request; the page itself was not loaded. If this looks wrong or incomplete, read again with {} to load the page]*\n\n{}",
+                replay_off_option(daemon.cli),
+                cell.as_str().unwrap_or_default()
+            ));
+        }
+    }
     res
+}
+
+/// The `transport` and `fetch` value of a reply built from a replayed API
+/// request.
+const REPLAY: &str = "replay";
+
+fn is_replay(out: &crate::fetch::client::FetchOutcome) -> bool {
+    out.alpn.starts_with("v5:replay:")
+}
+
+/// Mark the state of a reply whose content came from a replay.
+fn mark_replay(state: &mut Value) {
+    state["transport"] = json!(REPLAY);
+    state["replay_contract"] = json!("used");
+}
+
+/// The `state` of a failed read of `url` that ended on `out`. If `out` is a
+/// replay, mark it and make loading the page the next action. The given action
+/// stays after a browser render or a redirect to a sign-in address.
+fn mark_failed_replay(
+    mut state: Value,
+    out: Option<&crate::fetch::client::FetchOutcome>,
+    url: &str,
+    trace: &Trace,
+    cli: bool,
+) -> Value {
+    if let Some(out) = out.filter(|out| is_replay(out)) {
+        mark_replay(&mut state);
+        if !trace.ran("tier2", "render") && !crate::detect::substance::login_redirect(url, &out.url)
+        {
+            state["next_action"] = json!(format!(
+                "a saved API request was replayed and the page itself was not loaded: read again with {} to load the page",
+                replay_off_option(cli)
+            ));
+        }
+    }
+    state
+}
+
+/// How the caller writes `replay_contract="off"`.
+fn replay_off_option(cli: bool) -> &'static str {
+    if cli {
+        "--replay-contract off"
+    } else {
+        "replay_contract=\"off\""
+    }
 }
 
 /// The same-host page an HTML document names as its next one
@@ -3050,9 +3196,13 @@ fn cached_render_outcome(
 fn render_flight_lock(url: &str) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Mutex as StdMutex, OnceLock, Weak};
-    static FLIGHTS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
-    let key = crate::fetch::browser::store::canonical_url(url).to_string();
+    type RenderKey = (String, Option<String>);
+    type Flights = HashMap<RenderKey, Weak<tokio::sync::Mutex<()>>>;
+    static FLIGHTS: OnceLock<StdMutex<Flights>> = OnceLock::new();
+    let key = (
+        crate::fetch::browser::store::canonical_url(url).to_string(),
+        crate::fetch::layer::active_locale(),
+    );
     let mut map = FLIGHTS
         .get_or_init(Default::default)
         .lock()
@@ -3471,6 +3621,20 @@ fn tier2_reserve_ms(daemon: &Arc<Daemon>, host: &str) -> u64 {
     cfg.deadline_floor_ms + tier.launch_ms_worst()
 }
 
+/// Decide completeness before a reading view replaces the source offset.
+fn incomplete_reason(ex: &extract::Extracted) -> Option<String> {
+    ex.partial
+        .as_ref()
+        .map(|p| match p.items_total {
+            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
+            None => format!("{}: {} items loaded", p.reason, p.items_found),
+        })
+        .or_else(|| {
+            ex.next_offset
+                .map(|_| "the document exceeded the read limit".to_string())
+        })
+}
+
 /// The optional unlocker (Bright Data Web Unlocker): when a local fetch hits a
 /// hard wall (Challenge/Blocked), hand the URL to the paid API once. Opt-in via
 /// `donsetch keys add unlocker <key>`; no key = inert, returns None. A challenge
@@ -3550,9 +3714,15 @@ pub(super) async fn try_bypass(
         trace.step("bypass", "unlocker", &msg, t0.elapsed().as_millis());
         return None;
     }
-    // The unlocker returns the whole page; the caller's view is still the
-    // caller's view. Apply the same projection every local read gets.
-    let rendered = extract::view::render(&ex.markdown, view, None);
+    // The provider may have delivered a full response that extraction
+    // could only read in part. Missing terms then remain unverified.
+    let rendered = extract::view::render_with_lang(
+        &ex.markdown,
+        view,
+        incomplete_reason(&ex).as_deref(),
+        Some(&ex.lang),
+        false,
+    );
     ex.markdown = rendered.text;
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
@@ -3918,17 +4088,19 @@ pub(super) async fn image_ocr(
                 {
                     return (alt, src, None);
                 }
+                // Cookie-less, wire-capped (5 MiB), SSRF- and rule-guarded fetch
+                // so untrusted <img> URLs never receive session cookies or buffer 64 MiB.
                 let bytes = match tokio::time::timeout(
                     std::time::Duration::from_secs(12),
-                    fetcher.fetch(&src),
+                    fetcher.layer().fetch_image_bounded(
+                        &src,
+                        MAX_BYTES,
+                        std::time::Duration::from_secs(12),
+                    ),
                 )
                 .await
                 {
-                    Ok(Ok(o))
-                        if matches!(o.verdict, Verdict::ContentOk) && o.body.len() <= MAX_BYTES =>
-                    {
-                        Some(o.body)
-                    }
+                    Ok(Ok(body)) if body.len() <= MAX_BYTES => Some(body),
                     _ => None,
                 };
                 (alt, src, bytes)
@@ -4003,13 +4175,14 @@ pub(super) async fn image_ocr(
 }
 
 /// How this read was obtained, in the words written into the change notice:
-/// a fresh browser render, a cached browser render, or a local read with no
-/// browser.
+/// a fresh browser render, a cached browser render, a replayed API request, or a
+/// local read with no browser.
 fn read_route(res: &Value) -> &'static str {
     match res
         .pointer("/structuredContent/transport")
         .and_then(Value::as_str)
     {
+        Some(REPLAY) => REPLAY,
         Some("browser:cache") => "browser cache",
         Some(t) if t.starts_with("browser:") => "browser",
         _ => "no browser",
@@ -4062,12 +4235,19 @@ pub(super) fn apply_page_history(
         }
         return;
     };
+    // The text of a replay has another layout than that of the loaded page, so the
+    // two would always differ: replays are recorded under a key of their own.
+    let (record, earlier) = if read_route(res) == REPLAY {
+        (format!("{REPLAY} {url}"), REPLAY)
+    } else {
+        (url.to_string(), "read")
+    };
     let mut hist = daemon
         .history
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = hist.record(
-        url,
+        &record,
         fp,
         ex_markdown.len(),
         ex_title,
@@ -4085,12 +4265,11 @@ pub(super) fn apply_page_history(
         ),
         Some(p) if complete && p.text.is_some() => {
             let old = p.text.as_deref().unwrap_or("");
-            let kind = crate::pages::history::classify_change(old, ex_markdown);
-            let delta = crate::pages::history::section_delta_report(old, ex_markdown);
-            let excerpt = crate::pages::history::changed_excerpt(old, ex_markdown, 2_000);
+            let (kind, delta, excerpt) =
+                crate::pages::history::compare(old, ex_markdown, since_last);
             (
                 kind.label().to_string(),
-                Some(delta),
+                delta,
                 excerpt,
                 now_unix().saturating_sub(p.at),
             )
@@ -4156,7 +4335,7 @@ pub(super) fn apply_page_history(
                 Some(body) => *cell = json!(body),
                 None => {
                     let note = if changed == "new" {
-                        "no earlier read of this URL to compare with".to_string()
+                        format!("no earlier {earlier} of this URL to compare with")
                     } else {
                         format!(
                             "changed since last fetch ({changed}, {ago}s ago), and no stored copy to compare with"
@@ -4571,6 +4750,20 @@ mod bypass_content_tests {
                         .unwrap()
                         .contains("Reliable delivery")
                 );
+                // Simulate hitting the document limit before projection. The
+                // phrase is absent in the prefix and present in the complete page.
+                for (limit, verdict) in [(200, "unverified"), (16_000, "match")] {
+                    let (mut opts, view) =
+                        fetch_view(&json!({"must_contain": "stale pending operation"})).unwrap();
+                    opts.max_chars = Some(limit);
+                    let reply = try_bypass(&daemon, &url, &opts, &view, &mut trace)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        reply["structuredContent"]["must_contain"]["verdict"], verdict,
+                        "{reply}"
+                    );
+                }
             } else {
                 // The fixture listener is gone: a stale cache would return Ok.
                 assert!(
