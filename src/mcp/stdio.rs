@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use serde_json::Value;
 
 use crate::mcp::compat::ModeCell;
-use crate::mcp::server::{CancelMap, Daemon, cancel_key, handle};
+use crate::mcp::server::{CancelMap, Daemon, cancel_key, handle_with_cancel};
 
 /// One stdin line, classified.
 enum Incoming {
@@ -108,26 +108,29 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let daemon = Arc::new(Daemon::new().await?);
     daemon.start_prober();
     let (tx, mut rx) = mpsc::channel::<String>(256);
+    let (stdout_dead_tx, mut stdout_dead_rx) = tokio::sync::watch::channel(false);
 
     // Single writer: response lines can never interleave.
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = rx.recv().await {
             // A broken stdout (client died, pipe closed) must not be
-            // swallowed: every later response would be silently
-            // dropped while the daemon pretends to serve. Log the
-            // real cause and stop : the client is gone.
+            // swallowed: signal the main loop so `daemon.shutdown().await`
+            // stops any live browser processes cleanly before exiting.
             if let Err(e) = out.write_all(line.as_bytes()).await {
                 crate::diag!("[mcp] stdout write failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
             if let Err(e) = out.write_all(b"\n").await {
                 crate::diag!("[mcp] stdout write failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
             if let Err(e) = out.flush().await {
                 crate::diag!("[mcp] stdout flush failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
         }
     });
@@ -149,8 +152,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stdin = BufReader::new(tokio::io::stdin());
+    let dispatch = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut stdout_broken = false;
     loop {
-        let line = match next_incoming(&mut stdin).await {
+        let incoming = tokio::select! {
+            biased;
+            _ = stdout_dead_rx.changed(), if !*stdout_dead_rx.borrow() => {
+                stdout_broken = true;
+                break;
+            }
+            inc = next_incoming(&mut stdin) => inc,
+        };
+        if *stdout_dead_rx.borrow() {
+            stdout_broken = true;
+            break;
+        }
+        let line = match incoming {
             Incoming::Request(l) => l,
             Incoming::Malformed(reason) => {
                 let _ = tx.send(parse_error(&reason)).await;
@@ -163,34 +180,77 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         // Cancellation notifications are handled inline : they must
-        // reach the running tool NOW, not after a spawn.
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v.get("id").is_none()
-            && v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-            && let Some(rid) = v.pointer("/params/requestId").and_then(cancel_key)
-            && let Some(sender) = cancels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&rid)
-        {
-            let _ = sender.send(true);
-            continue;
+        // reach the running tool NOW, not after a spawn. Also pre-register
+        // `tools/call` request IDs synchronously before `tokio::spawn` so a
+        // fast `notifications/cancelled` arriving before the spawned task's
+        // first poll is never lost.
+        let permit = Arc::clone(&dispatch).try_acquire_owned();
+        let mut pre_cancel: Option<tokio::sync::watch::Receiver<bool>> = None;
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if v.get("id").is_none()
+                && v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(rid) = v.pointer("/params/requestId").and_then(cancel_key)
+                && let Some(sender) = cancels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&rid)
+            {
+                let _ = sender.send(true);
+                continue;
+            }
+            if permit.is_err() {
+                if let Some(id) = v.get("id") {
+                    let _ = tx.send(super::server::busy(id)).await;
+                }
+                continue;
+            }
+            if v.get("method").and_then(Value::as_str) == Some("tools/call")
+                && let Some(rid) = v.get("id").and_then(cancel_key)
+            {
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                let admitted = {
+                    let mut map = cancels
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.len() >= 8 || map.contains_key(&rid) {
+                        false
+                    } else {
+                        map.insert(rid, cancel_tx);
+                        true
+                    }
+                };
+                if !admitted {
+                    let _ = tx.send(super::server::busy(&v["id"])).await;
+                    continue;
+                }
+                pre_cancel = Some(cancel_rx);
+            }
         }
+        let Ok(permit) = permit else {
+            let _ = tx.send(parse_error("invalid request")).await;
+            continue;
+        };
         let daemon = Arc::clone(&daemon);
         let tx = tx.clone();
         let cancels = Arc::clone(&cancels);
         let mode = Arc::clone(&mode);
         tokio::spawn(async move {
-            if let Some(resp) = handle(&daemon, &line, &cancels, &tx, &mode).await {
+            let _permit = permit;
+            if let Some(resp) =
+                handle_with_cancel(&daemon, &line, &cancels, pre_cancel, &tx, &mode).await
+            {
                 let _ = tx.send(resp).await;
             }
         });
     }
 
-    // stdin EOF: graceful shutdown, no orphan browsers.
+    // stdin EOF or broken stdout: graceful shutdown, no orphan browsers.
     drop(tx);
     daemon.shutdown().await;
     let _ = writer.await;
+    if stdout_broken {
+        return Err("stdout pipe closed".into());
+    }
     Ok(())
 }
 

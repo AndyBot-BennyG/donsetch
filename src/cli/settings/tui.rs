@@ -70,7 +70,7 @@ impl BrowserAction {
     fn description(self) -> &'static str {
         match self {
             Self::WarmLane => {
-                "Pre-start one owned browser lane now so the next walled page escalates in milliseconds instead of waiting for a cold Chrome launch."
+                "Start one browser and check its connection. Browser reads inherit extra Chrome switches from BLADE_CHROME_FLAGS. Restart DonSeTch after changing it."
             }
             Self::StopLanes => {
                 "Shut down running warm Chrome lanes to free memory without deleting learned browser routing, cookies, or contracts."
@@ -82,10 +82,10 @@ impl BrowserAction {
                 "Clear all mined API replay contracts across every host while keeping all session cookies, cached renders, browser ledger, and warm lanes intact."
             }
             Self::ResetAllKeepCookies => {
-                "Stop all lanes and clear browser profiles, cached renders, learned ledger, and replay contracts while keeping all harvested/session cookies in v5/state.json."
+                "Stop idle lanes and clear browser profiles, cached pages, learned state and replay contracts. Keep harvested cookies. Retry after active reads finish."
             }
             Self::ResetAllFull => {
-                "Stop all lanes and wipe browser profiles, cached renders, learned ledger, replay contracts, and harvested cookies for affected hosts."
+                "Stop idle lanes and wipe browser profiles, cached pages, learned state, replay contracts and harvested cookies. Retry after active reads finish."
             }
         }
     }
@@ -292,7 +292,7 @@ impl App {
                 .file_name()
                 .map(|n| format!("installed ({})", n.to_string_lossy()))
                 .unwrap_or_else(|| "installed".into()),
-            None => "not installed yet (auto-installs on first walled fetch)".into(),
+            None => "not installed (run donsetch browser install)".into(),
         };
         self.browser_lanes_label = match crate::fetch::browser::tier() {
             Some(tier) => (0..tier.lanes())
@@ -1226,11 +1226,7 @@ impl App {
             BrowserAction::StopLanes => {
                 self.set_toast("Stopping running browser lanes...", false);
                 let handle = tokio::spawn(async {
-                    crate::fetch::browser::stop_all().await;
-                    let stopped =
-                        tokio::task::spawn_blocking(crate::fetch::browser::stop_lanes_blocking)
-                            .await
-                            .unwrap_or(0);
+                    let stopped = crate::fetch::browser::stop_all().await?;
                     Ok(format!(
                         "Stopped browser lanes ({stopped} stopped; learned state kept)"
                     ))
@@ -1262,7 +1258,7 @@ impl App {
             BrowserAction::ResetAllKeepCookies => {
                 self.set_toast("Resetting browser data (keeping cookies)...", false);
                 let handle = tokio::spawn(async {
-                    crate::fetch::browser::reset().await;
+                    crate::fetch::browser::reset().await?;
                     let mut ghost = crate::state::GhostState::load();
                     let affected = ghost.reset_browser_all();
                     let counts = crate::fetch::layer::reset_all_persisted_contracts();
@@ -1281,15 +1277,20 @@ impl App {
             BrowserAction::ResetAllFull => {
                 self.set_toast("Running full browser reset...", false);
                 let handle = tokio::spawn(async {
-                    crate::fetch::browser::reset().await;
+                    crate::fetch::browser::reset().await?;
                     let mut ghost = crate::state::GhostState::load();
-                    let affected = ghost.reset_browser_all();
-                    let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+                    let mut all_hosts = ghost.reset_browser_all();
+                    for host in crate::fetch::layer::persisted_host_inventory().into_keys() {
+                        if !all_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                            all_hosts.push(host);
+                        }
+                    }
+                    let counts = crate::fetch::layer::reset_persisted_hosts_opts(&all_hosts, false);
                     Ok(format!(
                         "Full reset: stopped lanes and cleared {} cookie(s), {} contract(s) across {} host(s)",
                         counts.cookies_removed,
                         counts.contracts_removed,
-                        affected.len()
+                        all_hosts.len()
                     ))
                 });
                 self.pending_job = Some(PendingJob {

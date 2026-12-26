@@ -19,15 +19,19 @@ pub mod reading;
 pub mod rotate;
 pub mod sys;
 pub mod tables;
+pub mod worker;
 
 use crate::extract::blocks::Block;
 use crate::extract::metadata::Meta;
 
 pub use engine::{LoadError, OutlineItem};
 
-/// Hard input ceiling (server-side fetched PDFs can be huge).
+/// Maximum PDF bytes admitted to the worker and parser.
+fn input_limit() -> u64 {
+    (crate::config::cfg().fetch.pdf_max_mb as u64) << 20
+}
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PdfFailure {
     Encrypted,
     Corrupt(String),
@@ -40,13 +44,7 @@ impl std::fmt::Display for PdfFailure {
         match self {
             PdfFailure::Encrypted => write!(f, "pdf: encrypted document (password required)"),
             PdfFailure::Corrupt(msg) => write!(f, "pdf: {msg}"),
-            PdfFailure::TooLarge(n) => {
-                write!(
-                    f,
-                    "pdf: document exceeds size limit ({} MB)",
-                    n / 1024 / 1024
-                )
-            }
+            PdfFailure::TooLarge(n) => write!(f, "pdf: document exceeds size limit ({n} bytes)"),
             PdfFailure::NotPdf => write!(f, "pdf: bytes do not look like a PDF"),
         }
     }
@@ -56,11 +54,16 @@ impl std::error::Error for PdfFailure {}
 
 /// What a fully-parsed PDF yields: blocks + trust metadata.
 #[allow(dead_code)] // outline/page_count/lang/images/fonts wire into MCP meta
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParsedPdf {
     pub blocks: Vec<Block>,
     pub meta: Meta,
     pub outline: Vec<OutlineItem>,
     pub page_count: usize,
+    /// Pages attempted before the configured page cap.
+    pub pages_attempted: usize,
+    /// Loaded pages whose scan or broken text layer still needs OCR.
+    pub unread_pages: usize,
     /// Agent-visible notes (scanned pages, unsupported lanes...).
     pub notes: Vec<String>,
     /// Language code ("en", "ja", ...), best-effort.
@@ -77,7 +80,7 @@ pub struct ParsedPdf {
 }
 
 /// One page's extraction outcome, surfaced to the agent.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageMeta {
     /// 0-based page index.
     pub page: usize,
@@ -113,15 +116,12 @@ fn pdf_date(raw: &Option<String>) -> Option<String> {
 
 /// Parse `bytes` into DonSift blocks with full honesty flags.
 pub fn parse(bytes: &[u8]) -> Result<ParsedPdf, PdfFailure> {
-    parse_with(bytes, engine::MAX_PAGES)
+    parse_with(bytes, crate::config::cfg().fetch.pdf_max_pages)
 }
 
 /// `parse` with the per-document page cap chosen by the caller.
 pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, PdfFailure> {
-    // [fetch] pdf_max_mb (legacy DONSETCH_PDF_MAX_MB); validation
-    // enforces 1..=4096 at load, so this is always >= 1 MB.
-    let limit = crate::config::cfg().fetch.pdf_max_mb * 1024 * 1024;
-    if bytes.len() > limit {
+    if bytes.len() as u64 > input_limit() {
         return Err(PdfFailure::TooLarge(bytes.len()));
     }
 
@@ -135,6 +135,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let mut raw_chars_total = 0usize;
     let mut all_widgets: Vec<(usize, forms::FormWidget)> = Vec::new();
     let mut rotated_pages = 0usize;
+    let mut page_rotations: std::collections::HashMap<usize, f32> =
+        std::collections::HashMap::new();
     let (raw, ()) = match engine::load_document(bytes, &opts, |input| {
         let engine::PageInput {
             chars,
@@ -148,8 +150,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         // Orientation canonicalization: one pipeline for every frame.
         let mut chars = chars;
         let rot = rotate::canonicalize(&mut chars);
-        if rot.is_some() {
+        if let Some(q) = rot {
             rotated_pages += 1;
+            page_rotations.insert(chars.index, q);
         }
         let bitmap = match (rot, bitmap) {
             (Some(q), Some(b)) => {
@@ -192,6 +195,11 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         pages.push(pl);
     }) {
         Ok((r, _)) => (r, ()),
+        Err(LoadError::Limit) => {
+            return Err(PdfFailure::Corrupt(
+                "document resource limit reached".into(),
+            ));
+        }
         Err(LoadError::Encrypted) => return Err(PdfFailure::Encrypted),
         Err(LoadError::NotPdf) => return Err(PdfFailure::NotPdf),
         Err(LoadError::Corrupt(code)) => {
@@ -223,7 +231,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 )
             })
             .count();
-        sample.chars().count() > 0 && cjk * 10 > sample.chars().count()
+        cjk * 10 > sample.chars().count()
     };
     // Rec-space arbitration: FONT NAMES are the honest script signal
     // (they survive broken ToUnicode maps; glyph codepoints don't).
@@ -288,6 +296,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             needs_ocr.push(p.index);
         }
     }
+    let ocr_candidates = needs_ocr.len();
     let mut ocr_pages = 0usize;
     let mut ocr_conf_sum = 0f32;
     let mut ocr_conf_pages = 0usize;
@@ -313,6 +322,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 for pi in &needs_ocr {
                     let pixels = match engine::rasterize_page_at(bytes, *pi, 150.0) {
                         Ok(pixels) => pixels,
+                        Err(LoadError::Limit) => {
+                            return Err(PdfFailure::Corrupt("document pixel limit reached".into()));
+                        }
                         Err(e) => {
                             if crate::config::cfg().debug.pdf {
                                 crate::diag!("[ocr] rasterize failed: {e:?}");
@@ -320,19 +332,52 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                             break;
                         }
                     };
-                    let Some(bmp) = &pixels else {
+                    let Some(raw_bmp) = pixels else {
                         continue;
+                    };
+                    // Match Pass 1 orientation so OCR reads upright text and
+                    // maps coordinates onto the canonicalized page frame.
+                    let bmp = if let Some(&q) = page_rotations.get(pi) {
+                        let quarters = (q / 90.0).round() as i32;
+                        let (w, h, buf) = rotate::rotate_bitmap_quarters(
+                            raw_bmp.w,
+                            raw_bmp.h,
+                            &raw_bmp.buf,
+                            quarters,
+                        );
+                        let (pw, ph) = if quarters.rem_euclid(2) == 1 {
+                            (raw_bmp.page_h_pt, raw_bmp.page_w_pt)
+                        } else {
+                            (raw_bmp.page_w_pt, raw_bmp.page_h_pt)
+                        };
+                        pixels::PageBitmap {
+                            w,
+                            h,
+                            buf,
+                            page_w_pt: pw,
+                            page_h_pt: ph,
+                        }
+                    } else {
+                        raw_bmp
                     };
                     // `pi` is a document page index, but `pages` holds only
                     // the pages that loaded: after a page PDFium could not
                     // load, a page's position is no longer its index.
-                    let Some(at) = pages.iter().position(|p| p.index == *pi) else {
+                    let Ok(at) = pages.binary_search_by_key(pi, |p| p.index) else {
                         continue;
                     };
                     let t0 = std::time::Instant::now();
                     let hint = decided_hint.unwrap_or(script_hint);
-                    match ocr::ocr_page(bmp, hint) {
+                    match ocr::ocr_page(&bmp, hint) {
                         Ok((olines, kind)) if !olines.is_empty() => {
+                            let (pw, ph) = (bmp.page_w_pt, bmp.page_h_pt);
+                            let pc = ocr::lines_to_chars(&olines, *pi, pw, ph);
+                            let mut pl = layout::assemble(pc);
+                            // Tiny boxes and unmapped glyphs can leave no readable
+                            // text. Keep the original layer and its partial status.
+                            if pl.lines.is_empty() {
+                                continue;
+                            }
                             // First page of a cascaded doc locks the winner.
                             if decided_hint.is_none() {
                                 decided_hint = Some(kind);
@@ -351,10 +396,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                             ocr_conf_sum += conf;
                             ocr_conf_pages += 1;
                             ocr_page_conf.insert(*pi, conf);
-                            let (pw, ph) = (pages[at].width, pages[at].height);
-                            let pc = ocr::lines_to_chars(&olines, *pi, pw, ph);
-                            let mut pl = layout::assemble(pc);
-                            pl.fusion = pages[at].fusion.clone();
+                            pl.fusion = pages[at].fusion.take();
                             if let Some(f) = pl.fusion.as_mut() {
                                 f.garbage_ratio = 1.0;
                             }
@@ -390,7 +432,12 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if raw.pages_read < raw.page_count {
+    if raw.pages_read < raw.page_count && pages.len() < raw.pages_read {
+        notes.push(format!(
+            "document has {} pages; only the first {} were attempted (per-document page cap)",
+            raw.page_count, raw.pages_read
+        ));
+    } else if raw.pages_read < raw.page_count {
         notes.push(format!(
             "document has {} pages; the first {} were read (per-document page cap)",
             raw.page_count, raw.pages_read
@@ -406,10 +453,17 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             "{ocr_pages} page(s) were OCR'd (no usable text layer); mean recognition confidence {:.0}% : read numbers and proper nouns with care",
             mean * 100.0
         ));
-    } else if ocr_failed && !needs_ocr.is_empty() {
+    }
+    if ocr_failed {
         notes.push(format!(
-            "{} page(s) have no usable text layer and OCR was unavailable/failed (download issue); content there is missing",
-            needs_ocr.len()
+            "{} page(s) have no usable text layer and OCR was unavailable or failed",
+            ocr_candidates - ocr_pages
+        ));
+    }
+    if pages.len() < raw.pages_read {
+        notes.push(format!(
+            "{} PDF page(s) failed to load",
+            raw.pages_read - pages.len()
         ));
     }
 
@@ -438,7 +492,11 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             raw.page_count
         ));
     }
-    if pages.iter().all(|p| p.lines.is_empty()) && images == 0 && raw.page_count > 0 {
+    if all_widgets.is_empty()
+        && pages.iter().all(|p| p.lines.is_empty())
+        && images == 0
+        && raw.page_count > 0
+    {
         notes.push("no extractable text found in this PDF".to_string());
     }
     if rotated_pages > 0 {
@@ -518,6 +576,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 font: 0,
                 glyphs: 8,
                 order: u32::MAX / 2,
+                hyphen: None,
                 page: p.index,
             };
             let pos = ordered
@@ -534,6 +593,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             raw.page_count
         ));
     }
+
+    layout::confirm_hyphens(&mut ordered_by_page);
 
     // Font context across the document.
     let all_lines: Vec<&layout::Line> = ordered_by_page.iter().flat_map(|v| v.iter()).collect();
@@ -596,6 +657,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         meta,
         outline: raw.outline,
         page_count: raw.page_count,
+        pages_attempted: raw.pages_read,
+        unread_pages: ocr_candidates - ocr_pages,
         notes,
         lang: lang_info.code.clone(),
         lang_info,

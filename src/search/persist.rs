@@ -104,14 +104,17 @@ pub(crate) fn load_cache_disk() -> CacheMap {
     };
     let now_wall = now_unix();
     for (key, written, results, total, reports, quality) in entries {
-        // TTL is intent + recency keyed. Handles both modern keys
-        // (`{query}|{intent}|lang={tag}` / `byok|{query}|{intent}|lang={tag}`)
-        // and legacy two-part keys (`{query}|{intent}` / `byok|{query}|{intent}`).
+        // TTL is intent + recency keyed. The shared parser handles
+        // source-aware local keys, BYOK keys and legacy formats.
         let (qpart, intent) = super::parse_cache_key(&key);
         if !key.starts_with("byok|") && quality.confidence != super::quality::Confidence::High {
             continue;
         }
-        let ttl = cache_ttl(intent, qpart);
+        let ttl = if key.starts_with("byok|") {
+            cache_ttl(intent, qpart)
+        } else {
+            super::merged_ttl(intent, qpart, &reports)
+        };
         // A write time ahead of the clock (the clock was set back)
         // gives no usable age: drop rather than serve as fresh.
         // checked_sub, not `-`: std documents that Instant - Duration
@@ -197,6 +200,9 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
     for (e, t) in h.trust {
         trust.insert(e, t.clamp(0.2, 2.0));
     }
+    for (k, t) in h.trust_intent {
+        trust_intent.insert(k, t.clamp(0.2, 2.0));
+    }
     // Anti-amnesia: a store that has engine-global trust but no
     // per-intent samples (v1 files, or a fresh v2 write) seeds every
     // intent from the engine-global EWMA so a restart never re-learns
@@ -215,9 +221,6 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
                     .or_insert(*t);
             }
         }
-    }
-    for (k, t) in h.trust_intent {
-        trust_intent.insert(k, t.clamp(0.2, 2.0));
     }
     let now_wall = now_unix();
     for (e, (n, last)) in h.failures {
@@ -574,18 +577,17 @@ pub(crate) fn observe_outcome_miss(map: &mut OutcomeMap, class: &str, host: &str
 /// that chronically misses probes or yields thin pages is a weak
 /// source for the next click too.
 pub(crate) fn apply_outcome_demote(results: &mut [Merged], outcomes: &OutcomeMap) {
-    if !crate::config::cfg().search.outcome_feedback {
+    if !crate::config::cfg().search.outcome_feedback || outcomes.is_empty() {
         return;
     }
     for r in results.iter_mut() {
         let host = super::rank::host_of(&r.url);
         let key = quality_host_key(&host);
+        let suffix = format!("|{key}");
         let worst = outcomes
             .iter()
             .filter(|(k, q)| {
-                k.ends_with(&format!("|{key}"))
-                    && q.samples >= OUTCOME_MIN_SAMPLES
-                    && q.ewma <= 0.40
+                k.ends_with(&suffix) && q.samples >= OUTCOME_MIN_SAMPLES && q.ewma <= 0.40
             })
             .map(|(_, q)| q.ewma)
             .fold(None::<f32>, |acc, e| Some(acc.map_or(e, |a: f32| a.min(e))));
@@ -981,6 +983,34 @@ mod tests {
             !lost_a_second(cache_age) && !lost_a_second(streak_age),
             "{real:?} passed over five load/save runs, but the reloaded ages are: \
              cache entry {cache_age:?}, quarantine streak {streak_age:?}"
+        );
+    }
+
+    #[test]
+    fn cached_source_age_survives_merge_and_restart() {
+        let news = format!("release news|{}", Intent::News.code());
+        let web = format!("rust macros|{}", Intent::Web.code());
+        save_fresh_cache(&[&news, &web]);
+        let mut stored = load_cache_disk();
+        for (_, _, _, reports, _) in stored.values_mut() {
+            reports.push(EngineReport {
+                engine: "bing".into(),
+                profile: None,
+                status: "cached".into(),
+                hits: 1,
+                ms: 0,
+                egress: "cache".into(),
+                requests: 0,
+                cache_age_ms: Some(110_000),
+            });
+        }
+        save_cache_disk(&stored);
+        backdate(&cache_path().unwrap(), 15, cache_times);
+        let loaded = load_cache_disk();
+        assert!(loaded.contains_key(&web));
+        assert!(
+            !loaded.contains_key(&news),
+            "the news source is 125 seconds old"
         );
     }
 

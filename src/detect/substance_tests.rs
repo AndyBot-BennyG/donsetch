@@ -17,6 +17,25 @@ const FOOTER: &str = r#"<footer><a href="/about">About</a><a href="/help">Help</
 <p>© 2026 Example Inc. All rights reserved.</p></footer>"#;
 
 #[test]
+fn reports_of_past_or_quoted_errors_are_readable_but_active_notices_still_count() {
+    for prose in [
+        "Yesterday the API was temporarily unavailable during maintenance. This report explains how service was restored.",
+        "The browser showed “access denied” because the old installation had the wrong permissions.",
+    ] {
+        assert_eq!(
+            verdict(&format!("<article><p>{prose}</p></article>")),
+            Verdict::Content
+        );
+    }
+    assert_eq!(
+        verdict(
+            "<main><p>The service was temporarily unavailable yesterday. Please try again later.</p></main>"
+        ),
+        Verdict::Notice
+    );
+}
+
+#[test]
 fn an_auth_word_in_a_title_is_the_article_not_a_gate() {
     let prose = "Password managers store credentials behind one master key. ".repeat(12);
     for heading in [
@@ -642,4 +661,33 @@ fn a_korean_business_footer_alone_is_not_content() {
         "<main><h1>서비스 안내</h1><p>이 서비스는 연구와 글쓰기를 돕는 인공지능 도우미입니다. 질문을 입력하면 답변을 받을 수 있습니다.</p></main>",
     );
     assert_eq!(verdict(&page), Verdict::Content);
+}
+
+// A replayed answer is rendered under a heading the fetcher writes itself.
+// The host name in it is not an entry of the list, nor a figure.
+#[test]
+fn the_heading_over_a_replayed_answer_is_not_content() {
+    // The markup of `donsetch_fetch::mine::render_html`.
+    let replay = |host: &str, titles: &[&str]| {
+        let mark = donsetch_fetch::mine::SYNTHETIC_HEADING_ATTR;
+        let items: String = titles
+            .iter()
+            .map(|title| format!("<li><article><h2>{title}</h2></article></li>"))
+            .collect();
+        verdict(&format!(
+            "<body><main><h1 {mark}>replay {host}</h1><ul>{items}</ul></main></body>"
+        ))
+    };
+    for host in ["localhost", "127.0.0.1"] {
+        let menu = [
+            "Home",
+            "Documentation",
+            "Contact",
+            "Project history",
+            "User manual",
+        ];
+        assert!(!replay(host, &menu).is_content(), "{host}");
+        let list = ["Project history", "User manual", "Parts list"];
+        assert!(replay(host, &list).is_content(), "{host}");
+    }
 }
