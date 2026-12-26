@@ -1252,7 +1252,9 @@ mod tests {
         }
         // Every connected client pays for the schema on every turn.
         let bytes = mcp_schema(tool).to_string().len();
-        assert!(bytes < 3_600, "web_fetch schema grew to {bytes} bytes");
+        // Upstream budget is 3_600; the fork's `raw` and `proxy` params add
+        // about 150 bytes, so the fork budget is 3_800 (fork patch).
+        assert!(bytes < 3_800, "web_fetch schema grew to {bytes} bytes");
     }
 
     #[test]
