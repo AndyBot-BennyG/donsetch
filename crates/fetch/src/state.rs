@@ -196,7 +196,12 @@ impl State {
 
     /// The state in `path`; a missing or unreadable file is an empty state.
     pub fn load_from(path: &std::path::Path) -> Self {
-        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let raw = read_state(path).unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("fetch state read failed: {e}");
+            }
+            String::new()
+        });
         let mut state: State = serde_json::from_str(&raw).unwrap_or_default();
         if state.version == 0 {
             state.version = 1;
@@ -224,21 +229,53 @@ impl State {
             &after.credentials,
         );
         fold_shared(&mut self.mints, &before.mints, &after.mints);
-        for (vendor, counts) in &after.vendor_priors {
-            for (identity, count) in counts {
-                let was = before
-                    .vendor_priors
-                    .get(vendor)
-                    .and_then(|seen| seen.get(identity))
+        // Fold both increments (from `record`) and decays/removals (from
+        // `record_wall`) over the union of `(vendor, identity)` keys so
+        // refused identities actually lose vendor-prior rank across calls.
+        let mut vendors: std::collections::HashSet<&str> =
+            before.vendor_priors.keys().map(String::as_str).collect();
+        vendors.extend(after.vendor_priors.keys().map(String::as_str));
+        for vendor in vendors {
+            let before_counts = before.vendor_priors.get(vendor);
+            let after_counts = after.vendor_priors.get(vendor);
+            let mut idents: std::collections::HashSet<&str> = before_counts
+                .into_iter()
+                .flat_map(|m| m.keys().map(String::as_str))
+                .collect();
+            idents.extend(
+                after_counts
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            );
+            for identity in idents {
+                let was = before_counts
+                    .and_then(|m| m.get(identity))
                     .copied()
                     .unwrap_or(0);
-                if *count > was {
+                let now = after_counts
+                    .and_then(|m| m.get(identity))
+                    .copied()
+                    .unwrap_or(0);
+                if now > was {
                     *self
                         .vendor_priors
-                        .entry(vendor.clone())
+                        .entry(vendor.to_string())
                         .or_default()
-                        .entry(identity.clone())
-                        .or_default() += count - was;
+                        .entry(identity.to_string())
+                        .or_default() += now - was;
+                } else if now < was {
+                    let drop_by = was - now;
+                    if let Some(counts) = self.vendor_priors.get_mut(vendor) {
+                        if let Some(slot) = counts.get_mut(identity) {
+                            *slot = slot.saturating_sub(drop_by);
+                            if *slot == 0 {
+                                counts.remove(identity);
+                            }
+                        }
+                        if counts.is_empty() {
+                            self.vendor_priors.remove(vendor);
+                        }
+                    }
                 }
             }
         }
@@ -587,21 +624,36 @@ impl State {
             .is_some_and(|per_identity| per_identity.contains_key(identity))
     }
 
-    /// Remove a credential and the cookies it minted.
+    /// Remove a credential and the cookies it minted (including same-site
+    /// parent-domain buckets where `Domain=.example.com` cookies are stored).
     pub fn drop_credential(&mut self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
         let removed = self
             .credentials
-            .get_mut(host)
+            .get_mut(&host)
             .map(Arc::make_mut)
             .and_then(|per_identity| per_identity.remove(identity));
         if let Some(credential) = removed {
             if let Some(cookies) = self
                 .cookies
-                .get_mut(host)
+                .get_mut(&host)
                 .map(Arc::make_mut)
                 .and_then(|per_identity| per_identity.get_mut(identity))
             {
                 cookies.retain(|cookie| !credential.names.contains(&cookie.name));
+            }
+            for parent in parent_domains_same_site(&host) {
+                if let Some(cookies) = self
+                    .cookies
+                    .get_mut(&parent)
+                    .map(Arc::make_mut)
+                    .and_then(|per_identity| per_identity.get_mut(identity))
+                {
+                    cookies.retain(|cookie| {
+                        !(credential.names.contains(&cookie.name)
+                            && cookie_domain_matches(cookie.domain.as_deref(), &parent, &host))
+                    });
+                }
             }
         }
     }
@@ -661,21 +713,32 @@ impl State {
         self.drop_credential(host, identity);
     }
 
-    /// Wait long enough that this origin is not asked twice in a burst.
-    /// Returns the milliseconds slept; the caller counts them against its deadline.
-    pub fn pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+    /// Reserve the minimum spacing for `host` and return the clamped wait in
+    /// milliseconds without sleeping, so callers can wait with cancellation
+    /// and deadline bounds.
+    pub fn reserve_pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+        if minimum_ms <= 0 {
+            return 0;
+        }
         let now = now_ms();
         let last = self
             .origins
             .get(host)
             .map(|state| state.last_ms)
             .unwrap_or(0);
-        let wait = (last + minimum_ms - now).max(0);
+        let wait = (last + minimum_ms - now).clamp(0, minimum_ms);
         if let Some(state) = self.origins.get_mut(host).map(Arc::make_mut) {
             state.last_ms = now + wait;
         } else {
             Arc::make_mut(self.origins.entry(host.to_string()).or_default()).last_ms = now + wait;
         }
+        wait
+    }
+
+    /// Wait long enough that this origin is not asked twice in a burst.
+    /// Returns the milliseconds slept; the caller counts them against its deadline.
+    pub fn pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+        let wait = self.reserve_pace(host, minimum_ms);
         if wait > 0 {
             std::thread::sleep(std::time::Duration::from_millis(wait as u64));
         }
@@ -794,15 +857,23 @@ impl State {
         let host = host.to_ascii_lowercase();
         let now = now_unix();
         for mut cookie in cookies {
-            let (bucket, normalized_domain) =
-                cookie_storage_target(&host, cookie.domain.as_deref());
+            if !cookie_prefix_valid(&cookie) {
+                continue;
+            }
+            let Some((bucket, normalized_domain)) =
+                cookie_storage_target(&host, cookie.domain.as_deref())
+            else {
+                continue;
+            };
             cookie.domain = normalized_domain;
             let per_identity = Arc::make_mut(self.cookies.entry(bucket.clone()).or_default())
                 .entry(identity.to_string())
                 .or_default();
             let new_path = cookie.path.as_deref().unwrap_or("/");
             match per_identity.iter_mut().find(|known| {
-                known.name == cookie.name && known.path.as_deref().unwrap_or("/") == new_path
+                known.name == cookie.name
+                    && known.domain == cookie.domain
+                    && known.path.as_deref().unwrap_or("/") == new_path
             }) {
                 Some(slot) => *slot = cookie,
                 None => per_identity.push(cookie),
@@ -1069,24 +1140,76 @@ fn parent_domains_same_site(host: &str) -> Vec<String> {
     out
 }
 
+/// RFC 6265bis §5.4 cookie name prefixes:
+/// - `__Secure-`: must carry `Secure`.
+/// - `__Host-`: must carry `Secure`, no `Domain` attribute, and `Path=/`.
+pub(crate) fn cookie_prefix_valid_parts(
+    name: &str,
+    secure: bool,
+    domain: Option<&str>,
+    path: Option<&str>,
+) -> bool {
+    let bytes = name.as_bytes();
+    if bytes
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"__secure-"))
+        && !secure
+    {
+        return false;
+    }
+    if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"__host-"))
+    {
+        let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
+        if !secure || has_domain || path != Some("/") {
+            return false;
+        }
+    }
+    true
+}
+
+fn cookie_prefix_valid(cookie: &StoredCookie) -> bool {
+    cookie_prefix_valid_parts(
+        &cookie.name,
+        cookie.secure,
+        cookie.domain.as_deref(),
+        cookie.path.as_deref(),
+    )
+}
+
 /// Validate a cookie's `Domain` attribute against the setting `host` (RFC 6265
-/// §5.1.3 + eTLD+1 boundary). Returns `(storage_bucket, normalized_domain)`.
-fn cookie_storage_target(host: &str, domain: Option<&str>) -> (String, Option<String>) {
+/// §5.1.3, §5.3 steps 5–6, + eTLD+1 boundary).
+///
+/// Returns `Some((storage_bucket, normalized_domain))` when valid, or `None`
+/// when an explicit `Domain` does not domain-match `host`, crosses the site
+/// boundary, or names a public suffix — rejecting the cookie instead of
+/// misfiling it as a host-only cookie under the wrong host.
+pub(crate) fn cookie_storage_target(
+    host: &str,
+    domain: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let host_lc = host.to_ascii_lowercase();
     let Some(raw) = domain.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (host.to_string(), None);
+        return Some((host_lc, None));
     };
-    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
-        return (host.to_string(), None);
-    }
     let norm = raw.trim_start_matches('.').to_ascii_lowercase();
+    if host_lc.parse::<std::net::IpAddr>().is_ok() || host_lc.starts_with('[') {
+        let bare_host = host_lc.trim_matches(['[', ']']);
+        let bare_norm = norm.trim_matches(['[', ']']);
+        return (bare_norm == bare_host).then_some((host_lc, None));
+    }
     if norm.is_empty() || !norm.contains('.') {
-        return (host.to_string(), None);
+        return None;
     }
-    let host_covers = host == norm || host.ends_with(&format!(".{norm}"));
-    if !host_covers || site_of(&norm) != site_of(host) {
-        return (host.to_string(), None);
+    // RFC 6265 §5.3 step 5: reject cookies scoped to a public suffix itself
+    // (e.g. `Domain=.co.uk`, `Domain=.github.io`, `Domain=.pages.dev`).
+    psl::domain_str(&norm)?;
+    let host_covers = host_lc == norm || host_lc.ends_with(&format!(".{norm}"));
+    if !host_covers || site_of(&norm) != site_of(&host_lc) {
+        return None;
     }
-    (norm.clone(), Some(format!(".{norm}")))
+    Some((norm.clone(), Some(format!(".{norm}"))))
 }
 
 /// True when a cookie stored under `stored_host` with `cookie_domain` may be
@@ -1100,40 +1223,24 @@ fn cookie_domain_matches(
         return stored_host == request_host;
     };
     let norm = raw.trim_start_matches('.').to_ascii_lowercase();
-    if norm.is_empty() || !norm.contains('.') || site_of(&norm) != site_of(request_host) {
+    if norm.is_empty()
+        || !norm.contains('.')
+        || psl::domain_str(&norm).is_none()
+        || site_of(&norm) != site_of(request_host)
+    {
         return false;
     }
     request_host == norm || request_host.ends_with(&format!(".{norm}"))
 }
 
-/// The site a host belongs to, for ordering priors only: its last two labels,
-/// or three under a two-letter country code whose second level is a short
-/// generic one (`bbc.co.uk`, `abc.net.au`). An IP address is its own site.
+/// Registrable site (eTLD+1) of `host` using the Public Suffix List so shared
+/// hosting suffixes (`github.io`, `pages.dev`, `vercel.app`, `co.uk`, `me.uk`,
+/// etc.) stay isolated across tenants. An IP address is its own site.
 pub(crate) fn site_of(host: &str) -> &str {
     if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let keep = match labels.as_slice() {
-        [.., second, tld]
-            if tld.len() == 2
-                && matches!(
-                    *second,
-                    "co" | "com" | "net" | "org" | "ac" | "gov" | "edu" | "ne" | "or" | "go"
-                ) =>
-        {
-            3
-        }
-        _ => 2,
-    };
-    if labels.len() <= keep {
-        return host;
-    }
-    let skip: usize = labels[..labels.len() - keep]
-        .iter()
-        .map(|label| label.len() + 1)
-        .sum();
-    &host[skip..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 /// RFC 6265 §5.1.4: a cookie path covers the request path when they are equal,
@@ -1249,6 +1356,10 @@ impl State {
         path: &std::path::Path,
         known: Option<FileStamp>,
     ) -> (State, Option<FileStamp>) {
+        if let Err(e) = state_directory(path) {
+            eprintln!("fetch state directory unavailable: {e}");
+            return (self.clone(), None);
+        }
         let _lock = FileLock::take(path);
         let mut merged = match known {
             // Folding our changes onto the base they were made from is exactly
@@ -1267,9 +1378,6 @@ impl State {
     }
 
     fn write(&self, path: &std::path::Path) -> bool {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let Ok(raw) = serde_json::to_vec(self) else {
             return false;
         };
@@ -1304,6 +1412,98 @@ impl FileStamp {
     }
 }
 
+// Do not chmod arbitrary V5_STATE parents (they can be shared, e.g. /tmp).
+fn state_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    #[cfg(unix)]
+    if path.ends_with("v5/state.json") {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        if dir.metadata()?.permissions().mode() & 0o077 != 0 {
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_state(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.read(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other(
+                "expected a private regular state file",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        if path.ends_with("v5/state.json") {
+            state_directory(path)?;
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn state_permissions_hold_across_replace_and_upgrade() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root =
+        std::env::temp_dir().join(format!("private-state-{}-{}", std::process::id(), now_ms()));
+    let path = root.join("v5/state.json");
+    let state = State::default();
+    for _ in 0..2 {
+        assert!(state.save_merged_known(&state, &path, None).1.is_some());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    read_state(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let link = root.join("link");
+    symlink(&path, &link).unwrap();
+    assert!(read_state(&link).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Write `bytes` to `path` whole or not at all: a uniquely named sibling is
 /// written, then renamed over `path`, so a reader sees the old file or the new
 /// one, never a part. False when the file could not be replaced.
@@ -1313,7 +1513,23 @@ pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> bool {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp{}-{n}", std::process::id()));
     let temporary = path.with_file_name(name);
-    if std::fs::write(&temporary, bytes).is_err() {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.create_new(true).write(true).open(&temporary) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("fetch cache temporary file: {e}");
+            return false;
+        }
+    };
+    let result = std::io::Write::write_all(&mut file, bytes);
+    drop(file);
+    if let Err(e) = result {
+        eprintln!("fetch cache write: {e}");
         let _ = std::fs::remove_file(&temporary);
         return false;
     }
@@ -1763,7 +1979,8 @@ mod tests {
         assert_eq!(site_of("www.example.com"), "example.com");
         assert_eq!(site_of("example.com"), "example.com");
         assert_eq!(site_of("news.bbc.co.uk"), "bbc.co.uk");
-        assert_eq!(site_of("a.b.github.io"), "github.io");
+        assert_eq!(site_of("a.b.example.org"), "example.org");
+        assert_eq!(site_of("a.b.github.io"), "b.github.io");
         assert_eq!(site_of("10.0.0.1"), "10.0.0.1");
         assert_eq!(site_of("localhost"), "localhost");
         let mut state = State::default();
@@ -1979,7 +2196,8 @@ mod tests {
         assert!(apex_hdr.contains("apex_only=2"), "{apex_hdr}");
         assert!(!apex_hdr.contains("www_only"), "{apex_hdr}");
 
-        // Forged public-suffix (.co.uk) and cross-site (.other.com) cookies stay host-only.
+        // Forged public-suffix (.co.uk, .github.io) and cross-site (.other.com)
+        // cookies are rejected outright per RFC 6265 §5.3 steps 5-6.
         state.store_cookies(
             "bbc.co.uk",
             "chrome-local",
@@ -1990,6 +2208,19 @@ mod tests {
                 path: Some("/".into()),
                 expires_unix: None,
                 secure: false,
+                http_only: false,
+            }],
+        );
+        state.store_cookies(
+            "attacker.github.io",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "gh_psl".into(),
+                value: "evil".into(),
+                domain: Some(".github.io".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
                 http_only: false,
             }],
         );
@@ -2011,9 +2242,86 @@ mod tests {
             None
         );
         assert_eq!(
+            state.cookie_header_for("https://bbc.co.uk/", "chrome-local"),
+            None
+        );
+        assert_eq!(
+            state.cookie_header_for("https://victim.github.io/", "chrome-local"),
+            None
+        );
+        assert_eq!(
+            state.cookie_header_for("https://attacker.github.io/", "chrome-local"),
+            None
+        );
+        assert_eq!(
             state.cookie_header_for("https://other.com/", "chrome-local"),
             None
         );
+        assert!(!state
+            .cookie_header_for("https://www.reuters.com/", "chrome-local")
+            .unwrap_or_default()
+            .contains("cross_bad"));
+
+        // RFC 6265bis __Secure- and __Host- prefix enforcement.
+        state.store_cookies(
+            "prefix.test",
+            "chrome-local",
+            vec![
+                StoredCookie {
+                    name: "__Secure-bad".into(),
+                    value: "1".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: false,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Secure-good".into(),
+                    value: "2".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-bad-domain".into(),
+                    value: "3".into(),
+                    domain: Some(".prefix.test".into()),
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-bad-path".into(),
+                    value: "4".into(),
+                    domain: None,
+                    path: Some("/sub".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-good".into(),
+                    value: "5".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+            ],
+        );
+        let prefix_hdr = state
+            .cookie_header_for("https://prefix.test/sub", "chrome-local")
+            .expect("valid prefixed cookies stored");
+        assert!(prefix_hdr.contains("__Secure-good=2"), "{prefix_hdr}");
+        assert!(prefix_hdr.contains("__Host-good=5"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Secure-bad"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Host-bad-domain"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Host-bad-path"), "{prefix_hdr}");
 
         // Resetting www.reuters.com clears both host-only and covering .reuters.com cookies.
         assert!(state.forget_all_cookies_for_host("www.reuters.com") >= 1);
@@ -2085,5 +2393,152 @@ mod tests {
             .cookie_names("www.reddit.com", "chrome-local")
             .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absorb_propagates_vendor_prior_decay_and_drop_credential_evicts_parent_domain_cookie() {
+        let mut shared = State::default();
+        shared.record_wall(
+            "a.test",
+            Some("plain"),
+            "challenge",
+            Some("cloudflare"),
+            &[],
+        );
+        shared.record("a.test", "okhttp", "content", true, 120.0);
+        assert_eq!(
+            shared
+                .vendor_priors
+                .get("cloudflare")
+                .and_then(|m| m.get("okhttp"))
+                .copied(),
+            Some(1)
+        );
+
+        // Worker sees a wall on okhttp -> decays count from 1 -> 0 and removes it.
+        let before = shared.clone();
+        let mut after = before.clone();
+        after.record_wall(
+            "b.test",
+            Some("okhttp"),
+            "challenge",
+            Some("cloudflare"),
+            &[],
+        );
+        shared.absorb(&before, &after);
+        assert!(
+            shared
+                .vendor_priors
+                .get("cloudflare")
+                .and_then(|m| m.get("okhttp"))
+                .is_none(),
+            "absorb must propagate vendor_priors decay/removal from record_wall"
+        );
+
+        // Domain-scoped clearance cookie stored in parent bucket `.example.com`
+        // must be evicted by `drop_credential("www.example.com", ...)`, while
+        // host-only apex cookies remain distinct from domain-scoped ones.
+        let clearance = StoredCookie {
+            name: "cf_clearance".into(),
+            value: "dead-token".into(),
+            domain: Some(".example.com".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+        };
+        let host_only = StoredCookie {
+            name: "sid".into(),
+            value: "apex-only".into(),
+            domain: None,
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: false,
+        };
+        let domain_sid = StoredCookie {
+            name: "sid".into(),
+            value: "sub-shared".into(),
+            domain: Some(".example.com".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: false,
+        };
+        shared.store_cookies(
+            "www.example.com",
+            "chrome-local",
+            vec![clearance.clone(), domain_sid],
+        );
+        shared.store_cookies("example.com", "chrome-local", vec![host_only]);
+        // Both host-only and domain-scoped `sid` coexist in the apex bucket.
+        assert_eq!(
+            shared
+                .cookies
+                .get("example.com")
+                .and_then(|m| m.get("chrome-local"))
+                .map(|v| v.iter().filter(|c| c.name == "sid").count()),
+            Some(2)
+        );
+
+        shared.mint_recorded(
+            "www.example.com",
+            "chrome-local",
+            "cloudflare",
+            &[clearance],
+            now_unix(),
+        );
+        shared.drop_credential("www.example.com", "chrome-local");
+        let hdr = shared
+            .cookie_header_for("https://www.example.com/", "chrome-local")
+            .unwrap_or_default();
+        assert!(
+            !hdr.contains("cf_clearance="),
+            "drop_credential must evict parent-domain clearance cookie: {hdr}"
+        );
+        assert!(
+            hdr.contains("sid=sub-shared"),
+            "unrelated domain cookie must be preserved: {hdr}"
+        );
+    }
+
+    #[test]
+    fn cookie_prefix_check_does_not_panic_on_multibyte_utf8_names() {
+        assert!(cookie_prefix_valid_parts(
+            "日本語クッキー名",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "abcdef日本語",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(!cookie_prefix_valid_parts(
+            "__Secure-tok",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "__Secure-tok",
+            true,
+            None,
+            Some("/")
+        ));
+        assert!(!cookie_prefix_valid_parts(
+            "__Host-tok",
+            true,
+            Some("example.com"),
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "__Host-tok",
+            true,
+            None,
+            Some("/")
+        ));
     }
 }

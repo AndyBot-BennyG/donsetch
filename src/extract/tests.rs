@@ -1667,6 +1667,117 @@ fn dedup_badge_text() {
 // ════════════════════════════════════════════════════════════
 
 #[test]
+fn layout_names_cannot_hide_a_content_landmark() {
+    let story = "Copy the archive to a different device before you start. Make sure that you can read the backup and check the complete file list before deleting any files.";
+    let other = "We have an outage scheduled next week in the engineering building. All services in other locations will run normally. Contact support if you have any questions.";
+    for (attr, tag) in [
+        ("id='top'", "div"),
+        ("id='header'", "main"),
+        ("id='bottom'", "article"),
+        ("class='fixed-sidebar'", "main"),
+        ("class='shared-layout'", "div role='main'"),
+    ] {
+        let html = format!(
+            "<div {attr}><{tag}><p>{story} {story}</p></{}></div><div><p>{other}</p></div>",
+            tag.split_whitespace().next().unwrap()
+        );
+        let r = extract_html(&html);
+        assert!(r.markdown.contains(story), "{attr}: {}", r.markdown);
+        assert!(!r.markdown.contains(other), "{attr}: {}", r.markdown);
+    }
+    let r = extract_html(&format!(
+        "<article id='legal'><p>{story}</p></article><div id='bottom'>{}</div>",
+        other.repeat(8)
+    ));
+    assert!(r.markdown.contains(story));
+    assert!(!r.markdown.contains(other));
+}
+
+#[test]
+fn notes_next_to_the_content_container_stay_with_the_article() {
+    let html = r#"<article>
+        <aside role="note"><p>Read before upgrading.</p></aside>
+        <div class="content"><p>First export the data to a separate device. Make sure that you can read the backup and check the complete file list before deleting any files.</p></div>
+        <div role="alert">Do not erase your backup.</div>
+        <aside><p>Use a separate key.</p></aside>
+        <aside role="complementary" class="admonition"><p>Store the key securely.</p></aside>
+        <footer><p>Correction added by the author.</p></footer>
+        </article><footer><p>Site terms and conditions.</p></footer>"#;
+    let r = extract_html(html);
+    for part in [
+        "Read before",
+        "First export",
+        "Do not erase",
+        "separate key",
+        "Store the key",
+        "Correction added",
+    ] {
+        assert!(r.markdown.contains(part), "missing {part}: {}", r.markdown);
+    }
+    assert!(!r.markdown.contains("Site terms"));
+}
+
+#[test]
+fn short_linked_titles_survive_without_the_links() {
+    let html = r#"<div id="top"><div class="structItem-title"><a href="/training">Proxmox VE Trainings</a></div>
+        <div class="card-title"><a href="/zfs">ZFS pool question</a></div>
+        <p><a href="/misc">Misc</a></p></div>"#;
+    let r = extract_html(html);
+    assert!(
+        r.markdown.contains("Proxmox VE Trainings"),
+        "{}",
+        r.markdown
+    );
+    assert!(r.markdown.contains("ZFS pool question"));
+    assert!(!r.markdown.contains("Misc"));
+}
+
+#[test]
+fn a_single_paragraph_keeps_its_linked_title() {
+    let html = format!(
+        "<div class='card-title'><a href='/zfs'>ZFS</a></div><p>{}</p>",
+        "A guide to making backups of your home directory. ".repeat(5)
+    );
+    let result = extract_html(&html);
+    assert!(result.markdown.contains("ZFS"));
+    assert!(result.markdown.contains("making backups"));
+}
+
+#[test]
+fn metadata_alone_is_not_a_successful_read() {
+    for extra in [
+        "<p hidden>Hidden answer</p>",
+        "<aside class='sidebar'>No content</aside>",
+        "<div class='ad-container'><p>Buy this product today and claim your discount.</p></div>",
+    ] {
+        let result = extract_html(&format!("<title>Guide to backups</title>{extra}"));
+        assert!(result.thin, "{extra}: {}", result.markdown);
+    }
+}
+
+#[test]
+fn short_page_fallback_does_not_restore_controls_or_hidden_text() {
+    for wrapper in [
+        "aside class='sidebar'",
+        "div role='alertdialog'",
+        "div class='ad-container'",
+        "div role='alert' style='visibility: hidden'",
+    ] {
+        let r = extract_html(&format!(
+            "<article><p>Power is back.</p><{wrapper}>{}</{}></article>",
+            "Unwanted text. ".repeat(24),
+            wrapper.split_whitespace().next().unwrap()
+        ));
+        assert!(r.markdown.contains("Power is back."));
+        assert!(
+            !r.markdown.contains("Unwanted"),
+            "{wrapper}: {}",
+            r.markdown
+        );
+    }
+}
+
+#[test]
 fn junk_nav_stripped() {
     let html = r#"<html><body>
 <nav><a href="/">Home</a><a href="/blog">Blog</a><a href="/about">About</a></nav>
@@ -3049,9 +3160,7 @@ fn fallback_br_line_and_paragraph_breaks() {
     );
 }
 
-// The fetch tool parsed a PDF inline on the tokio worker; the crawl
-// used the blocking pool. One helper now serves both: a PDF body is
-// parsed off the worker under a budget, HTML goes straight through.
+// Fetch and crawl share the child process path for PDFs. HTML stays inline.
 #[tokio::test]
 async fn extract_off_worker_parses_pdf_off_the_runtime_and_html_inline() {
     let html = b"<html><head><title>T</title></head><body><article><p>Hello there, a paragraph long enough to keep.</p></article></body></html>";
@@ -3060,15 +3169,13 @@ async fn extract_off_worker_parses_pdf_off_the_runtime_and_html_inline() {
         .await
         .expect("html");
     assert!(out.markdown.contains("Hello there"));
-    // A PDF body: routed through spawn_blocking; pdfium rejects the
-    // truncated bytes, and the error must come back typed, not as a
-    // join panic.
+    // This unit test re-executes the test harness. tests/it/fetch_views.rs
+    // checks the actual child response through the product binary.
     let pdf = b"%PDF-1.4\ngarbage";
     let err = super::extract_off_worker(pdf, "application/pdf", "https://ex.com/x.pdf", &opts)
         .await
         .err();
-    // Either a typed failure or, on a lenient pdfium, an empty doc;
-    // never a panic.
+    // Only checking for a panic here.
     let _ = err;
 }
 
@@ -3726,4 +3833,215 @@ fn markdown_document_gets_nonzero_quality_title_and_fingerprint() {
     .unwrap();
     assert_eq!(empty.quality, 0.0);
     assert!(empty.fingerprint.is_none());
+}
+
+#[test]
+fn issue_507_image_only_links_and_inline_images_are_preserved() {
+    // Exact structure from kanjitisiki.com (#507): <ul><li><a><span><img alt="..."></span></a></li></ul>.
+    let html = r##"<!doctype html><html><head><title>⺗の検索結果 | 漢字辞典</title></head><body>
+    <div id="main">
+      <h1>⺗の検索結果</h1>
+      <p>「⺗」の検索結果です。</p>
+      <div class="kensaku-midasi">部首</div>
+      <ul class="kensaku kensaku-busyu">
+        <li class="kensaku-item"><a class="kensaku-card kensaku-card--imgonly" href="https://kanjitisiki.com/busyu/4kaku/02.html"><span class="kensaku-img"><img src="../busyu/busyu04-01-03.gif" alt="部首「⺗」"></span></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/busyu/4kaku/no-alt.html"><img src="../busyu/no-alt.png"></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/tracker"><img src="/px.gif" width="16" height="16"></a></li>
+        <li class="kensaku-item"><a href="#top"><img src="/arrow.png"></a></li>
+      </ul>
+      <p>Lazy diagram: <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="../busyu/lazy-diagram.png" alt="Stroke diagram"></p>
+      <p>※漢字を検索したい場合は「漢字/読み」を選択して、漢字1字、または読みを入力して検索してください。</p>
+    </div></body></html>"##;
+    let url = "https://kanjitisiki.com/search/search.php?kensaku=%E2%BA%97&how=auto";
+
+    let with_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions {
+            include_links: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        with_links
+            .markdown
+            .contains("[部首「⺗」](https://kanjitisiki.com/busyu/4kaku/02.html)"),
+        "expected alt-text image link in markdown:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        with_links
+            .markdown
+            .contains("[image](https://kanjitisiki.com/busyu/4kaku/no-alt.html)"),
+        "expected alt-less content image link in markdown:\n{}",
+        with_links.markdown
+    );
+    // Negative: tiny 16x16 icon without alt and #fragment alt-less image link stay dropped.
+    assert!(
+        !with_links
+            .markdown
+            .contains("https://kanjitisiki.com/tracker"),
+        "tiny 16x16 icon link should not appear:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        !with_links.markdown.contains("#top"),
+        "fragment alt-less image link should not appear:\n{}",
+        with_links.markdown
+    );
+    // Inline images inside <ul><li> and lazy data-src inside <p> are surfaced for image_text OCR.
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "部首「⺗」" && src == "https://kanjitisiki.com/busyu/busyu04-01-03.gif"
+        }),
+        "expected radical gif in ex.images, got: {:?}",
+        with_links.images
+    );
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "Stroke diagram" && src == "https://kanjitisiki.com/busyu/lazy-diagram.png"
+        }),
+        "expected lazy data-src image in ex.images, got: {:?}",
+        with_links.images
+    );
+
+    // Without include_links: alt text still renders, alt-less image link does not emit bare "image" noise.
+    let no_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        no_links.markdown.contains("部首「⺗」"),
+        "{}",
+        no_links.markdown
+    );
+    assert!(
+        !no_links.markdown.contains("- image\n"),
+        "{}",
+        no_links.markdown
+    );
+}
+
+#[test]
+fn source_lists_keep_html_counters_and_nested_resets() {
+    let md = extract_html(
+        r#"<article><h1>Procedure</h1>
+        <ol start="7"><li>Check the seals</li><li value="12">Open the hatch
+        <ol type="a" start="26"><li>First check</li><li>Second check</li></ol></li>
+        <li>Finish the procedure</li></ol>
+        <ol reversed><li>Third place</li><li>Second place</li><li>Winner</li></ol>
+        <ol type="I" reversed start="4"><li>First part</li><li>Next part</li></ol>
+        <ul><li value="55">Plain bullet</li></ul></article>"#,
+    )
+    .markdown;
+    for line in [
+        "7. Check the seals",
+        "12. Open the hatch",
+        "  - z. First check",
+        "  - aa. Second check",
+        "13. Finish the procedure",
+        "3. Third place\n2. Second place\n1. Winner",
+        "- IV. First part\n- III. Next part",
+        "- Plain bullet",
+    ] {
+        assert!(md.contains(line), "missing {line:?} in {md}");
+    }
+}
+
+#[test]
+fn source_lists_count_empty_items_but_skip_hidden_content() {
+    let md = extract_html(
+        r#"<article><h1>Steps</h1>
+        <ol start="-1"><li>Minus one</li><li>Zero</li><li></li>
+        <li value="invalid">Two<ul hidden><li>Hidden detail</li></ul></li>
+        <li value="9">Jump</li><li>Next</li></ol></article>"#,
+    )
+    .markdown;
+    assert!(
+        md.contains("- -1. Minus one\n0. Zero\n2. Two\n9. Jump\n10. Next"),
+        "{md}"
+    );
+    assert!(!md.contains("Hidden detail"), "{md}");
+}
+
+#[test]
+fn source_lists_count_suppressed_boxes_but_not_removed_items() {
+    let md = extract_html(
+        r#"<article><h1>Orders</h1>
+        <ol start="4"><li aria-hidden="true" value="8">Hidden reset</li>
+        <li hidden value="33">Hidden step</li><li>Continue here</li>
+        <li style="display: none !important" value="42">Removed step</li>
+        <li>Finish here</li></ol>
+        <ol reversed><li>Third place</li><li style="visibility:hidden">Hidden runner</li>
+        <li hidden>Removed runner</li><li>Winner</li></ol></article>"#,
+    )
+    .markdown;
+    assert!(md.contains("9. Continue here\n10. Finish here"), "{md}");
+    assert!(md.contains("3. Third place\n1. Winner"), "{md}");
+    assert!(!md.contains("Hidden") && !md.contains("Removed"), "{md}");
+}
+
+#[test]
+fn fidelity_hidden_descendants_do_not_leak_into_code_and_indices() {
+    let md = extract_html(
+        r#"<article><h1>Command</h1><p>Use <code>deploy<span hidden>obsolete</span></code>
+        with x<sub>1<span aria-hidden="true">stale</span></sub> as input.</p>
+        <pre>new command<span style="display:none">old command</span></pre></article>"#,
+    )
+    .markdown;
+    for hidden in ["obsolete", "stale", "old command"] {
+        assert!(!md.contains(hidden), "{md}");
+    }
+    for visible in ["deploy", "x_{1}", "new command"] {
+        assert!(md.contains(visible), "{md}");
+    }
+}
+
+#[test]
+fn source_lists_reddit_does_not_repeat_nested_steps() {
+    let html = r#"<html><body><div class="thing link" data-author="a">
+      <a class="title">A real post</a><time class="live-timestamp">1h</time>
+      <div class="usertext-body"><div class="md"><ol start="5"><li>Outer step
+      <ul><li>Nested detail</li></ul></li><li>Final step</li></ol></div></div>
+    </div></body></html>"#;
+    let md = super::reddit::extract(
+        html,
+        "https://old.reddit.com/r/rust/comments/abc/t/",
+        &ExtractOptions::default(),
+    )
+    .unwrap()
+    .markdown;
+    assert_eq!(md.matches("Nested detail").count(), 1, "{md}");
+    assert!(
+        md.contains("5. Outer step\n  - Nested detail\n6. Final step"),
+        "{md}"
+    );
+}
+
+#[test]
+fn fidelity_inline_hidden_markup_cannot_prove_a_claim() {
+    let md = extract_html(
+        r#"<article><h1>Deploy</h1><p>The current package
+        <strong hidden>obsolete build</strong><a href="/old" aria-hidden="true">deprecated link</a>
+        <code style="display:none">hidden command</code><em>works today</em>.</p>
+        <ol><li>Run <b hidden>retired step</b>the installer.</li></ol></article>"#,
+    )
+    .markdown;
+    for absent in [
+        "obsolete build",
+        "deprecated link",
+        "hidden command",
+        "retired step",
+    ] {
+        assert!(!md.contains(absent), "{md}");
+    }
+    assert!(
+        md.contains("works today") && md.contains("Run the installer."),
+        "{md}"
+    );
 }

@@ -195,12 +195,14 @@ pub async fn web_screenshot_tool(
                         crate::detect::walls::Verdict::ContentOk => "browser.error",
                     }
                 };
+                let kind = super::errors::verdict_kind(verdict, capture.http_status);
                 structured["content_ok"] = json!(false);
                 structured["code"] = json!(code);
+                structured["errorKind"] = json!(kind);
                 structured["next_action"] = json!(super::errors::next_action_for(
                     Some(verdict),
                     capture.http_status,
-                    super::errors::verdict_kind(verdict, capture.http_status),
+                    kind,
                 ));
                 format!(
                     "Captured {} ({} view, {} PNG bytes) — page returned {verdict:?} ({code})",
@@ -473,8 +475,16 @@ mod tests {
                 "/page" => html(format!(
                     "<!doctype html><title>allowed</title><p>An allowed page.</p>\
                      <img src=\"/allowed-img\"><img src=\"{denied}/img-probe\">\
-                     <script>fetch(\"{denied}/fetch-probe\").catch(() => {{}})</script>"
+                     <link rel=preconnect href='{denied}'><iframe src='{denied}/frame'></iframe>\
+                     <script>fetch('{denied}/fetch-probe').catch(() => {{}});\
+                     new WebSocket('{denied}/ws'.replace('http:', 'ws:'));\
+                     new Worker('/worker.js'); new SharedWorker('/shared.js');\
+                     navigator.serviceWorker.register('/service.js')</script>"
                 )),
+                "/worker.js" | "/shared.js" | "/service.js" => (
+                    "200 OK\r\nContent-Type: application/javascript".into(),
+                    format!("fetch('{denied}{path}').catch(()=>{{}}); fetch('/ok{path}');"),
+                ),
                 "/allowed-img" => text("allowed"),
                 _ => text("no such fixture"),
             })
@@ -489,7 +499,17 @@ mod tests {
             assert_eq!(structured["ok"], true, "{structured}");
             assert_eq!(structured["url"], format!("{allowed}/page"));
             let served = allowed_log.lock().unwrap().clone();
-            assert!(served.iter().any(|p| p == "/allowed-img"), "{served:?}");
+            for expected in [
+                "/allowed-img",
+                "/ok/worker.js",
+                "/ok/shared.js",
+                "/ok/service.js",
+            ] {
+                assert!(
+                    served.iter().any(|p| p == expected),
+                    "{expected} missing: {served:?}"
+                );
+            }
             assert_eq!(
                 denied_requests,
                 Vec::<String>::new(),

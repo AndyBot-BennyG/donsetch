@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{
@@ -118,6 +118,9 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
     let daemon = Arc::new(Daemon::new().await.map_err(|e| e.to_string())?);
     daemon.start_prober();
 
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    let bound_port = listener.local_addr()?.port();
+
     let (stop_streams, stopping) = watch::channel(false);
     let state = HttpState {
         daemon: Arc::clone(&daemon),
@@ -127,7 +130,7 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
         auth_token,
         timeout,
         cors_enabled,
-        bound: Bound::new(&host, port),
+        bound: Bound::new(&host, bound_port),
         stopping,
     };
 
@@ -153,11 +156,12 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
     };
     let app = app.with_state(state);
 
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     if auth_enabled {
-        crate::diag!("[mcp] HTTP server listening on http://{host}:{port} (bearer auth enabled)");
+        crate::diag!(
+            "[mcp] HTTP server listening on http://{host}:{bound_port} (bearer auth enabled)"
+        );
     } else {
-        crate::diag!("[mcp] HTTP server listening on http://{host}:{port}");
+        crate::diag!("[mcp] HTTP server listening on http://{host}:{bound_port}");
     }
 
     let signals = stop_signals();
@@ -341,10 +345,13 @@ fn request_allowed(
     cors_enabled: bool,
     bound: &Bound,
 ) -> Result<(), &'static str> {
-    if let Some(origin) = headers.get("origin") {
+    for origin in headers.get_all("origin") {
         let origin = origin.to_str().unwrap_or("");
         let loopback_origin = origin
             .split_once("://")
+            .filter(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
             .and_then(|(_, rest)| split_host_port(rest))
             .is_some_and(|(host, _)| is_loopback_name(host));
         if !cors_enabled && !loopback_origin {
@@ -353,14 +360,19 @@ fn request_allowed(
     }
     // A browser always sends Host and a rebound name needs one, so
     // only a Host that is present and foreign is refused.
-    if bound.loopback
-        && let Some(raw) = headers.get("host")
-    {
-        let Some((host, port)) = raw.to_str().ok().and_then(split_host_port) else {
-            return Err("host not allowed");
-        };
-        if !is_loopback_name(host) || port.is_some_and(|p| p != bound.port) {
-            return Err("host not allowed");
+    if bound.loopback {
+        let mut seen_host = false;
+        for raw in headers.get_all("host") {
+            if seen_host {
+                return Err("host not allowed");
+            }
+            seen_host = true;
+            let Some((host, port)) = raw.to_str().ok().and_then(split_host_port) else {
+                return Err("host not allowed");
+            };
+            if !is_loopback_name(host) || port.is_some_and(|p| p != bound.port) {
+                return Err("host not allowed");
+            }
         }
     }
     Ok(())
@@ -589,6 +601,13 @@ impl HttpState {
     }
 }
 
+async fn read_request(body: Body, deadline: Duration) -> Result<Bytes, StatusCode> {
+    tokio::time::timeout(deadline, axum::body::to_bytes(body, 2 << 20))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
+}
+
 /// JSON-RPC request handler.
 ///
 /// Accepts MCP JSON-RPC requests via POST and returns responses. Every
@@ -596,7 +615,7 @@ impl HttpState {
 /// initialize, ping, tools/list and tools/call (fetch, search, crawl)
 /// all work identically on both transports. See the module docs for
 /// the session and cancellation model.
-async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: Body) -> Response {
     // Origin and Host first: a browser page or a rebound name gets a
     // 403 before anything is parsed. Then the auth gate: applies to
     // /mcp only; /health stays open for probes.
@@ -607,12 +626,28 @@ async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: B
         return rpc_error(StatusCode::UNAUTHORIZED, -32000, "unauthorized");
     }
 
+    // Body is a stream. Extracting Bytes in the signature would let unauthenticated
+    // clients allocate and hold the full buffer before any of the checks above.
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let Ok(slot) = READS.try_acquire() else {
+        return rpc_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            -32000,
+            "request capacity reached",
+        );
+    };
+    let body = match read_request(body, Duration::from_secs(10)).await {
+        Ok(body) => body,
+        Err(status) => return rpc_error(status, -32000, "could not read request body"),
+    };
     // Parse before dispatch: malformed bodies get a JSON-RPC -32700
     // envelope instead of a bare transport-layer 400.
     let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return rpc_error(StatusCode::BAD_REQUEST, -32700, "Parse error"),
     };
+    drop(body);
+    drop(slot);
     let line = req.to_string();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let is_notification = req.get("id").is_none();
@@ -665,7 +700,6 @@ async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: B
     // them for the life of the call so the forwarder never blocks.
     let (progress_tx, progress_rx) = mpsc::channel::<String>(256);
     let _sink = spawn_progress_sink(progress_rx);
-    let request_id = req.get("id").and_then(cancel_key);
 
     let outcome = tokio::time::timeout(
         state.timeout,
@@ -675,21 +709,20 @@ async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: B
 
     let mut response = match outcome {
         Err(_) => {
-            // Timed out: drop any registry entry so the id can be
-            // reused without leaking a dead watch sender.
-            if let Some(rid) = request_id
-                && let Some(sender) = cancels
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&rid)
-            {
-                drop(sender);
-            }
-            rpc_error(
+            // Dropping the handler cancels only its own registration.
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            (
                 StatusCode::GATEWAY_TIMEOUT,
-                -32603,
-                &format!("request timed out after {}s", state.timeout.as_secs()),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32603,
+                        "message": format!("request timed out after {}s", state.timeout.as_secs())
+                    }
+                })),
             )
+                .into_response()
         }
         Ok(Some(resp_line)) => {
             let resp: Value = serde_json::from_str(&resp_line).unwrap_or_else(|_| {
@@ -734,6 +767,26 @@ fn resolve_cancels(state: &HttpState, sid: Option<&str>) -> CancelMap {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn admission_bounds_size_and_read_time() {
+        let slow =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            read_request(slow, Duration::from_millis(5))
+                .await
+                .unwrap_err(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        let budget = Duration::from_secs(1);
+        assert_eq!(
+            read_request(Body::from(vec![0; (2 << 20) + 1]), budget)
+                .await
+                .unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(read_request(Body::from("{}"), budget).await.unwrap(), "{}");
+    }
 
     fn headers_with_bearer(token: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();

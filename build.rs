@@ -180,18 +180,42 @@ fn main() {
             }
         }
     } else {
-        println!("cargo:rustc-link-lib=static=pdfium");
         match os.as_str() {
             "linux" => {
-                // Bundled namespace-mangled libc++ satisfies pdfium's internal
-                // std::__Cr::* references without touching the host runtime.
-                println!("cargo:rustc-link-lib=static=c++");
-                println!("cargo:rustc-link-lib=static=c++abi");
+                // Static PDFium (Chromium 149) and embedded V8 (158+) both
+                // statically link Abseil (`absl::container_internal::*`) and
+                // ICU (`icu_78::*`) from different Chromium milestones.
+                // Relink `libpdfium.a` + its bundled `libc++.a` / `libc++abi.a`
+                // into a single isolated archive exporting ONLY the C API
+                // symbols declared in `src/pdf/sys.rs`, so PDFium and V8 never
+                // collide or violate C++ ODR at link or runtime.
+                let out_dir = PathBuf::from(env::var("OUT_DIR").expect("no OUT_DIR"));
+                if isolate_linux_pdfium(&manifest, &libdir, &out_dir) {
+                    println!("cargo:rustc-link-search=native={}", out_dir.display());
+                    println!("cargo:rustc-link-lib=static=pdfium_isolated");
+                } else {
+                    println!("cargo:rustc-link-lib=static=pdfium");
+                    println!("cargo:rustc-link-lib=static=c++");
+                    println!("cargo:rustc-link-lib=static=c++abi");
+                }
                 println!("cargo:rustc-link-lib=dylib=pthread");
                 println!("cargo:rustc-link-lib=dylib=dl");
                 println!("cargo:rustc-link-lib=dylib=m");
             }
             "macos" => {
+                // Static PDFium (Chromium 149) and embedded V8 (158+) both
+                // statically bundle Abseil (`absl::container_internal::*`) and
+                // ICU (`icu_78::*`) from different Chromium milestones. Apple's
+                // linker emits duplicate-symbol warnings and mixes both ABIs in
+                // the final binary unless PDFium's internal symbols are localized
+                // to the C API declared in `src/pdf/sys.rs`.
+                let out_dir = PathBuf::from(env::var("OUT_DIR").expect("no OUT_DIR"));
+                if isolate_macos_pdfium(&manifest, &libdir, &out_dir, &arch) {
+                    println!("cargo:rustc-link-search=native={}", out_dir.display());
+                    println!("cargo:rustc-link-lib=static=pdfium_isolated");
+                } else {
+                    println!("cargo:rustc-link-lib=static=pdfium");
+                }
                 println!("cargo:rustc-link-lib=dylib=c++");
                 for f in ["CoreGraphics", "CoreFoundation", "CoreText", "AppKit"] {
                     println!("cargo:rustc-link-lib=framework={}", f);
@@ -481,23 +505,342 @@ fn crel_capable_lld() -> Option<Option<PathBuf>> {
     Some((first.as_ref() != Some(&dir)).then_some(dir))
 }
 
-/// `<sysroot>/lib/rustlib/<host>/bin/gcc-ld`: the directory where the toolchain
-/// keeps an `ld.lld` for a compiler driver to find through `-B`.
-fn toolchain_lld_dir() -> Option<PathBuf> {
+/// `<sysroot>` and `<sysroot>/lib/rustlib/<host>/bin` from the active `rustc`.
+fn toolchain_paths() -> Option<(PathBuf, PathBuf)> {
     let rustc = env::var_os("RUSTC")?;
     let host = env::var("HOST").ok()?;
     let out = Command::new(rustc)
         .args(["--print", "sysroot"])
         .output()
         .ok()?;
-    let sysroot = String::from_utf8(out.stdout).ok()?;
-    let dir = PathBuf::from(sysroot.trim())
-        .join("lib")
-        .join("rustlib")
-        .join(host)
-        .join("bin")
-        .join("gcc-ld");
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let bin = sysroot.join("lib").join("rustlib").join(host).join("bin");
+    Some((sysroot, bin))
+}
+
+/// `<sysroot>/lib/rustlib/<host>/bin/gcc-ld`: the directory where the toolchain
+/// keeps an `ld.lld` for a compiler driver to find through `-B`.
+fn toolchain_lld_dir() -> Option<PathBuf> {
+    let (_, bin) = toolchain_paths()?;
+    let dir = bin.join("gcc-ld");
     dir.join("ld.lld").is_file().then_some(dir)
+}
+
+/// Parse every `pub fn <name>(` inside `unsafe extern "C" { ... }` in `src/pdf/sys.rs`.
+fn pdfium_ffi_symbols(sys_rs: &Path) -> Vec<String> {
+    let text = fs::read_to_string(sys_rs).expect("read src/pdf/sys.rs");
+    let Some(start) = text.find("unsafe extern \"C\"") else {
+        panic!("src/pdf/sys.rs missing `unsafe extern \"C\"` block");
+    };
+    let mut syms = Vec::new();
+    for line in text[start..].lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !syms.contains(&name) {
+                syms.push(name);
+            }
+        }
+    }
+    syms.sort();
+    assert!(
+        !syms.is_empty(),
+        "found zero PDFium FFI symbols in src/pdf/sys.rs"
+    );
+    syms
+}
+
+fn prepend_ld_library_path(cmd: &mut Command, lib_dir: &Path) {
+    let mut paths = vec![lib_dir.to_path_buf()];
+    if let Some(existing) = env::var_os("LD_LIBRARY_PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    if let Ok(joined) = env::join_paths(paths) {
+        cmd.env("LD_LIBRARY_PATH", joined);
+    }
+}
+
+fn file_stamp(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{}:{mtime}", path.display(), m.len())
+        }
+        Err(_) => format!("{}:missing", path.display()),
+    }
+}
+
+/// Merge `libpdfium.a`, `libc++.a`, and `libc++abi.a` on Linux into one
+/// relocatable object and localize every symbol except the PDFium C API from
+/// `src/pdf/sys.rs`. Keeps PDFium's Abseil/ICU/libc++ strictly internal so it
+/// never collides with embedded V8 (`deno_core` / `v8 158+`).
+fn isolate_linux_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path) -> bool {
+    let sys_rs = manifest.join("src").join("pdf").join("sys.rs");
+    println!("cargo:rerun-if-changed={}", sys_rs.display());
+
+    let pdfium_a = libdir.join("libpdfium.a");
+    let cxx_a = libdir.join("libc++.a");
+    let cxxabi_a = libdir.join("libc++abi.a");
+    if !pdfium_a.is_file() || !cxx_a.is_file() || !cxxabi_a.is_file() {
+        return false;
+    }
+
+    let syms = pdfium_ffi_symbols(&sys_rs);
+    let archive_path = out_dir.join("libpdfium_isolated.a");
+    let stamp_path = out_dir.join("libpdfium_isolated.stamp");
+    let stamp = format!(
+        "v1\n{}\n{}\n{}\n{}\n",
+        file_stamp(&pdfium_a),
+        file_stamp(&cxx_a),
+        file_stamp(&cxxabi_a),
+        syms.join(",")
+    );
+    if archive_path.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        return true;
+    }
+
+    let (sysroot_lib, lld_path, lld_needs_flavor, objcopy_path) = match toolchain_paths() {
+        Some((sysroot, bin)) => {
+            let rust_lld = bin.join("rust-lld");
+            let rust_objcopy = bin.join("rust-objcopy");
+            if rust_lld.is_file() && rust_objcopy.is_file() {
+                (Some(sysroot.join("lib")), rust_lld, true, rust_objcopy)
+            } else {
+                (
+                    None,
+                    PathBuf::from("ld.lld"),
+                    false,
+                    PathBuf::from("llvm-objcopy"),
+                )
+            }
+        }
+        None => (
+            None,
+            PathBuf::from("ld.lld"),
+            false,
+            PathBuf::from("llvm-objcopy"),
+        ),
+    };
+
+    let merged_o = out_dir.join("pdfium_merged.o");
+    let isolated_o = out_dir.join("pdfium_isolated.o");
+    let exports_txt = out_dir.join("pdfium_exports.txt");
+    let archive_tmp = out_dir.join("libpdfium_isolated.a.tmp");
+    let _ = fs::remove_file(&merged_o);
+    let _ = fs::remove_file(&isolated_o);
+    let _ = fs::remove_file(&archive_tmp);
+
+    fs::write(&exports_txt, format!("{}\n", syms.join("\n"))).expect("write pdfium_exports.txt");
+
+    // 1. Relocatable partial link pulling only objects reachable from our FFI symbols.
+    let mut link = Command::new(&lld_path);
+    if let Some(lib) = &sysroot_lib {
+        prepend_ld_library_path(&mut link, lib);
+    }
+    if lld_needs_flavor {
+        link.args(["-flavor", "gnu"]);
+    }
+    link.args(["-r", "-o"]).arg(&merged_o);
+    for sym in &syms {
+        link.arg("-u").arg(sym);
+    }
+    link.arg(&pdfium_a).arg(&cxx_a).arg(&cxxabi_a);
+    let out = link.output().expect("run rust-lld -r for PDFium isolation");
+    if !out.status.success() {
+        panic!(
+            "donsetch build: rust-lld -r failed isolating PDFium:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Localize every internal symbol (Abseil, ICU, libc++) while keeping the C API global,
+    //    and drop `.llvm_addrsig` so even older GNU `ar` (Ubuntu 22.04) indexes the object cleanly.
+    let mut copy = Command::new(&objcopy_path);
+    if let Some(lib) = &sysroot_lib {
+        prepend_ld_library_path(&mut copy, lib);
+    }
+    copy.arg(format!("--keep-global-symbols={}", exports_txt.display()))
+        .arg("--remove-section=.llvm_addrsig")
+        .arg(&merged_o)
+        .arg(&isolated_o);
+    let out = copy
+        .output()
+        .expect("run rust-objcopy for PDFium isolation");
+    let _ = fs::remove_file(&merged_o);
+    if !out.status.success() {
+        panic!(
+            "donsetch build: rust-objcopy failed isolating PDFium:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Archive into `libpdfium_isolated.a` (try `ar`, fallback `llvm-ar`).
+    let mut archived = false;
+    let mut last_err = String::new();
+    for archiver in ["ar", "llvm-ar"] {
+        if let Ok(out) = Command::new(archiver)
+            .args(["rcs"])
+            .arg(&archive_tmp)
+            .arg(&isolated_o)
+            .output()
+        {
+            if out.status.success() {
+                archived = true;
+                break;
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+        }
+    }
+    let _ = fs::remove_file(&isolated_o);
+    if !archived {
+        let _ = fs::remove_file(&archive_tmp);
+        panic!("donsetch build: failed to archive libpdfium_isolated.a: {last_err}");
+    }
+
+    fs::rename(&archive_tmp, &archive_path).expect("rename libpdfium_isolated.a");
+    let _ = fs::write(&stamp_path, stamp);
+    true
+}
+
+/// Relink `libpdfium.a` on macOS into a single relocatable Mach-O object whose
+/// only external symbols are the C API functions declared in `src/pdf/sys.rs`.
+/// Prevents Chromium 149 PDFium's bundled Abseil and ICU (`icu_78::*`) from
+/// colliding with embedded V8 (`deno_core` / `v8 158+`).
+fn isolate_macos_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path, arch: &str) -> bool {
+    if !env::var("HOST").is_ok_and(|h| h.contains("apple-darwin")) {
+        return false;
+    }
+
+    let macho_arch = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => return false,
+    };
+
+    let sys_rs = manifest.join("src").join("pdf").join("sys.rs");
+    println!("cargo:rerun-if-changed={}", sys_rs.display());
+
+    let pdfium_a = libdir.join("libpdfium.a");
+    if !pdfium_a.is_file() {
+        return false;
+    }
+
+    let default_min = if macho_arch == "arm64" {
+        "11.0"
+    } else {
+        "10.12"
+    };
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let min_ver = env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_min.to_string());
+    let sdk_ver = Command::new("xcrun")
+        .args(["--show-sdk-version"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| min_ver.clone());
+
+    // Mach-O C symbols carry a leading underscore.
+    let syms: Vec<String> = pdfium_ffi_symbols(&sys_rs)
+        .into_iter()
+        .map(|s| format!("_{s}"))
+        .collect();
+    let archive_path = out_dir.join("libpdfium_isolated.a");
+    let stamp_path = out_dir.join("libpdfium_isolated.stamp");
+    let stamp = format!(
+        "v2-macos\n{macho_arch}\n{min_ver}\n{sdk_ver}\n{}\n{}\n",
+        file_stamp(&pdfium_a),
+        syms.join(",")
+    );
+    if archive_path.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        return true;
+    }
+
+    let isolated_o = out_dir.join("pdfium_isolated.o");
+    let exports_txt = out_dir.join("pdfium_exports.txt");
+    let archive_tmp = out_dir.join("libpdfium_isolated.a.tmp");
+    let _ = fs::remove_file(&isolated_o);
+    let _ = fs::remove_file(&archive_tmp);
+
+    fs::write(&exports_txt, format!("{}\n", syms.join("\n"))).expect("write pdfium_exports.txt");
+
+    // 1. Relocatable link pulling only archive members reachable from our FFI
+    //    symbols and localizing every other defined symbol (Abseil, ICU, etc.).
+    //    Apple's arm64 linker requires `-platform_version` even for `-r`, and
+    //    emitting it on x86_64 avoids `no platform load command found` warnings.
+    let mut link = Command::new("ld");
+    link.args([
+        "-r",
+        "-arch",
+        macho_arch,
+        "-platform_version",
+        "macos",
+        &min_ver,
+        &sdk_ver,
+        "-exported_symbols_list",
+    ])
+    .arg(&exports_txt)
+    .arg("-o")
+    .arg(&isolated_o);
+    for sym in &syms {
+        link.arg("-u").arg(sym);
+    }
+    link.arg(&pdfium_a);
+    let out = link.output().expect("run ld -r for macOS PDFium isolation");
+    if !out.status.success() {
+        panic!(
+            "donsetch build: ld -r failed isolating macOS PDFium:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Archive into `libpdfium_isolated.a`.
+    let mut archived = false;
+    let mut last_err = String::new();
+    for archiver in ["ar", "llvm-ar"] {
+        if let Ok(out) = Command::new(archiver)
+            .args(["rcs"])
+            .arg(&archive_tmp)
+            .arg(&isolated_o)
+            .output()
+        {
+            if out.status.success() {
+                archived = true;
+                break;
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+        }
+    }
+    let _ = fs::remove_file(&isolated_o);
+    if !archived {
+        let _ = fs::remove_file(&archive_tmp);
+        panic!("donsetch build: failed to archive macOS libpdfium_isolated.a: {last_err}");
+    }
+
+    fs::rename(&archive_tmp, &archive_path).expect("rename libpdfium_isolated.a");
+    let _ = fs::write(&stamp_path, stamp);
+    true
 }
 
 /// The LLVM major version of the lld at `path`, from "LLD 22.1.8 (...)" (a distro

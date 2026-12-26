@@ -146,7 +146,11 @@ fn number_value(raw: &str) -> Option<f64> {
                 None
             } else {
                 let digits_after = raw[last_at + last.len_utf8()..].len();
-                (point && digits_after != 3).then_some(last_at)
+                let int_part = &raw[..last_at];
+                // Leading zero (e.g. `0.003`, `0,125`) is always a decimal,
+                // never a thousands separator.
+                (point && (digits_after != 3 || int_part == "0" || int_part.starts_with('0')))
+                    .then_some(last_at)
             }
         }
     };
@@ -158,15 +162,15 @@ fn number_value(raw: &str) -> Option<f64> {
             plain.push('.');
         }
     }
-    plain.parse().ok()
+    let value: f64 = plain.parse().ok()?;
+    // Do not turn an out-of-range price into zero or infinity.
+    (value.is_finite() && (value != 0.0 || !plain.bytes().any(|b| matches!(b, b'1'..=b'9'))))
+        .then_some(value)
 }
 
-/// Every spelling of the number `x` (at most six decimals): digits grouped by
-/// threes with any common separator or none, and a decimal part with either
-/// point and optional trailing zeros. Three decimals collapsed `$0.0116` into
-/// `$0.012`, so a pricing probe matched the wrong amount.
+/// Common grouping and decimal separators, preserving even sub-cent rates.
 fn number_pattern(x: f64) -> String {
-    let fixed = format!("{x:.6}");
+    let fixed = x.to_string();
     let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
     let frac = frac.trim_end_matches('0');
     let mut groups: Vec<&str> = Vec::new();
@@ -205,8 +209,8 @@ fn value_pattern(value: f64, with_currency: bool, percent: bool) -> Option<Strin
     if !percent {
         for (times, words, letter, bare) in MAGNITUDES {
             let x = value / times;
-            let thousandths = x * 1000.0;
-            if x < 0.1 || x >= 1e12 || (thousandths - thousandths.round()).abs() > 1e-6 {
+            let thousandths = value / (times / 1000.0);
+            if x < 0.1 || x >= 1e12 || thousandths.fract() != 0.0 {
                 continue;
             }
             let mut names: Vec<String> = words.iter().map(|word| word.to_string()).collect();
@@ -218,7 +222,7 @@ fn value_pattern(value: f64, with_currency: bool, percent: bool) -> Option<Strin
             }
             forms.push(format!(
                 r"{}\s*(?:{})\b",
-                number_pattern(x),
+                number_pattern(thousandths / 1000.0),
                 names.join("|")
             ));
         }
@@ -258,13 +262,23 @@ pub(super) fn amounts(phrase: &str) -> Vec<Found> {
         let Some(number) = number_value(num) else {
             continue;
         };
-        let grouped = num.contains([',', '.', '\u{a0}', '\u{202f}', '\''])
-            && number_value(num).is_some_and(|value| value >= 1000.0);
+        let grouped = num.contains([',', '.', '\u{a0}', '\u{202f}', '\'']) && number >= 1000.0;
         let long = num.chars().all(|c| c.is_ascii_digit()) && num.len() >= 5;
         if currency.is_none() && magnitude.is_none() && !percent && !grouped && !long {
             continue;
         }
-        let value = number * magnitude.unwrap_or(1.0);
+        // Shift the decimal before rounding to binary. Multiplying an
+        // already rounded price can introduce spurious trailing digits.
+        let value = match magnitude {
+            Some(times) => {
+                let exponent = (times as u64).ilog10();
+                let Ok(value) = format!("{number}e{exponent}").parse::<f64>() else {
+                    continue;
+                };
+                value
+            }
+            None => number,
+        };
         let Some(mut pattern) = value_pattern(value, currency.is_some(), percent) else {
             continue;
         };
@@ -417,6 +431,8 @@ mod tests {
         assert_eq!(number_value("1.234,56"), Some(1234.56));
         assert_eq!(number_value("1,234.56"), Some(1234.56));
         assert_eq!(number_value("12\u{a0}000"), Some(12000.0));
+        assert_eq!(number_value("0.003"), Some(0.003));
+        assert_eq!(number_value("0,125"), Some(0.125));
     }
 
     #[test]
@@ -426,5 +442,14 @@ mod tests {
         assert!(amounts("order 1234567890123456").is_empty());
         assert_eq!(value_pattern(1_234_567_890_123_456.0, false, false), None);
         assert_eq!(value_pattern(1e16, false, true), None);
+    }
+
+    #[test]
+    fn small_rates_never_round_to_zero_or_a_neighbor() {
+        assert!(matches("$0.00000012", "USD 0.00000012 per unit"));
+        assert!(!matches("$0.00000012", "$0 per unit"));
+        assert!(!matches("$0.00000089", "$0.000001 per unit"));
+        assert!(matches("$1.0001M", "USD 1,000,100"));
+        assert!(!matches("$1000000.000001", "USD 1M"));
     }
 }
