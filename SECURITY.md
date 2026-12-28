@@ -45,6 +45,10 @@ DonSeTch is a local MCP server that fetches web pages, searches the web, and cra
 
 From a trusted checkout with the release tag fetched, run `just verify-release v5.7.17`. This uses Python 3.11+, Git with SSH signing support, and an authenticated GitHub CLI. It checks the GitHub attestations against this repository, the CI workflow on `master` and the tag’s commit. The attested manifest binds a one-use SSH public key to that commit. The verifier checks the signed tag with that key, then verifies all five archives, the individual file hashes and the CycloneDX inventory of locked Rust packages and shipped files.
 
+If a Mac build finishes later, the first signed manifest explicitly lists its archive under `deferred`. Only those files can appear in `checksums-darwin.json`. This second manifest and its inventory must verify against the same workflow, version and commit. Full verification requires all five archives. The first publication and its signatures stay unchanged.
+
+While a Mac is queued, `just verify-primary <tag>` runs the same checks on every archive in the first publication. It names any Mac archives excluded from the check. Use `just verify-release <tag>` to cover those downloads too.
+
 For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/ci.yml --source-ref refs/heads/master`. To check an installed copy, compare `sha256sum /path/to/donsetch` with the file hash in the verified manifest for that platform. A checksum downloaded alongside an archive alone cannot authenticate it.
 
 ### Who publishes what
@@ -52,7 +56,7 @@ For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R d
 The release workflow signs the tag and publishes from `master` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. Only `dondai44423` can push directly to `master`. The [public rulesets](https://github.com/dondai44423/donsetch/rules) require a current [code owner](.github/CODEOWNERS) review and a passing `gate` check for other contributors. Nobody can force-push or delete `master`, move a `v*` tag or delete one. Published fixes get a new version.
 
 - The npm maintainer is `dondai1234`. The publish job verifies the tag and manifest before embedding the hashes in `package.json` under `donsetchRelease`. Check `npm view donsetch@5.7.17 dist.attestations` for registry provenance. The publishing workflow requires a short-lived GitHub identity. If npm rejects it, the job fails and retains a signed package for [manual recovery](CONTRIBUTING.md#ci--releases-githubworkflowsciyml). The workflow has no npm token fallback. The launcher checks both the downloaded archive and files reused from the package or cache. An explicit absolute `DONSETCH_BINARY` or an existing installation found on PATH is operator-managed.
-- The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
+- The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. For an explicitly deferred Mac archive only, they and the npm launcher check `donsetch@<version>-darwin.0` for the matching version and source commit. This metadata package runs no installation code. The launcher can save the verified hashes beside a writable package. A read-only installation checks the registry once per process. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
 - The image workflow verifies the same two Linux archives and attaches BuildKit provenance and an SBOM. Check `gh attestation verify oci://ghcr.io/dondai44423/donsetch:5.7.17 -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/docker-publish.yml`.
 
 These checks depend on the repository, trusted build jobs, npm registry and your local machine. They cannot detect a malicious change already accepted into the build or protect a machine another user can modify as you. GitHub attestations do not grant Apple notarization. DonSeTch leaves Gatekeeper quarantine flags intact.
@@ -81,7 +85,7 @@ There is no telemetry endpoint. The data sent depends on the command.
 
 | Operation | Destination and data |
 |---|---|
-| Fetch, crawl and screenshot | Requested sites, their redirects, page resources and selected interfaces receive requests. Browsers also load site scripts. Configured proxies see destination addresses. |
+| Fetch, crawl and screenshot | Requested sites, their redirects, page resources and selected interfaces receive requests. Browsers also load site scripts. Configured proxies see destinations. With [proxy DNS](docs/proxies.md#who-resolves-the-destination) enabled, each proxy must block names that resolve to private networks. |
 | Search | Queries go to the [enabled sources and providers](docs/tools.md#search), including keyless endpoints. Use `donsetch search --sources` to inspect the installed set. Reading results contacts their sites. |
 | Diagnostics | The stealth check contacts `tls.peet.ws`. Proxy tests query `api.ipify.org` through the chosen proxy. |
 | Install and update | GitHub release feeds, API and asset hosts supply versions and archives. npm supplies package metadata and pins. Optional standalone Bladebro installation uses a fixed GitHub release verified against built-in digests. |

@@ -1,5 +1,38 @@
 # Changelog
 
+## [5.8.7] - 2026-12-27
+
+### Fixed
+
+- Proxies that require the CONNECT hostname to match the TLS server name can now resolve destinations. Enable `proxy.remote_dns` only when all selected proxies block private DNS answers. Local IP checks remain the default (#546, thanks to @asychev).
+- Local proxies named `localhost` can relay public pages with private access disabled. Turning off environment proxies also ignores ambient `NO_PROXY`.
+- Browser tunnels and checks for saved cookies and replay requests respect the configured proxy. Switching DNS modes separates cached pages and connections.
+- `doctor` and fetch errors distinguish an interrupted tunnel from certificate verification failures. Rejected proxy URLs no longer print credentials.
+- `proxy check` verifies HTTPS and a valid exit IP, includes configured pool entries and checks the HTTPS forward proxy when the pool is empty. CONNECT failures report the HTTP status and oversized proxy headers are rejected.
+
+## [5.8.6] - 2026-12-26
+
+### Fixed
+
+- PDF columns with aligned lines now read one column at a time. Phrase checks can find sentences that previously mixed text from both columns (#545, thanks to Marco Giamberduca, @MarcoG57).
+- Vertical Japanese text written with upright characters reads down the right column first and keeps sideways numbers.
+- PDF tables keep long numeric IDs paired, separate widely spaced cells in scans and use drawn borders to keep wrapped text in its row.
+- PDF reads preserve sign-in instructions and tables of field names. Phrase checks ignore the source URL, file metadata and reader notices.
+- A PDF page over the character limit now makes the read partial. Later pages remain readable, and a missing phrase stays unverified.
+
+### Performance
+
+- Full reads reuse the document in memory. PDF pages skip unnecessary column detection and searches for split words.
+
+### Releases
+
+- Pull requests no longer wait for a Mac. Linux, Windows, npm and container releases can ship while Mac runners are queued. Late Mac downloads use separately verified checksums tied to the same release commit.
+- On macOS, an updater older than 5.8.6 can miss a delayed download. Once the archive is available, upgrade with `npm install -g donsetch@latest` or update the Hermes plugin.
+
+### Dependencies
+
+- Updated httpdate to 1.0.4, tar to 0.4.47, psl to 2.1.282 and deno_core to 0.415.0 (#543, #544).
+
 ## [5.8.5] - 2026-12-25
 
 ### Fixed

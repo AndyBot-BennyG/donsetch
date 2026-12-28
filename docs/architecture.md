@@ -12,7 +12,7 @@ The product at the root (`src/`) uses the fetch engine in `crates/fetch/`. A [te
 | DonSift | HTML extraction, typed content blocks, section breadcrumbs, reading views, link handles | [src/extract](../src/extract/) |
 | DonSeek | Query compilation, keyless source planning, family RRF, BM25+/RM3/LTR ranking, source ledger | [src/search](../src/search/) |
 | DonTread | Site model (`map`), topic-first planner (`plan`), v5 executor & durable jobs (`run`/`resume`), digest & `pN` handles (`get`), dossier delta (`diff`) | [src/crawl](../src/crawl/) |
-| DonSheet | PDFium glyph + pixel fusion, reading order, tables, AcroForms, optional PP-OCR | [src/pdf](../src/pdf/) |
+| DonSheet | PDFium text, paths and pixels, reading order, tables, AcroForms, optional PP-OCR | [src/pdf](../src/pdf/) |
 | Browser | Throwaway Chromium screenshots, `doctor --stealth --parity` captures, and the tier-2 render lanes (owned Bladebro browsers) | [src/browser](../src/browser/), [src/fetch/browser](../src/fetch/browser/) |
 | MCP | Stdio (with crash supervisor) and Streamable HTTP transports, client compatibility folding | [src/mcp](../src/mcp/) |
 
@@ -37,7 +37,7 @@ Each profile bundles TLS, HTTP/2 settings, header set/order, and client hints. W
 
 No browser process, CSS cascade, layout, or raster runs here. Before booting V8 on an app shell (`hydrate.rs`), Stage 0 extracts inline JSON/attribute/Apollo state directly into semantic HTML without JavaScript. When V8 runs, native ES module loading and multiplexed HTTP/2 subresource calls execute the app's bundle, `synthesize.rs` fuses verified `2xx` wire payloads into graphical or collapsed DOMs, and `mine.rs` learns `Collection`, `EntityJson`, or `HtmlFragment` request blueprints per `(host, identity, URL shape)` so sibling visits replay plain HTTP without touching V8.
 
-Outside page code, `envelope.rs` enforces hard limits: 256 MB JS heap, 128 MB typed-array store, 128 MB WebAssembly memory, 96 mint / 256 content ops, one active V8 isolate per process, 10 s mint / 5 s content wall ceilings, and URL, DNS, redirect and byte limits. Up to eight concurrent transfers share one decoded-byte budget, including module loads and speculative downloads. The native cookie jar applies host, path, Secure and HttpOnly checks before exposing any cookie to scripts.
+Rust enforces the [V8 resource and time limits](../crates/fetch/README.md#7--engine-envelope-envelopers) outside page code. Only one V8 isolate runs per process. Up to eight concurrent transfers share one decoded-byte budget, including module loads and speculative downloads. The native cookie jar applies host, path, Secure and HttpOnly checks before exposing any cookie to scripts.
 
 ### Tier 2: one owned browser that renders
 
@@ -54,7 +54,7 @@ When every local route comes back a wall or an empty shell, one owned [Bladebro]
 ### State & caching
 
 - **Fetch state (`<cache>/donsetch/v5/state.json`):** up to 4,096 LRU origins holding identity scores, vendor priors, sticky routes, pacing timestamps, cookies, credentials, mined contracts, and cache trust, merged under a file lock (`DONSEEK_NO_DISK_STATE=1` keeps state in memory; [setup guide](setup.md#configuration)).
-- **Page cache (`pages/`):** verified HTTP 200 responses keyed by `(identity, egress, URL)`. Repeat reads revalidate conditionally; unvalidated `max-age` reuse must be earned via unchanged checks, caps at 60 s, and distrusts lying origins for 7 days.
+- **Page cache (`pages/`):** verified HTTP 200 responses keyed by identity, egress (including [proxy DNS mode](proxies.md#who-resolves-the-destination)) and URL. Repeat reads revalidate conditionally; unvalidated `max-age` reuse must be earned via unchanged checks, caps at 60 s, and distrusts lying origins for 7 days.
 - **Rendered pages** in `<cache>/browser/renders/` are keyed by URL and locale. Up to 256 snapshots share a 64 MiB budget. A cache hit reports `browser:cache` and `rendered_age_ms`. Revalidation and `since_last` request a live read. A full browser reset clears the snapshots after all lanes stop.
 - **Product history:** tracks page fingerprints separately for `since_last` diffs. No login credentials or imported browser sessions are ever stored.
 
@@ -79,7 +79,7 @@ Google's default adapter (`google-cse`) uses the public search-element bootstrap
 ## Extraction, PDF & screenshots
 
 - **DonSift** converts HTML into typed blocks with section breadcrumbs, strips navigation furniture, and projects `must_contain`, `focus`, `toc`, `section`, or `since_last` views.
-- **DonSheet** runs fetched PDFs in up to two child processes with input, output, CPU, memory and rendering limits. Timeout or cancellation kills the worker and releases capacity after it exits. The engine fuses PDFium glyphs with rendered page pixels to recover reading order, bordered tables, and forms, invoking lazy PP-OCR (`ocr` feature) only on scanned or corrupt regions.
+- **DonSheet** runs fetched PDFs in up to two child processes with input, output, CPU, memory and rendering limits. Timeout or cancellation kills the worker and releases capacity after it exits. The reader aligns PDFium text and drawn borders before classifying tables and paragraphs. It renders pixels on demand for layout and forms, and loads PP-OCR (`ocr` feature) for scans or broken text layers.
 - **Screenshots** launch an isolated Chromium browser to return PNGs and never share state with fetch, search, or crawl.
 
 See [tools.md](tools.md) for caller contracts and [crates/fetch/README.md](../crates/fetch/README.md) for fetch internals.
