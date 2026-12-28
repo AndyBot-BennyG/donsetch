@@ -11,9 +11,6 @@ inputs:
   components:
     description: Extra rustup components, space separated (clippy rustfmt).
     default: ""
-  cache:
-    description: "'false' skips the dependency cache entirely."
-    default: "true"
 
 outputs:
   cache-hit:
@@ -73,12 +70,10 @@ runs:
     # The Ubuntu 22.04 release image defaults to Python 3.10. dep-hash
     # reads Cargo manifests with tomllib, available since Python 3.11.
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-      if: inputs.cache == 'true'
       with:
         python-version: '3.12'
     - name: Cache key
       id: key
-      if: inputs.cache == 'true'
       shell: bash
       run: |
         dep=$(python3 scripts/dep-hash.py)
@@ -89,16 +84,16 @@ runs:
         vendor=$(git rev-parse HEAD:crates/fetch/vendor)
         prefix="v1-${{ inputs.lane }}-$vendor-$rc-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-        # Keep a compiled fetch library only in binary builds. A fetch edit
+        # Binary builds and platform suites use the fetch library without
+        # running its own test binaries. A fetch edit
         # falls back to the common dependencies and gets a new exact key.
         key="$prefix$dep"
-        if [[ "${{ inputs.lane }}" == build-* ]]; then
+        if [[ "${{ inputs.lane }}" == build-* || "${{ inputs.lane }}" == test-windows-* || "${{ inputs.lane }}" == test-macos-* ]]; then
           key="$key-$(git rev-parse HEAD:crates/fetch)"
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
     - name: Restore dependency cache
       id: restore
-      if: inputs.cache == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
@@ -109,7 +104,7 @@ runs:
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}
     - name: Reuse unchanged dependencies
-      if: inputs.cache == 'true' && steps.restore.outputs.cache-matched-key != ''
+      if: steps.restore.outputs.cache-matched-key != ''
       shell: bash
       env:
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}

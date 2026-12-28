@@ -19,7 +19,9 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The first `donsetch` command downloads a release binary [verified against the npm package’s SHA-256 pin](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
+The first `donsetch` command downloads a release binary [verified against the SHA-256 checksum published on npm](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
+
+**macOS** builds can arrive after Linux and Windows. If an older updater reports a missing checksum for a delayed Mac download, use `npm install -g donsetch@latest` once the Mac archive appears. The new launcher checks the Mac checksum for that exact release.
 
 | Platform / Agent | Install or connect |
 |---|---|
@@ -64,7 +66,7 @@ For **Hermes Agent** (native plugin via `hermes plugins install dondai44423/dons
 | `web_crawl` | A site model, previewable plan, or bounded crawl with an evidence digest, `pN` handles, and resumable job. |
 | `web_screenshot` | An inline PNG through an installed Chromium-family browser. |
 
-**Page reads launch no browser.** Eight coherent identities, carried clearance, native interfaces, and embedded V8 handle fetching. A successful application run can reveal a data request that later visits replay over HTTP. Search uses independent-index agreement and local ranking, with no model download. Screenshots use a separate browser path.
+**DonSeTch can read pages without a browser.** It uses HTTP and runs JavaScript in embedded V8 when needed. When a site blocks the local reader or returns an empty page shell, DonSeTch can render the page in the bundled Bladebro browser. Run `donsetch browser off` to disable browser fallback. A successful read can reveal a data request that later visits replay over HTTP. Search runs without a browser or model download. Screenshots use a separate browser session.
 
 Choose `must_contain` for phrase checks, `focus` for relevant passages, or `toc` then `section` for one part of a long page. These views work on PDFs too. Login gates, bot walls, and incomplete sources remain explicit outcomes.
 

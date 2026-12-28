@@ -1,5 +1,6 @@
 """Guard the fast path against silently selecting the wrong test binary."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,9 @@ from unittest import mock
 from build_runner import build_runner
 
 import changes
+import retry_ci
+import release_assets as release
+import runs
 import ship
 from changes import classify
 from dev import UNITS, select
@@ -73,6 +77,37 @@ class TestRouting(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
+    def test_mac_availability_cannot_block_a_merge_or_the_first_publication(self):
+        ci = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        def job(name):
+            return ci.split(f"\n  {name}:\n", 1)[1].split("\n  # ──", 1)[0]
+        for name in ("gate", "publish"):
+            needs = next(line.strip() for line in job(name).splitlines() if "needs:" in line)
+            self.assertEqual(needs, "needs: [plan, lint, npm, test, build]")
+        self.assertNotIn("macos-", job("build").split("\n  mac:\n")[0])
+        self.assertIn("needs: [plan, publish, mac]", job("publish-mac"))
+        # Exercise the actual shell that emits the matrix, including the
+        # release case where all other platform checks are enabled.
+        matrix = ci.split("          tests='[", 1)[1].split("          {\n", 1)[0]
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            script = "tests='[" + matrix + '\n echo "$tests"'
+            tests = json.loads(subprocess.check_output(["bash", "-eu", "-c", script],
+                               env={**os.environ, "platforms": "true", "EVENT": event}))
+            names = {t["name"] for t in tests}
+            self.assertTrue({"linux-x86_64", "windows-x86_64"} <= names)
+            self.assertEqual("macos-arm64" in names, event in ("schedule", "workflow_dispatch"))
+
+    def test_unrelated_readmes_do_not_turn_a_docs_push_into_a_full_build(self):
+        readmes = {"crates/fetch/README.md", "docs/architecture.md", "npm/README.md"}
+        for dirty, expected in [(readmes, {"README.md"}), (readmes | {"src/main.rs"}, None)]:
+            with self.subTest(dirty=dirty), mock.patch.object(changes, "git", return_value=b"abc\n"), \
+                 mock.patch.object(changes, "known", return_value=True), \
+                 mock.patch.object(changes, "changed", side_effect=[dirty, {"README.md"}]), \
+                 mock.patch("sys.stdin", ["refs/heads/master abc refs/heads/master def\n"]):
+                self.assertEqual(changes.push_paths(), expected)
+        self.assertFalse(classify(readmes))
+        self.assertIn("platform", classify({"crates/fetch/src/README.md"}))
+
     def test_pre_push_sends_one_selection_and_propagates_server_failure(self):
         with mock.patch.object(changes, "push_paths", return_value={"src/lib.rs", "npm/install.js"}), \
              mock.patch.object(changes, "build_runner", return_value="/build runner"), \
@@ -125,6 +160,137 @@ class TestGate(unittest.TestCase):
         for job in ("npm", "lint", "test", "build"):
             jobs[job]["result"] = "skipped"
         changes.check_gate(jobs)
+
+
+class TestRunnerRecovery(unittest.TestCase):
+    def setUp(self):
+        self.run = {"id": 42, "head_sha": "abc", "head_branch": "master", "run_attempt": 2,
+                    "path": ".github/workflows/ci.yml", "event": "push",
+                    "status": "completed", "conclusion": "failure"}
+        self.mac = {"id": 10, "name": "build (darwin-arm64)", "runner_id": 0,
+                    "conclusion": "cancelled", "steps": []}
+        self.gate = {"name": "gate", "conclusion": "failure", "steps": [
+            {"name": "Require every planned job to succeed", "conclusion": "failure"}]}
+        self.jobs = [self.mac, self.gate, {"name": "lint", "conclusion": "success"}]
+        self.notes = [{"annotation_level": "failure", "message":
+                       "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+
+    def test_one_request_for_the_same_run_and_only_failed_jobs(self):
+        data = {"actions/runs/42": self.run,
+                "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 3, "jobs": self.jobs},
+                "check-runs/10/annotations": self.notes,
+                "branches/master": {"commit": {"sha": "abc"}}}
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="owner/project"), \
+             mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            retry_ci.retry(self.run)
+            post.assert_called_once_with(["gh", "api", "--method", "POST",
+                                          "repos/owner/project/actions/runs/42/rerun-failed-jobs"],
+                                         check=True)
+            post.reset_mock()
+            retry_ci.retry({**self.run, "run_attempt": 1})
+            data["branches/master"]["commit"]["sha"] = "newer"
+            retry_ci.retry(self.run)
+            post.assert_not_called()
+
+    def test_unassigned_mac_can_finish_after_the_release_and_a_newer_push(self):
+        run = {**self.run, "conclusion": "cancelled"}
+        jobs = [self.mac, {"name": "publish", "conclusion": "success"},
+                {"name": "gate", "conclusion": "success"}]
+        data = {"actions/runs/42": run,
+                "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 3, "jobs": jobs},
+                "check-runs/10/annotations": self.notes}
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="owner/project"), \
+             mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            retry_ci.retry(run)
+            post.assert_called_once()
+
+    def test_never_retry_a_real_failure_or_an_ordinary_cancellation(self):
+        with mock.patch.object(retry_ci, "get", return_value=self.notes) as get:
+            for jobs in ([self.gate], [{**self.mac, "runner_id": 7}],
+                         [{**self.mac, "steps": [{"name": "Set up job"}]}],
+                         [*self.jobs, {"name": "test", "conclusion": "failure"}],
+                         [self.mac, {**self.gate, "steps": [{"name": "Checkout", "conclusion": "failure"}]}]):
+                with self.subTest(jobs=jobs):
+                    self.assertFalse(retry_ci.unassigned_jobs(jobs))
+            get.return_value = [{"annotation_level": "failure", "message": "Cancelled by user"}]
+            self.assertFalse(retry_ci.unassigned_jobs(self.jobs))
+
+    def test_stop_after_the_last_attempt_and_ignore_superseded_pull_requests(self):
+        run = {**self.run, "event": "pull_request", "head_branch": "fix/one",
+               "head_repository": {"owner": {"login": "dev"}}, "run_attempt": retry_ci.MAX_ATTEMPTS}
+        data = {"actions/runs/42": run,
+                f"actions/runs/42/attempts/{retry_ci.MAX_ATTEMPTS}/jobs?per_page=100":
+                    {"total_count": 3, "jobs": self.jobs},
+                "check-runs/10/annotations": self.notes,
+                "pulls?state=open&base=master&head=dev%3Afix%2Fone": [{"head": {"sha": "abc"}}]}
+        with mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            with self.assertRaisesRegex(SystemExit, "exhausted"):
+                retry_ci.retry(run)
+            self.assertFalse(retry_ci.current_head({**run, "head_sha": "old"}))
+            post.assert_not_called()
+
+
+class TestReleaseAssets(unittest.TestCase):
+    def test_missing_macs_do_not_hold_back_a_complete_linux_and_windows_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            for name in set(" ".join(release.PLATFORMS.values()).split()):
+                (dest / name).write_text(name)
+            for platform in ["linux-x64", "linux-arm64"]:
+                release.pack(platform, dest, dest)
+            with self.assertRaisesRegex(SystemExit, "win32-x64"):
+                release.select_assets(dest)
+            for platform, missing in [("win32-x64", release.MACS), ("darwin-x64", {"darwin-arm64"}),
+                                      ("darwin-arm64", set())]:
+                release.pack(platform, dest, dest)
+                ready = release.select_assets(dest)
+                self.assertEqual(set(ready), set(release.PLATFORMS) - missing)
+                assets = {release.archive_name(p): {} for p in ready}
+                pins = {"assets": assets, "deferred": [release.archive_name(p) for p in missing]}
+                self.assertEqual(set(release.deferred_platforms(pins)), missing)
+            (dest / release.archive_name("darwin-arm64")).write_bytes(b"damaged")
+            with self.assertRaisesRegex(SystemExit, "bad checksum"):
+                release.select_assets(dest)
+            del assets[release.archive_name("linux-arm64")]
+            with self.assertRaisesRegex(SystemExit, "unexpected release platform"):
+                release.deferred_platforms({"assets": assets, "deferred": [release.archive_name("linux-arm64")]})
+
+    def test_resume_never_replaces_a_published_mac_archive(self):
+        archive = release.archive_name("darwin-arm64")
+        existing = {"assets": [{"name": archive, "digest": "sha256:" + "0" * 64}]}
+        with mock.patch.object(release, "run", return_value=json.dumps(existing)), \
+             mock.patch.object(Path, "read_text", return_value=json.dumps({"assets": {archive: {}}})), \
+             mock.patch.object(release, "sha", return_value="1" * 64), \
+             mock.patch.object(subprocess, "run") as upload:
+            with self.assertRaisesRegex(SystemExit, "conflict"):
+                release.upload_mac("v1.0.0")
+            upload.assert_not_called()
+
+
+class TestReleaseStatus(unittest.TestCase):
+    def test_published_release_keeps_its_own_delayed_mac_run_after_master_moves(self):
+        ci = {"workflowName": "CI", "event": "push", "databaseId": 1, "url": "ci-url",
+              "status": "queued", "conclusion": "", "attempt": 1}
+        npm = {**ci, "workflowName": "npm publish", "event": "workflow_dispatch", "conclusion": "success"}
+        original = [ci, {**npm, "displayTitle": "npm publish v1.0.0", "url": "primary"}]
+        later = [{**npm, "displayTitle": "macOS checksums v1.0.1", "url": "unrelated"},
+                 {**npm, "displayTitle": "macOS checksums v1.0.0", "url": "late-mac"}]
+        jobs = {"jobs": [{"name": "publish", "conclusion": "success"},
+                         {"name": "build (darwin-x64)", "conclusion": "", "status": "queued"}]}
+
+        def response(*args):
+            if args[1] == "api":
+                return json.dumps(jobs)
+            return json.dumps(later if "--workflow" in args else original)
+
+        with mock.patch.object(runs, "output", side_effect=response):
+            report = "\n".join(runs.report("abc", "v1.0.0"))
+        for expected in ("release published", "darwin-x64", "primary", "late-mac"):
+            self.assertIn(expected, report)
+        self.assertNotIn("unrelated", report)
 
 
 class TestShip(unittest.TestCase):

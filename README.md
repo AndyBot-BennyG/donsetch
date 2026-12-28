@@ -68,7 +68,9 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The first `donsetch` command downloads a release binary [verified against the npm package’s SHA-256 pin](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a release binary [verified against the SHA-256 checksum published on npm](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+
+**macOS** builds can arrive after Linux and Windows. If an older updater reports a missing checksum for a delayed Mac download, use `npm install -g donsetch@latest` once the Mac archive appears. The new launcher checks the Mac checksum for that exact release.
 
 | Platform / Agent | Install or connect |
 |---|---|
@@ -245,7 +247,7 @@ Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-fo
 
 **Search ranks evidence.** Use `site:example.org/docs` to restrict results to that section. Inside a quoted phrase, `site:` stays part of the text. Quoted symbols such as `"operator<<"` stay distinct from `"operator>>"`. Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
-**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, table columns, and selected form options. Scans and corrupt text regions can use optional OCR, with uncertainty marked. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
+**PDFs keep columns and tables readable.** DonSeTch uses text positions, drawn borders and rendered pixels to recover reading order, table cells and selected form options. Optional OCR reads scans and damaged text layers. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
 
 [Architecture, cache behavior, local state, and source map →](docs/architecture.md)
 
@@ -301,9 +303,11 @@ Restart the MCP server after changing the pool. The important part is what uses 
 |---|---|---|
 | Search | Uses pool lanes for engine requests | Automatic |
 | Crawl | Starts direct; later reads can spread across pool lanes | `donsetch proxy crawl off` disables pool use |
-| Fetch | Uses your own IP | `donsetch proxy fetch on` enables the pool |
+| Fetch | Starts outside the pool | `donsetch proxy fetch on` enables the pool |
 
-“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still route that request. A failed configured proxy is reported; it does not silently fall back to your IP.
+“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still carry the request. If that proxy fails, DonSeTch reports the failure without switching to your IP.
+
+**Does your proxy require the CONNECT hostname to match the TLS name (SNI)?** DonSeTch sends a locally checked IP by default. If every proxy you use blocks private DNS answers, run `donsetch settings set proxy.remote_dns true` and restart MCP. See [who resolves the destination](docs/proxies.md#who-resolves-the-destination).
 
 **Crawl contacts the seed directly before pool lanes take over.** To keep a site entirely out of scope, use a [local deny rule](docs/rules.md).
 

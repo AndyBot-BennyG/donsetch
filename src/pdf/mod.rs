@@ -1,7 +1,6 @@
 //! DonSheet : the PDF extraction engine.
 //!
-//! Bytes in, DonSift blocks out. See `design/pdf.md` for the full
-//! architecture. This module owns: the PDFium FFI boundary (`sys` +
+//! Bytes in, DonSift blocks out. This module owns the PDFium FFI boundary (`sys` +
 //! `engine`), the geometry pipeline (line assembly, reading order,
 //! furniture), semantic block classification, and the honest-flag
 //! detection (encrypted / scanned / corrupt / vertical).
@@ -62,6 +61,8 @@ pub struct ParsedPdf {
     pub page_count: usize,
     /// Pages attempted before the configured page cap.
     pub pages_attempted: usize,
+    /// Attempted pages skipped because their text exceeded the per-page limit.
+    pub oversized_pages: usize,
     /// Loaded pages whose scan or broken text layer still needs OCR.
     pub unread_pages: usize,
     /// Agent-visible notes (scanned pages, unsupported lanes...).
@@ -132,7 +133,6 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         max_pages,
     };
     let mut pages: Vec<layout::PageLines> = Vec::new();
-    let mut raw_chars_total = 0usize;
     let mut all_widgets: Vec<(usize, forms::FormWidget)> = Vec::new();
     let mut rotated_pages = 0usize;
     let mut page_rotations: std::collections::HashMap<usize, f32> =
@@ -140,16 +140,16 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let (raw, ()) = match engine::load_document(bytes, &opts, |input| {
         let engine::PageInput {
             chars,
+            mut rules,
             bitmap,
             widgets,
         } = input;
-        raw_chars_total += chars.chars.len();
         // Trust audit BEFORE canonicalization (rotation does not change it,
         // but freeze the conceptual order: audit the raw stream).
         let trust = fusion::glyph_trust(&chars);
         // Orientation canonicalization: one pipeline for every frame.
         let mut chars = chars;
-        let rot = rotate::canonicalize(&mut chars);
+        let rot = rotate::canonicalize(&mut chars, &mut rules);
         if let Some(q) = rot {
             rotated_pages += 1;
             page_rotations.insert(chars.index, q);
@@ -174,21 +174,16 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             (_, b) => b,
         };
         let mut pl = layout::assemble(chars);
-        pl.fusion = bitmap
+        let mut evidence = bitmap
             .as_ref()
             .map(|bmp| fusion::analyze_pixels(bmp, &pl))
-            .map(|mut f| {
-                f.garbage_ratio = trust;
-                f
-            })
-            .or_else(|| {
-                // No pixels (text-rich page) : still track glyph trust
-                // for garbage detection (PUA glyph soup pages).
-                Some(fusion::FusionData {
-                    garbage_ratio: trust,
-                    ..Default::default()
-                })
-            });
+            .unwrap_or_default();
+        evidence.garbage_ratio = trust;
+        // Preserve interactive fields and their selection state as widgets.
+        if widgets.is_empty() {
+            evidence.grids = tables::grids(rules);
+        }
+        pl.fusion = Some(evidence);
         for w in widgets {
             all_widgets.push((pl.index, w));
         }
@@ -460,11 +455,15 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             ocr_candidates - ocr_pages
         ));
     }
-    if pages.len() < raw.pages_read {
+    if raw.oversized_pages > 0 {
         notes.push(format!(
-            "{} PDF page(s) failed to load",
-            raw.pages_read - pages.len()
+            "{} PDF page(s) skipped because they exceeded the per-page character limit",
+            raw.oversized_pages
         ));
+    }
+    let failed_pages = raw.pages_read - pages.len() - raw.oversized_pages;
+    if failed_pages > 0 {
+        notes.push(format!("{failed_pages} PDF page(s) failed to load"));
     }
 
     // ---- Tier A notes: scanned detection runs AFTER OCR arbitration. ----
@@ -548,6 +547,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             Some(f) if !f.regions.is_empty() => fusion::reading_order(p, f),
             _ => reading::page_order(p.lines.clone()),
         };
+        if !p.columns.is_empty() {
+            ordered = reading::columns_in_order(ordered, &p.columns);
+        }
         // Splice form widgets at their visual position (they render as
         // list items : the markdown_line() already starts with "- ").
         let pw = p.height;
@@ -600,15 +602,6 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let all_lines: Vec<&layout::Line> = ordered_by_page.iter().flat_map(|v| v.iter()).collect();
     let ctx = blocks::font_ctx(&all_lines);
 
-    // Semantic blocks.
-    if dbg {
-        crate::diag!("[parse] classify start");
-    }
-    let doc_blocks = blocks::classify(&pages, &ordered_by_page, &ctx);
-    if dbg {
-        crate::diag!("[parse] classify end: {} blocks", doc_blocks.len());
-    }
-
     // Language sniff on the produced text.
     let mut sample = String::new();
     for l in all_lines.iter().take(400) {
@@ -619,6 +612,15 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         }
     }
     let lang_info = crate::extract::language::detect_from_text(&sample);
+
+    // Semantic blocks.
+    if dbg {
+        crate::diag!("[parse] classify start");
+    }
+    let doc_blocks = blocks::classify(&pages, &mut ordered_by_page, &ctx);
+    if dbg {
+        crate::diag!("[parse] classify end: {} blocks", doc_blocks.len());
+    }
 
     let meta = Meta {
         title: raw.meta.title.clone(),
@@ -658,6 +660,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         outline: raw.outline,
         page_count: raw.page_count,
         pages_attempted: raw.pages_read,
+        oversized_pages: raw.oversized_pages,
         unread_pages: ocr_candidates - ocr_pages,
         notes,
         lang: lang_info.code.clone(),
